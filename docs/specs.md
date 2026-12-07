@@ -59,7 +59,7 @@ Cada spec contém:
 
 ### SPEC-001 — Crawler, Heurísticas GEO e Dashboard MVP
 
-**Status:** ready
+**Status:** in-progress
 **Fase:** 1 — MVP Funcional
 
 #### Contexto
@@ -77,8 +77,10 @@ Core da aplicação: o usuário informa uma URL, o sistema descobre páginas via
 - Sitemaps aninhados são processados recursivamente com proteção contra ciclos (conjunto de URLs já visitadas)
 
 **CA-001.2 — Proteção contra SSRF**
-- `POST /analyze` rejeita, com `400 Bad Request`, hosts que resolvem para IPs privados ou especiais: `127.x`, `10.x`, `172.16–31.x`, `192.168.x`, `169.254.x`, `::1`, `fc00::/7`
-- A validação ocorre **após resolução DNS** do host informado (previne rebinding trivial)
+- `POST /analyze` rejeita, com `400 Bad Request`, hosts que resolvem para IPs privados ou especiais: `127.x`, `10.x`, `172.16–31.x`, `192.168.x`, `169.254.x`, `::1`, `fc00::/7`, `100.64.0.0/10` (CGNAT)
+- A validação ocorre **após resolução DNS** do host informado (previne rebinding trivial), tanto em `POST /analyze` quanto novamente na descoberta de URLs, que é quem vê as URLs do sitemap
+- Host que não resolve é tratado como bloqueado: falha de DNS nunca libera a requisição
+- URLs que o sitemap traz de **outro host** não são baixadas: vão para `skipped` com motivo `off_site`. Sitemap é conteúdo de terceiro e não pode virar vetor de SSRF nem de crawl alheio
 - `ALLOW_PRIVATE_HOSTS=true` no `.env` desativa a checagem, para quem analisa uma intranet ou um site em desenvolvimento local
 - Esquemas aceitos: apenas `http` e `https`
 
@@ -145,8 +147,10 @@ geo_score = soma_ponderada × (1 − 0.09 × severidade_stuffing)
 
 **CA-001.5b — Rótulo obrigatório de proxy**
 - Em toda tela e export que exibe o GEO Score, consta: **"proxy heurístico de conteúdo — não é medição de citação real"**
-- O rótulo linka para a explicação da diferença entre o score e o PAWC do paper (SPEC-022)
-- O export JSON inclui `"score_type": "heuristic_proxy"` e `"paper_metric": null`
+- O rótulo linka para a explicação da diferença entre o score e o PAWC do paper, servida em `GET /sobre-o-score` (aprofundada pela SPEC-022)
+- O export JSON inclui `"score_type": "heuristic_proxy"`, `"paper_metric": null` e `"score_disclaimer"` com o texto do rótulo
+- O export CSV traz o rótulo como comentário na primeira linha, antes do cabeçalho
+- O texto do rótulo vive em um único lugar no código (`domain/criteria/score.py::PROXY_LABEL`): UI e exports o consomem, nunca o reescrevem
 
 **CA-001.5c — Perfis de peso por tipo de conteúdo**
 - A §5.1 do paper mostra que o método mais eficaz varia por domínio da query
@@ -195,7 +199,7 @@ geo_score = soma_ponderada × (1 − 0.09 × severidade_stuffing)
 
 ### SPEC-002 — Análise Semântica via LLM (OpenRouter)
 
-**Status:** ready
+**Status:** in-progress
 **Fase:** 2 — Análise Semântica via OpenRouter
 
 #### Contexto

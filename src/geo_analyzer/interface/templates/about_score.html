@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Sobre o GEO Score{% endblock %}
+{% block content %}
+<article class="prose rounded-lg border border-slate-200 bg-white p-6 text-sm">
+  <h1 class="text-xl font-semibold">O que o GEO Score é — e o que não é</h1>
+
+  <p class="mt-4">
+    O GEO Score é um <strong>{{ PROXY_LABEL }}</strong>. Ele mede quanto o conteúdo de uma
+    página aplica os métodos que o estudo <em>GEO: Generative Engine Optimization</em>
+    (Aggarwal et al., KDD '24) mediu como eficazes.
+  </p>
+
+  <h2 class="mt-6 text-sm font-semibold uppercase tracking-wide text-slate-500">A métrica do estudo</h2>
+  <p class="mt-2">
+    O paper não define nenhum score 0–100 por página. Ele mede <strong>Position-Adjusted Word
+    Count (PAWC)</strong>: quanto do texto de uma fonte aparece na resposta do motor generativo,
+    com peso maior para o que aparece antes. Medir PAWC exige executar consultas reais em um
+    motor generativo e inspecionar as respostas — o que este produto não faz.
+  </p>
+
+  <h2 class="mt-6 text-sm font-semibold uppercase tracking-wide text-slate-500">Como os pesos saíram do paper</h2>
+  <p class="mt-2">
+    O peso de cada critério é a participação do seu ganho de PAWC no ganho total medido na
+    Tabela 1 do estudo: <code>peso = Δ PAWC do método / {{ "%.1f"|format(paper_delta_sum) }}</code>.
+    A agregação em um número único é construção deste produto, não do estudo.
+  </p>
+
+  <h2 class="mt-6 text-sm font-semibold uppercase tracking-wide text-slate-500">Quatro critérios fora do score</h2>
+  <p class="mt-2">
+    Estrutura de conteúdo, qualidade de metadados, schema markup e profundidade são heurísticas
+    de SEO clássico, <strong>não avaliadas pelo estudo</strong>. Aparecem como informação, nunca
+    somando ao score.
+  </p>
+
+  <p class="mt-6 text-xs text-slate-500">
+    Score médio alto não garante citação por nenhum motor generativo.
+  </p>
+</article>
+{% endblock %}

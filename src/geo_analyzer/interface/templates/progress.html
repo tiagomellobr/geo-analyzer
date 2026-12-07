@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Analisando {{ job.url }}{% endblock %}
+{% block content %}
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <h1 class="text-xl font-semibold">Analisando {{ job.url }}</h1>
+
+  <ol id="stepper" class="mt-6 flex flex-wrap gap-2 text-xs">
+    {% for step, rotulo in steps %}
+    <li data-step="{{ step }}"
+        class="rounded-full px-3 py-1 ring-1 ring-slate-300 text-slate-500">{{ rotulo }}</li>
+    {% endfor %}
+  </ol>
+
+  <div class="mt-6">
+    <div class="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+      <div id="bar" class="h-2 bg-slate-900" style="width: {{ job.progress_percent }}%"></div>
+    </div>
+    <p class="mt-2 text-sm text-slate-600">
+      <span id="status">{{ job.status.value }}</span> &middot;
+      <span id="counts">{{ job.processed_pages }}/{{ job.total_pages }}</span> páginas
+    </p>
+    <p id="warning" class="mt-2 text-sm text-amber-700">{{ job.warning_message or "" }}</p>
+    <p id="error" class="mt-2 text-sm text-rose-700">{{ job.error_message or "" }}</p>
+  </div>
+
+  <p class="mt-6 text-sm">
+    <a id="dashboard-link" class="underline" href="/jobs/{{ job.id }}">Ir para o resultado</a>
+  </p>
+</section>
+
+<script>
+  // CA-001.6: o navegador reconecta sozinho; o servidor manda retry: 3000.
+  const source = new EventSource("/jobs/{{ job.id }}/status");
+  const ordem = {{ step_order | tojson }};
+  source.onmessage = (evento) => {
+    const dados = JSON.parse(evento.data);
+    document.getElementById("status").textContent = dados.status;
+    document.getElementById("counts").textContent =
+      dados.processed_pages + "/" + dados.total_pages;
+    document.getElementById("bar").style.width = dados.progress_percent + "%";
+    document.getElementById("warning").textContent = dados.warning_message || "";
+    document.getElementById("error").textContent = dados.error_message || "";
+
+    const atual = ordem.indexOf(dados.status);
+    document.querySelectorAll("#stepper li").forEach((li) => {
+      const indice = ordem.indexOf(li.dataset.step);
+      li.className = indice >= 0 && indice <= atual
+        ? "rounded-full bg-slate-900 px-3 py-1 text-white"
+        : "rounded-full px-3 py-1 ring-1 ring-slate-300 text-slate-500";
+    });
+
+    if (["completed", "failed", "cancelled"].includes(dados.status)) {
+      source.close();
+      if (dados.status === "completed") window.location.href = "/jobs/{{ job.id }}";
+    }
+  };
+</script>
+{% endblock %}

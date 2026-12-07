@@ -71,6 +71,11 @@ plugins = ["pydantic.mypy"]
 module = "geo_analyzer.infrastructure.*"
 disallow_any_explicit = false
 
+# selectolax e lxml nao publicam stubs completos.
+[[tool.mypy.overrides]]
+module = ["selectolax.*", "lxml.*"]
+ignore_missing_imports = true
+
 # ---------------------------------------------------------------- pytest
 [tool.pytest.ini_options]
 testpaths = ["tests"]

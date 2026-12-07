@@ -23,6 +23,13 @@ STUFFING_PENALTY_FACTOR = 0.09
 SCORE_TYPE = "heuristic_proxy"
 """Rotulo exportado junto ao score (CA-001.5b)."""
 
+PROXY_LABEL = "proxy heurístico de conteúdo — não é medição de citação real"
+"""Texto exato da CA-001.5b. Obrigatorio em toda tela e export que mostre o score.
+
+O paper nao define score por pagina: o que o produto calcula e uma construcao
+propria com pesos derivados dos deltas de PAWC. Quem ve o numero precisa ver
+isso junto, sempre."""
+
 
 @dataclass(frozen=True, slots=True)
 class GeoScore:

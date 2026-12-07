@@ -86,14 +86,16 @@ O sistema é organizado em círculos concêntricos onde as dependências apontam
    - **Zero dependências externas** (apenas stdlib: `dataclasses`, `datetime`, `uuid`, `enum`).
 
 2. **Application (casos de uso) — `src/geo_analyzer/application/`**
-   - Orquestração do fluxo (`DiscoverUrlsUseCase`, `RunAnalysisUseCase`, `AnalyzePageUseCase`, `GenerateLlmSummaryUseCase`, `CompareJobsUseCase`).
+   - Orquestração do fluxo (`DiscoverUrlsUseCase`, `RunAnalysisUseCase`, `EvaluatePageUseCase`, `GenerateLlmSummaryUseCase`, `CompareJobsUseCase`).
    - Depende **apenas** do domínio. Recebe as portas por injeção no construtor.
+   - `EvaluatePageUseCase` (implementado na Fase 2, previsto aqui como `AnalyzePageUseCase`) é onde o LLM entra e, principalmente, onde ele pode faltar: avalia os 13 critérios pela heurística e substitui os 4 subjetivos pelo veredito do LLM quando ele responde. Nenhuma falha de LLM reprova uma página.
 
 3. **Infrastructure (adaptadores técnicos) — `src/geo_analyzer/infrastructure/`**
    - Implementações dos repositórios (SQLAlchemy/asyncpg).
    - Clientes HTTP: `HttpxHtmlFetcher`, `OpenRouterGateway`.
    - Conversão entre modelos de banco (DBO/ORM) e entidades de domínio.
    - Geração de PDF, cache de LLM, dispatcher de webhooks.
+   - O cache de LLM é um **decorador** da porta (`CachedLlmGateway` embrulha `OpenRouterGateway`): quem chama não sabe se a resposta veio da rede ou do banco, e desligar o cache não muda nenhuma assinatura.
 
 4. **Interface (web / delivery) — `src/geo_analyzer/interface/`**
    - Rotas FastAPI, templates Jinja2, endpoints SSE, API REST local.
@@ -127,9 +129,12 @@ geo-analyzer/
 │   ├── settings.py              # pydantic-settings (.env)
 │   ├── domain/
 │   │   ├── entities/ · criteria/ · ports/ · errors.py
-│   ├── application/use_cases/
+│   ├── application/use_cases/   # evaluate_page.py (+ discover_urls, run_analysis…)
 │   ├── infrastructure/
-│   │   ├── db/ · http/ · llm/ · pdf/ · webhooks/
+│   │   ├── db/                  # base · engine · models (DBOs) · repositories
+│   │   ├── llm/                 # openrouter · prompts · parsing · cache · sql_cache
+│   │   │                        # · availability (check do modelo) · factory (montagem)
+│   │   ├── http/ · pdf/ · webhooks/ · maintenance/
 │   └── interface/
 │       ├── web/ (rotas HTML) · api/ (REST) · templates/ · static/
 └── tests/
@@ -332,15 +337,16 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-07):** Fase 0 concluída; Fase 1 e Fase 2 em andamento; as 12 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-07):** Fases 0, 1 e 2 concluídas; as 12 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
-**Status:** `em andamento` — domínio puro pronto; infraestrutura, rotas e UI em aberto
+**Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Job executado em `BackgroundTasks` (a fila é a Fase 11)
 **Objetivo:** app roda end-to-end localmente com critérios heurísticos (sem LLM): crawl do sitemap, os 8 critérios pontuáveis + anti-padrão + 4 informativos, GEO Score, progresso por SSE, dashboard, detalhe de página, export CSV/JSON.
 **Specs:** [SPEC-001](specs.md#spec-001--crawler-heurísticas-geo-e-dashboard-mvp)
 
 ### Fase 2 — Análise Semântica via OpenRouter
-**Status:** `em andamento` — gateway, prompts, cache, retry e fallback prontos; falta o aviso na UI (depende dos templates da Fase 1)
+**Status:** `concluída` — gateway, prompts, cache, retry, verificação de modelo e fallback heurístico; o aviso de IA desabilitada aparece no dashboard da Fase 1
+**Nota de schema:** a migração `0002_llm_cache` é a primeira revisão aplicável do projeto, porque esta fase saiu antes da `0001_initial`. A tabela não tem FK para `jobs` nem `pages`, então não houve dependência real; a `0001_initial` declara `down_revision = "0002_llm_cache"`, mantendo head único.
 **Objetivo:** critérios subjetivos avaliados por LLM via OpenRouter, com cache, timeout e fallback heurístico.
 **Specs:** [SPEC-002](specs.md#spec-002--análise-semântica-via-llm-openrouter)
 

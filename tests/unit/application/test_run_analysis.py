@@ -1,0 +1,356 @@
+"""T-001.9 — `RunAnalysisUseCase`. Sem rede, sem banco.
+
+Criterio da task: 3 paginas com 1 falha produzem job `completed` com 2 paginas
+analisadas. Os demais testes cobrem o fluxo de status, o limite de paginas, o
+aviso de sitemap e o cancelamento.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from geo_analyzer.application.errors import JobNotFound
+from geo_analyzer.application.use_cases.evaluate_page import EvaluatePageUseCase
+from geo_analyzer.application.use_cases.run_analysis import RunAnalysisUseCase
+from geo_analyzer.domain.entities.job import Job, JobStatus
+from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
+from geo_analyzer.settings import Settings
+from tests.builders import page_content
+from tests.doubles import (
+    InMemoryJobRepository,
+    InMemoryPageRepository,
+    StubFetcher,
+    StubResolver,
+    StubSitemap,
+)
+
+SITE = "https://site.com/"
+URL_A = "https://site.com/a"
+URL_B = "https://site.com/b"
+URL_C = "https://site.com/c"
+
+TEXTO = (
+    "Segundo o estudo de 2024, 70% dos usuarios preferem conteudo com fontes. "
+    "De acordo com a pesquisa, a visibilidade cresce 2x quando ha citacao. "
+    "O relatorio detalha o metodo e apresenta os dados completos."
+)
+
+
+def _settings(**kwargs: object) -> Settings:
+    return Settings(
+        DATABASE_URL="postgresql+asyncpg://geo:geo@127.0.0.1:5433/geo_test",
+        _env_file=None,  # type: ignore[call-arg]
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def _ok(url: str) -> FetchedPage:
+    return FetchedPage(
+        url=url,
+        content=page_content(url=url, title=f"Titulo {url}", text=TEXTO),
+        status_code=200,
+    )
+
+
+def _falha(url: str, error: str = "HTTP 500") -> FetchedPage:
+    return FetchedPage(url=url, content=None, status_code=500, error=error)
+
+
+def _use_case(
+    *,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    fetched: dict[str, FetchedPage],
+    discovered: DiscoveredUrls | Exception | None = None,
+    settings: Settings | None = None,
+) -> tuple[RunAnalysisUseCase, StubFetcher]:
+    fetcher = StubFetcher(fetched)
+    config = settings or _settings()
+    from geo_analyzer.application.use_cases.discover_urls import DiscoverUrlsUseCase
+
+    discover = (
+        DiscoverUrlsUseCase(
+            sitemap=StubSitemap(discovered),
+            resolver=StubResolver(),
+            settings=config,
+        )
+        if discovered is not None
+        else None
+    )
+    use_case = RunAnalysisUseCase(
+        jobs=jobs,
+        pages=pages,
+        fetcher=fetcher,
+        evaluate=EvaluatePageUseCase(),
+        settings=config,
+        discover=discover,
+    )
+    return use_case, fetcher
+
+
+async def test_tres_paginas_com_uma_falha_conclui_com_duas_analisadas() -> None:
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={URL_A: _ok(URL_A), URL_B: _falha(URL_B), URL_C: _ok(URL_C)},
+        discovered=DiscoveredUrls(urls=(URL_A, URL_B, URL_C)),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.status is JobStatus.COMPLETED
+    assert job.total_pages == 3
+    assert job.processed_pages == 3
+
+    guardadas = await pages.list_for_job("j1")
+    analisadas = [page for page in guardadas if page.analyzed]
+    com_erro = [page for page in guardadas if page.fetch_error]
+
+    assert len(analisadas) == 2
+    assert len(com_erro) == 1
+    assert com_erro[0].url == URL_B
+    assert com_erro[0].geo_score is None
+
+
+async def test_segue_o_fluxo_de_status_do_job() -> None:
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A)},
+        discovered=DiscoveredUrls(urls=(URL_A,)),
+    )
+
+    await use_case.execute("j1")
+
+    assert jobs.status_history == [
+        JobStatus.PENDING,
+        JobStatus.DISCOVERING,
+        JobStatus.SELECTING,
+        JobStatus.CRAWLING,
+        JobStatus.ANALYZING,
+        JobStatus.COMPLETED,
+    ]
+
+
+async def test_grava_score_badge_e_criterios_da_pagina() -> None:
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={URL_A: _ok(URL_A)},
+        discovered=DiscoveredUrls(urls=(URL_A,)),
+    )
+
+    await use_case.execute("j1")
+    pagina = (await pages.list_for_job("j1"))[0]
+    criterios = await pages.results_for_page(pagina.id)
+
+    assert pagina.geo_score is not None
+    assert pagina.badge is not None
+    assert pagina.word_count > 0
+    assert len(criterios) == 13
+
+
+async def test_urls_informadas_dispensam_a_descoberta() -> None:
+    """Selecao manual (SPEC-005): o caso de uso nao chama o sitemap."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    sitemap = StubSitemap(AssertionError("nao deveria ser chamado"))
+    from geo_analyzer.application.use_cases.discover_urls import DiscoverUrlsUseCase
+
+    use_case = RunAnalysisUseCase(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetcher=StubFetcher({URL_A: _ok(URL_A)}),
+        evaluate=EvaluatePageUseCase(),
+        settings=_settings(),
+        discover=DiscoverUrlsUseCase(
+            sitemap=sitemap, resolver=StubResolver(), settings=_settings()
+        ),
+    )
+
+    job = await use_case.execute("j1", urls=[URL_A])
+
+    assert job.status is JobStatus.COMPLETED
+    assert sitemap.calls == []
+
+
+async def test_trunca_na_quantidade_maxima_de_paginas() -> None:
+    """Defesa em profundidade: o back-end corta em MAX_PAGES_PER_JOB."""
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    urls = tuple(f"https://site.com/p{i}" for i in range(5))
+    use_case, fetcher = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={url: _ok(url) for url in urls},
+        discovered=DiscoveredUrls(urls=urls),
+        settings=_settings(MAX_PAGES_PER_JOB=2),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.total_pages == 2
+    assert len(fetcher.requested) == 2
+    assert len(await pages.list_for_job("j1")) == 2
+
+
+async def test_aviso_da_descoberta_fica_no_job() -> None:
+    """CA-003.2: conclui como completed, com aviso — nao como failed."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={SITE: _ok(SITE)},
+        discovered=DiscoveredUrls(urls=(SITE,), warning="Sitemap nao encontrado"),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.status is JobStatus.COMPLETED
+    # o aviso de IA desabilitada se soma ao de sitemap; o do sitemap vem primeiro
+    assert (job.warning_message or "").startswith("Sitemap nao encontrado")
+
+
+async def test_falha_na_descoberta_reprova_o_job() -> None:
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={},
+        discovered=RuntimeError("DNS fora do ar"),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.status is JobStatus.FAILED
+    assert "DNS fora do ar" in (job.error_message or "")
+
+
+async def test_todas_as_paginas_falhando_ainda_conclui_com_aviso() -> None:
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={URL_A: _falha(URL_A), URL_B: _falha(URL_B)},
+        discovered=DiscoveredUrls(urls=(URL_A, URL_B)),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.status is JobStatus.COMPLETED
+    assert job.warning_message is not None
+    assert len(await pages.list_for_job("j1")) == 2
+
+
+async def test_job_inexistente_levanta() -> None:
+    use_case, _ = _use_case(
+        jobs=InMemoryJobRepository(),
+        pages=InMemoryPageRepository(),
+        fetched={},
+        discovered=DiscoveredUrls(urls=()),
+    )
+
+    with pytest.raises(JobNotFound):
+        await use_case.execute("nao-existe")
+
+
+async def test_pagina_ja_analisada_nao_e_baixada_de_novo() -> None:
+    """CA-014.3: job reassumido continua de onde parou."""
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    from geo_analyzer.domain.entities.page import Badge, Page
+
+    await pages.add(Page(id="pre", job_id="j1", url=URL_A, geo_score=70.0, badge=Badge.YELLOW), [])
+    use_case, fetcher = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={URL_A: _ok(URL_A), URL_B: _ok(URL_B)},
+        discovered=DiscoveredUrls(urls=(URL_A, URL_B)),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert fetcher.requested == [URL_B]
+    assert job.processed_pages == 2
+    assert job.status is JobStatus.COMPLETED
+
+
+async def test_progresso_e_salvo_pagina_a_pagina() -> None:
+    """A UI le o progresso pelo repositorio (SSE, CA-001.6): precisa de save por pagina."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A), URL_B: _ok(URL_B)},
+        discovered=DiscoveredUrls(urls=(URL_A, URL_B)),
+    )
+
+    await use_case.execute("j1")
+
+    # 4 transicoes + 2 progressos + conclusao
+    assert jobs.saves >= 6
+
+
+async def test_cancelamento_interrompe_o_laco() -> None:
+    """CA-012.1: job cancelado durante a analise para de processar."""
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    urls = (URL_A, URL_B, URL_C)
+    use_case, fetcher = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={url: _ok(url) for url in urls},
+        discovered=DiscoveredUrls(urls=urls),
+    )
+
+    original_add = pages.add
+    cancelado = False
+
+    async def cancelar_no_primeiro(page: object, results: object = ()) -> object:
+        nonlocal cancelado
+        resultado = await original_add(page, results)  # type: ignore[arg-type]
+        if not cancelado:
+            cancelado = True
+            atual = jobs.jobs["j1"]
+            jobs.jobs["j1"] = atual.transition_to(JobStatus.CANCELLED)
+        return resultado
+
+    pages.add = cancelar_no_primeiro  # type: ignore[method-assign]
+
+    job = await use_case.execute("j1")
+
+    assert job.status is JobStatus.CANCELLED
+    assert len(await pages.list_for_job("j1")) == 1
+
+
+async def test_sem_llm_o_job_conclui_com_aviso_de_ia_desabilitada() -> None:
+    """CA-002.2: ausencia de chave nao impede a conclusao."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A)},
+        discovered=DiscoveredUrls(urls=(URL_A,)),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.status is JobStatus.COMPLETED
+    assert "OPENROUTER_API_KEY" in (job.warning_message or "")

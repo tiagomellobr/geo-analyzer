@@ -1,8 +1,10 @@
 """Entrypoint web do GEO Analyzer.
 
-Esqueleto do app, health check minimo e os recursos de longa duracao (engine do
-banco e gateway de LLM). As rotas de analise entram na Fase 1; o /healthz
-completo (versao, worker) na Fase 5 (T-005.6).
+Monta o app, os recursos de longa duracao (engine do banco e gateway de LLM) e
+as rotas da Fase 1. O /healthz completo (versao, worker) e a Fase 5 (T-005.6).
+
+Na Fase 1 o job roda no proprio processo, via `BackgroundTasks`: a fila com
+worker dedicado e a Fase 11 (SPEC-011).
 """
 
 from __future__ import annotations
@@ -19,9 +21,14 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from geo_analyzer.infrastructure.db.engine import create_engine, create_session_factory
+from geo_analyzer.infrastructure.db.repositories import SqlJobRepository, SqlPageRepository
+from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
 from geo_analyzer.infrastructure.llm.availability import ModelCheck, check_model
 from geo_analyzer.infrastructure.llm.factory import build_llm_gateway
 from geo_analyzer.infrastructure.llm.openrouter import OpenRouterGateway
+from geo_analyzer.interface.api import routes as api_routes
+from geo_analyzer.interface.runner import AnalysisRunner
+from geo_analyzer.interface.web import routes as web_routes
 from geo_analyzer.settings import Settings, get_settings
 
 logger = logging.getLogger(__name__)
@@ -49,6 +56,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     http_gateway, llm_gateway = build_llm_gateway(settings, session_factory=session_factory)
     app.state.llm_gateway = llm_gateway
     app.state.model_check = await _check_model(http_gateway)
+
+    jobs = SqlJobRepository(session_factory)
+    pages = SqlPageRepository(session_factory)
+    app.state.job_repository = jobs
+    app.state.page_repository = pages
+    app.state.analysis_runner = AnalysisRunner(
+        settings=settings, jobs=jobs, pages=pages, llm=llm_gateway
+    )
+    app.state.host_resolver = SystemHostResolver()
 
     try:
         yield
@@ -95,6 +111,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             payload["db"] = "error"
             return JSONResponse(payload, status_code=503)
         return JSONResponse(payload, status_code=200)
+
+    app.include_router(api_routes.router)
+    app.include_router(web_routes.router)
 
     return app
 

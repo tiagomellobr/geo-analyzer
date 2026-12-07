@@ -1,0 +1,63 @@
+"""Disparo da analise a partir da borda HTTP.
+
+Fase 1 roda o job no proprio processo, em `BackgroundTasks`: a fila com worker
+dedicado e a Fase 11 (SPEC-011). O `AnalysisRunner` isola essa escolha, de modo
+que trocar background task por fila nao toque nas rotas.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from geo_analyzer.application.use_cases.discover_urls import DiscoverUrlsUseCase
+from geo_analyzer.application.use_cases.evaluate_page import EvaluatePageUseCase
+from geo_analyzer.application.use_cases.run_analysis import RunAnalysisUseCase
+from geo_analyzer.domain.ports.llm import LlmGateway
+from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository
+from geo_analyzer.infrastructure.http.fetcher import HttpxHtmlFetcher
+from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
+from geo_analyzer.infrastructure.http.sitemap import SitemapDiscovery
+from geo_analyzer.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+
+class AnalysisRunner:
+    """Monta e executa o `RunAnalysisUseCase` de um job."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        jobs: JobRepository,
+        pages: PageRepository,
+        llm: LlmGateway | None = None,
+    ) -> None:
+        self._settings = settings
+        self._jobs = jobs
+        self._pages = pages
+        self._llm = llm
+
+    async def run(self, job_id: str) -> None:
+        """Executa o job inteiro. Nao levanta: o estado final fica no proprio job."""
+        fetcher = HttpxHtmlFetcher(self._settings)
+        sitemap = SitemapDiscovery(self._settings)
+        try:
+            use_case = RunAnalysisUseCase(
+                jobs=self._jobs,
+                pages=self._pages,
+                fetcher=fetcher,
+                evaluate=EvaluatePageUseCase(self._llm, profile=self._settings.WEIGHT_PROFILE),
+                settings=self._settings,
+                discover=DiscoverUrlsUseCase(
+                    sitemap=sitemap,
+                    resolver=SystemHostResolver(),
+                    settings=self._settings,
+                ),
+            )
+            await use_case.execute(job_id)
+        except Exception:
+            logger.exception("execucao do job %s terminou em erro nao tratado", job_id)
+        finally:
+            await fetcher.aclose()
+            await sitemap.aclose()

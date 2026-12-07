@@ -18,8 +18,8 @@
 | Fase | Nome | Tasks | Status |
 |---|---|---|---|
 | Fase 0 | Fundação do Projeto (pré-requisito de todas as fases) | **7/7** | `concluída` ✔ |
-| Fase 1 | MVP Funcional | 8/22 | `em andamento` |
-| Fase 2 | Análise Semântica via OpenRouter | 5/6 | `em andamento` |
+| Fase 1 | MVP Funcional | **22/22** | `concluída` ✔ |
+| Fase 2 | Análise Semântica via OpenRouter | **6/6** | `concluída` ✔ |
 | Fase 3 | Resiliência de Crawling e UX de Erros | 0/4 | `não iniciada` |
 | Fase 4 | Resumos de IA e Exportação PDF | 0/5 | `não iniciada` |
 | Fase 5 | Instalação e Execução Local | 0/8 | `não iniciada` |
@@ -33,7 +33,7 @@
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 0/20 | `não iniciada` |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **20/145** | — |
+| **Total** | — | **35/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -130,7 +130,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - Lido de `WEIGHT_PROFILE` e selecionável por job; persistido em `jobs.weight_profile`
   - _Critério (TDD):_ CA-001.5c — todo perfil soma exatamente 1,0; perfil `factual` eleva `cite_sources` acima de `fluency_optimization`
 
-- [ ] **T-001.5c** Implementar o rótulo obrigatório de proxy na UI e nos exports
+- [x] **T-001.5c** Implementar o rótulo obrigatório de proxy na UI e nos exports
   - Texto "proxy heurístico de conteúdo — não é medição de citação real" em toda tela e export que mostra o score; link para a explicação do PAWC
   - Export JSON com `"score_type": "heuristic_proxy"` e `"paper_metric": null`
   - _Critério:_ CA-001.5b — asserção no HTML renderizado e no JSON exportado
@@ -141,64 +141,99 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 > `ipaddress`, `math`, `unicodedata`, `collections`, `types`, `typing`, `urllib.parse`):
 > zero FastAPI, SQLAlchemy, httpx ou Pydantic — verificado por grep.
 >
-> Pendente nesta spec: T-001.5c (rótulo de proxy na UI e nos exports) depende da
-> camada de interface e sai na parte 3; T-001.6 a T-001.11 são a parte 2 (infraestrutura).
+> Pendências desta nota foram fechadas nas partes 2 e 3: T-001.6 a T-001.11
+> (infraestrutura) e T-001.12 a T-001.18 + T-001.5c (interface). Ver a nota de
+> fechamento da Fase 1 no fim desta seção.
 
-- [ ] **T-001.6** Implementar `SitemapParser` em `infrastructure/http/sitemap.py`
+- [x] **T-001.6** Implementar `SitemapParser` em `infrastructure/http/sitemap.py`
   - Lê `Sitemap:` do `robots.txt`; fallback nos 5 caminhos da CA-001.1; sitemap index recursivo com proteção contra ciclos
   - _Critério (TDD com respx):_ CA-001.1 — sitemap simples, index aninhado, ciclo A→B→A não causa loop infinito
 
-- [ ] **T-001.7** Implementar `HttpxHtmlFetcher` em `infrastructure/http/fetcher.py`
+- [x] **T-001.7** Implementar `HttpxHtmlFetcher` em `infrastructure/http/fetcher.py`
   - `asyncio.Semaphore(CRAWL_CONCURRENCY)`, timeout por página, `User-Agent` configurável
   - _Critério (TDD com respx):_ CA-001.3 — falha de uma página não interrompe as demais; concorrência respeitada
 
-- [ ] **T-001.8** Implementar extração de conteúdo em `infrastructure/http/extractor.py`
+- [x] **T-001.8** Implementar extração de conteúdo em `infrastructure/http/extractor.py`
   - HTML → `PageContent` (texto, títulos h1–h3, links internos/externos, meta tags, JSON-LD, contagem de palavras)
   - _Critério:_ fixture HTML real produz `PageContent` com todos os campos preenchidos corretamente
 
-- [ ] **T-001.9** Implementar `DiscoverUrlsUseCase` e `RunAnalysisUseCase` em `application/use_cases/`
+- [x] **T-001.9** Implementar `DiscoverUrlsUseCase` e `RunAnalysisUseCase` em `application/use_cases/`
   - Orquestram sitemap → fetch → critérios → score → persistência, apenas via portas
   - _Critério (TDD):_ testes com mocks das portas, sem rede e sem banco; `run_analysis` com 3 páginas e 1 falha produz job `completed` com 2 páginas analisadas
 
-- [ ] **T-001.10** Criar migração `0001_initial`
+- [x] **T-001.10** Criar migração `0001_initial`
   - `jobs(id, url, status, total_pages, processed_pages, created_at, updated_at, finished_at, warning_message, error_message, weight_profile)`
   - `pages(id, job_id FK ON DELETE CASCADE, url, title, word_count, geo_score, badge, fetch_error, created_at)`
   - `criterion_results(id, page_id FK ON DELETE CASCADE, criterion, score, passed, details, evidence JSONB)`
   - **Sem coluna `user_id` em nenhuma tabela**
   - _Critério:_ `alembic upgrade head` e `downgrade base` funcionam
 
-- [ ] **T-001.11** Implementar repositórios SQLAlchemy em `infrastructure/db/repositories.py`
+- [x] **T-001.11** Implementar repositórios SQLAlchemy em `infrastructure/db/repositories.py`
   - `SqlJobRepository`, `SqlPageRepository`; conversão DBO ↔ entidade de domínio isolada em `mappers.py`
   - _Critério (integração):_ round-trip salvar/carregar preserva todos os campos da entidade
 
-- [ ] **T-001.12** Implementar `POST /analyze`
+- [x] **T-001.12** Implementar `POST /analyze`
   - Valida URL (T-001.3), cria job `pending`, redireciona para `/jobs/{id}/progress`
   - _Critério:_ URL privada retorna `400`; URL válida cria job no banco e redireciona
 
-- [ ] **T-001.13** Implementar `GET /jobs/{id}/status` (SSE)
+- [x] **T-001.13** Implementar `GET /jobs/{id}/status` (SSE)
   - `sse-starlette`, eventos da CA-001.6, `retry: 3000`, encerramento em status terminal
   - _Critério:_ cliente de teste recebe sequência de eventos até `completed`
 
-- [ ] **T-001.14** Criar templates base
+- [x] **T-001.14** Criar templates base
   - `base.html` (Tailwind CDN + HTMX), `index.html`, `progress.html` com stepper
   - Navbar sem itens de conta/login/plano
   - _Critério:_ páginas renderizam sem erro de template e sem referência a usuário autenticado
 
-- [ ] **T-001.15** Implementar `GET /jobs/{id}` (dashboard)
+- [x] **T-001.15** Implementar `GET /jobs/{id}` (dashboard)
   - Tabela de páginas, filtros por badge e ordenação via `?sort=&filter=`, paginação de 25, contadores globais, top 5 oportunidades calculadas antes do filtro
   - _Critério:_ CA-001.7 — com filtro ativo, `total_pages` e `critical_count` não mudam
 
-- [ ] **T-001.16** Implementar `GET /jobs/{id}/pages/{page_id}` (detalhe)
+- [x] **T-001.16** Implementar `GET /jobs/{id}/pages/{page_id}` (detalhe)
   - Score por critério, recomendação e evidências destacadas
   - _Critério:_ CA-001.8 verificado em teste de integração
 
-- [ ] **T-001.17** Implementar export CSV e JSON
+- [x] **T-001.17** Implementar export CSV e JSON
   - `GET /jobs/{id}/export?format=csv|json`, com `Content-Disposition: attachment`
   - _Critério:_ CSV tem cabeçalho + 1 linha por página; JSON valida contra o schema da CA-001.9
 
-- [ ] **T-001.18** Implementar `GET /` e `POST /jobs/{id}/delete`
+- [x] **T-001.18** Implementar `GET /` e `POST /jobs/{id}/delete`
   - Home lista as 20 análises mais recentes; delete remove em CASCADE
   - _Critério:_ após delete, `pages` e `criterion_results` do job não existem mais
+
+> **Fase 1 concluída** — verificado em 2026-12-07: 398 testes passando (380 sem banco,
+> 18 marcados `db`), `ruff` e `mypy --strict` limpos em 72 arquivos de `src/`.
+> O app sobe contra PostgreSQL real (`/healthz` → `{"status":"ok","db":"ok"}`) e
+> `tests/integration/test_end_to_end.py` cobre o fluxo inteiro do MVP:
+> `POST /analyze` → sitemap → crawl de 3 páginas (uma com 404) → 13 critérios →
+> GEO Score → dashboard → detalhe → export JSON, com a rede mockada por `respx`.
+>
+> **Execução em background, não em fila.** Nesta fase o job roda no próprio processo da web,
+> via `BackgroundTasks`, encapsulado em `interface/runner.py::AnalysisRunner`. A fila com
+> worker dedicado é a Fase 11 (SPEC-011); quando ela chegar, só o `AnalysisRunner` muda —
+> as rotas pedem o runner por `Depends` e não sabem como ele executa.
+>
+> **Guardas de segurança que a parte 2/3 acrescentou.** A validação de SSRF roda em dois pontos,
+> sempre **depois** da resolução DNS (CA-001.2): em `POST /analyze`, que devolve `400` e não cria
+> job para host privado, loopback, link-local, CGNAT ou que não resolve; e de novo na descoberta,
+> que é quem vê as URLs do sitemap. As URLs que o sitemap traz de **outro host** vão para
+> `skipped` com motivo `off_site`: sitemap é conteúdo de terceiro e não pode virar vetor de SSRF
+> nem de crawl alheio.
+>
+> A rota recebe a resolução por `Depends(get_host_resolver)`, então nenhum teste faz DNS real, e
+> `tests/integration/test_web_routes.py` cobre loopback, `169.254.169.254`, host que não resolve
+> e a válvula de escape `ALLOW_PRIVATE_HOSTS=true`.
+>
+> **Entregue além do escopo nominal das tasks**, porque a fase não fecha sem:
+> `application/queries/dashboard.py` (o view model puro que torna a CA-001.7 testável sem HTTP),
+> `application/queries/export.py`, `application/errors.py`, `interface/deps.py`,
+> `interface/templating.py`, `interface/runner.py`, `infrastructure/http/resolver.py`,
+> `infrastructure/db/mappers.py`, `tests/doubles.py` (dublês em memória das portas) e a página
+> `/sobre-o-score`, que é o destino do link obrigatório da CA-001.5b.
+>
+> **Correções de runtime encontradas pelos testes da parte 2.** `selectolax` 1.0 removeu o
+> backend `modest`: `extractor.py` passou a usar `LexborHTMLParser`. `RobotFileParser` expõe
+> `site_maps()`, não `.sitemaps`. Ambas quebrariam só em produção.
 
 ---
 
@@ -224,7 +259,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - `LLM_TIMEOUT_SECS`, retry 2× com backoff (2s, 8s) para 429/5xx respeitando `Retry-After`, `asyncio.Semaphore(LLM_CONCURRENCY)`
   - _Critério:_ CA-002.6/CA-002.7 — teste de 429 seguido de 200 retorna sucesso; timeout cai no fallback
 
-- [~] **T-002.5** Implementar fallback heurístico
+- [x] **T-002.5** Implementar fallback heurístico
   - Os 4 critérios subjetivos usam LLM quando disponível e a implementação heurística quando não
   - _Critério:_ CA-002.2 — sem `OPENROUTER_API_KEY`, job conclui `completed` e a UI exibe o aviso
 
@@ -244,13 +279,14 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 > então não há dependência real de schema. Quando `0001_initial` for criada, ela deve declarar
 > `down_revision = "0002_llm_cache"` para manter a cadeia linear (head único).
 >
-> **T-002.5 fica em `[~]` de propósito.** O fallback existe, está testado e é a regra do
-> `EvaluatePageUseCase`: sem chave os 13 critérios usam a heurística; com chave, cada um dos 4
-> subjetivos que falhe mantém o valor heurístico e gera aviso. Falta o que depende de camadas
-> ainda abertas: o banner na UI (templates são T-001.14) e o job concluindo `completed`
-> (`RunAnalysisUseCase` é T-001.9). O texto exato da CA-002.2 já está publicado em
-> `application/use_cases/evaluate_page.py::AI_DISABLED_WARNING`, para a UI consumir sem
-> reescrever a string.
+> **T-002.5 fechou com a Fase 1.** O fallback é a regra do `EvaluatePageUseCase`: sem chave os
+> 13 critérios usam a heurística; com chave, cada um dos 4 subjetivos que falhe mantém o valor
+> heurístico e gera aviso. O que faltava dependia de camadas então abertas e já existe: o
+> `RunAnalysisUseCase` (T-001.9) agrega o aviso em `jobs.warning_message` e conclui `completed`,
+> e o dashboard (T-001.15) o exibe. O texto exato da CA-002.2 vive em
+> `application/use_cases/evaluate_page.py::AI_DISABLED_WARNING` — a UI não reescreve a string.
+> Verificado em `tests/integration/test_end_to_end.py`, que exige `OPENROUTER_API_KEY` no HTML
+> do dashboard quando a chave não está configurada.
 >
 > Entregue além do escopo nominal das tasks, porque a fase não fecha sem:
 > `infrastructure/llm/parsing.py` (o parser tolerante exigido pela CA-002.1 quando o modelo não

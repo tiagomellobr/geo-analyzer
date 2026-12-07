@@ -1,0 +1,133 @@
+"""Dubles das portas, em memoria.
+
+Existem para que os casos de uso sejam testados sem rede e sem banco, como
+manda a regra de ouro das specs. Cada duble registra o que recebeu, para que o
+teste verifique a orquestracao e nao so o resultado final.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
+from geo_analyzer.domain.entities.job import Job, JobStatus
+from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
+
+
+class InMemoryJobRepository:
+    """`JobRepository` em dicionario, com historico de status para checar o fluxo."""
+
+    def __init__(self) -> None:
+        self.jobs: dict[str, Job] = {}
+        self.status_history: list[JobStatus] = []
+        self.saves = 0
+
+    async def add(self, job: Job) -> Job:
+        self.jobs[job.id] = job
+        self.status_history.append(job.status)
+        return job
+
+    async def get(self, job_id: str) -> Job | None:
+        return self.jobs.get(job_id)
+
+    async def save(self, job: Job) -> Job:
+        previous = self.jobs.get(job.id)
+        self.jobs[job.id] = job
+        self.saves += 1
+        if previous is None or previous.status is not job.status:
+            self.status_history.append(job.status)
+        return job
+
+    async def list_recent(self, *, limit: int = 20) -> Sequence[Job]:
+        return list(self.jobs.values())[:limit]
+
+    async def list_by_site(
+        self,
+        site_url: str,
+        *,
+        status: JobStatus | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> Sequence[Job]:
+        found = [
+            job
+            for job in self.jobs.values()
+            if job.url == site_url and (status is None or job.status is status)
+        ]
+        return found[offset : offset + limit]
+
+    async def delete(self, job_id: str) -> bool:
+        return self.jobs.pop(job_id, None) is not None
+
+
+class InMemoryPageRepository:
+    """`PageRepository` em dicionario."""
+
+    def __init__(self) -> None:
+        self.pages: dict[str, Page] = {}
+        self.results: dict[str, dict[CriterionName, CriterionResult]] = {}
+
+    async def add(self, page: Page, results: Sequence[CriterionResult] = ()) -> Page:
+        self.pages[page.id] = page
+        self.results[page.id] = {result.name: result for result in results}
+        return page
+
+    async def get(self, page_id: str) -> Page | None:
+        return self.pages.get(page_id)
+
+    async def list_for_job(self, job_id: str) -> Sequence[Page]:
+        return [page for page in self.pages.values() if page.job_id == job_id]
+
+    async def results_for_page(self, page_id: str) -> dict[CriterionName, CriterionResult]:
+        return dict(self.results.get(page_id, {}))
+
+    async def exists(self, job_id: str, url: str) -> bool:
+        return any(page.job_id == job_id and page.url == url for page in self.pages.values())
+
+
+class StubFetcher:
+    """`HtmlFetcher` que devolve o que o teste mandar, por URL."""
+
+    def __init__(self, pages: dict[str, FetchedPage]) -> None:
+        self._pages = pages
+        self.requested: list[str] = []
+
+    async def fetch(self, url: str) -> FetchedPage:
+        self.requested.append(url)
+        return self._pages.get(url) or FetchedPage(url=url, content=None, error="nao configurado")
+
+    async def fetch_many(self, urls: Sequence[str]) -> Sequence[FetchedPage]:
+        return [await self.fetch(url) for url in urls]
+
+
+class StubSitemap:
+    """`SitemapSource` com resposta fixa, ou excecao para testar falha."""
+
+    def __init__(self, result: DiscoveredUrls | Exception) -> None:
+        self._result = result
+        self.calls: list[str] = []
+
+    async def discover(self, site_url: str) -> DiscoveredUrls:
+        self.calls.append(site_url)
+        if isinstance(self._result, Exception):
+            raise self._result
+        return self._result
+
+
+class StubResolver:
+    """`HostResolver` com mapa host -> IPs."""
+
+    def __init__(
+        self,
+        ips: dict[str, tuple[str, ...]] | None = None,
+        *,
+        default: tuple[str, ...] = ("93.184.216.34",),
+    ) -> None:
+        self._ips = ips or {}
+        self._default = default
+        self.calls: list[str] = []
+
+    async def resolve(self, host: str) -> tuple[str, ...]:
+        self.calls.append(host)
+        return self._ips.get(host, self._default)

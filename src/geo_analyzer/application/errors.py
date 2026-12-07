@@ -1,0 +1,19 @@
+"""Erros da camada de aplicacao.
+
+Separados dos erros de dominio: estes nascem da orquestracao (o job nao existe,
+o job ja terminou), nao de uma regra de negocio.
+"""
+
+from __future__ import annotations
+
+
+class ApplicationError(Exception):
+    """Base dos erros de orquestracao."""
+
+
+class JobNotFound(ApplicationError):
+    """Nenhum job com o id informado."""
+
+
+class JobAlreadyFinished(ApplicationError):
+    """Job em estado terminal: nao ha o que executar."""

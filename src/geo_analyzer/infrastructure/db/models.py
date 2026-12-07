@@ -10,7 +10,18 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, String, UniqueConstraint, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -19,6 +30,72 @@ from geo_analyzer.infrastructure.db.base import Base
 
 def _uuid_str() -> str:
     return str(uuid.uuid4())
+
+
+class JobRow(Base):
+    """Uma execucao de analise sobre um site.
+
+    Sem coluna `user_id`: o sistema e single-user (premissa global 2 das specs).
+    """
+
+    __tablename__ = "jobs"
+    __table_args__ = (Index("ix_jobs_url_created_at", "url", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    weight_profile: Mapped[str] = mapped_column(String(32), nullable=False, default="geral")
+    total_pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    processed_pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    warning_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class PageRow(Base):
+    """Uma pagina analisada dentro de um job."""
+
+    __tablename__ = "pages"
+    __table_args__ = (Index("ix_pages_job_id_geo_score", "job_id", "geo_score"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    word_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    geo_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    badge: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    fetch_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class CriterionResultRow(Base):
+    """Resultado de um criterio em uma pagina."""
+
+    __tablename__ = "criterion_results"
+    __table_args__ = (
+        UniqueConstraint("page_id", "criterion", name="uq_criterion_results_page_criterion"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    page_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("pages.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    criterion: Mapped[str] = mapped_column(String(64), nullable=False)
+    score: Mapped[float] = mapped_column(Float, nullable=False)
+    passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    details: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    evidence: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
 
 
 class LlmCacheEntry(Base):
