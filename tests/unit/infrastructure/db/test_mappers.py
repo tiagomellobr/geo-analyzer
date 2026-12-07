@@ -59,6 +59,16 @@ def test_page_round_trip_traduz_badge() -> None:
     assert mappers.page_to_entity(mappers.page_to_row(page)) == page
 
 
+def test_page_round_trip_preserva_resumo_de_ia() -> None:
+    """CA-004.1: `llm_summary` vai e volta; sem IA, continua None."""
+    com = Page(id="p1", job_id="j1", url="https://site.com/a", llm_summary="Resumo da IA.")
+    sem = Page(id="p2", job_id="j1", url="https://site.com/b")
+
+    assert mappers.page_to_row(com).llm_summary == "Resumo da IA."
+    assert mappers.page_to_entity(mappers.page_to_row(com)) == com
+    assert mappers.page_to_entity(mappers.page_to_row(sem)).llm_summary is None
+
+
 def test_page_sem_badge_vira_none() -> None:
     page = Page(id="p1", job_id="j1", url="https://site.com/a", fetch_error="HTTP 500")
     row = mappers.page_to_row(page)

@@ -14,6 +14,7 @@ from geo_analyzer.application.use_cases.evaluate_page import (
     SUBJECTIVE_CRITERIA,
     EvaluatePageUseCase,
 )
+from geo_analyzer.application.use_cases.generate_summary import GenerateLlmSummaryUseCase
 from geo_analyzer.application.use_cases.run_analysis import RunAnalysisUseCase
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
@@ -69,6 +70,7 @@ def _use_case(
     discovered: DiscoveredUrls | Exception | None = None,
     settings: Settings | None = None,
     evaluate: EvaluatePageUseCase | None = None,
+    summarize: GenerateLlmSummaryUseCase | None = None,
 ) -> tuple[RunAnalysisUseCase, StubFetcher]:
     fetcher = StubFetcher(fetched)
     config = settings or _settings()
@@ -90,6 +92,7 @@ def _use_case(
         evaluate=evaluate or EvaluatePageUseCase(),
         settings=config,
         discover=discover,
+        summarize=summarize,
     )
     return use_case, fetcher
 
@@ -430,8 +433,12 @@ class _FlakyLlm:
     pagina 1 vai bem e as seguintes caem.
     """
 
-    def __init__(self, *, failing_urls: frozenset[str]) -> None:
+    def __init__(
+        self, *, failing_urls: frozenset[str], failing_summaries: frozenset[str] = frozenset()
+    ) -> None:
         self._failing = failing_urls
+        self._failing_summaries = failing_summaries
+        self.summaries: list[tuple[str, str | None]] = []
 
     @property
     def enabled(self) -> bool:
@@ -445,7 +452,10 @@ class _FlakyLlm:
         return LlmEvaluation(score=88.0, recommendation="mantenha o ritmo")
 
     async def summarize_page(self, *, page_url: str, title: str | None, scores: object) -> str:
-        return "resumo"
+        self.summaries.append((page_url, title))
+        if page_url in self._failing_summaries:
+            raise LlmUnavailable("HTTP 503")
+        return f"resumo de {page_url}"
 
 
 async def test_falha_de_ia_em_pagina_posterior_nao_se_perde() -> None:
@@ -570,3 +580,73 @@ async def test_urls_informadas_nao_registram_ignoradas() -> None:
     await use_case.execute("j1", urls=[URL_A])
 
     assert await jobs.list_skipped("j1") == []
+
+
+# ------------------------------------------------------ resumo (CA-004.1)
+
+
+async def test_resumo_de_ia_e_gravado_na_pagina() -> None:
+    """T-004.2: com gateway, o resumo vai para `pages.llm_summary`."""
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    llm = _FlakyLlm(failing_urls=frozenset())
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={URL_A: _ok(URL_A), URL_B: _falha(URL_B)},
+        discovered=DiscoveredUrls(urls=(URL_A, URL_B)),
+        evaluate=EvaluatePageUseCase(llm),
+        summarize=GenerateLlmSummaryUseCase(llm),
+    )
+
+    job = await use_case.execute("j1")
+
+    por_url = {page.url: page for page in pages.pages.values()}
+    assert por_url[URL_A].llm_summary == f"resumo de {URL_A}"
+    assert por_url[URL_B].llm_summary is None  # falha de download: nada a resumir
+    assert llm.summaries == [(URL_A, f"Titulo {URL_A}")]
+    assert job.warning_message is None
+
+
+async def test_sem_chave_o_resumo_fica_none() -> None:
+    """T-004.2: sem chave, o campo fica None e nao ha aviso extra de resumo."""
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={URL_A: _ok(URL_A)},
+        discovered=DiscoveredUrls(urls=(URL_A,)),
+        summarize=GenerateLlmSummaryUseCase(None),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert [page.llm_summary for page in pages.pages.values()] == [None]
+    assert "Resumo" not in (job.warning_message or "")
+
+
+async def test_falha_no_resumo_vira_aviso_agregado() -> None:
+    """Resumo que nao veio com a IA ligada e avisado, uma linha para o job todo."""
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    urls = (URL_A, URL_B, URL_C)
+    llm = _FlakyLlm(failing_urls=frozenset(), failing_summaries=frozenset({URL_B, URL_C}))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={url: _ok(url) for url in urls},
+        discovered=DiscoveredUrls(urls=urls),
+        evaluate=EvaluatePageUseCase(llm),
+        summarize=GenerateLlmSummaryUseCase(llm),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.status is JobStatus.COMPLETED
+    assert (job.warning_message or "").count("Resumo de IA indisponivel em 2 pagina(s).") == 1
+    resumos = {page.url: page.llm_summary for page in pages.pages.values()}
+    assert resumos == {URL_A: f"resumo de {URL_A}", URL_B: None, URL_C: None}

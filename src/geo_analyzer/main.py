@@ -26,6 +26,7 @@ from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
 from geo_analyzer.infrastructure.llm.availability import ModelCheck, check_model
 from geo_analyzer.infrastructure.llm.factory import build_llm_gateway
 from geo_analyzer.infrastructure.llm.openrouter import OpenRouterGateway
+from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.api import routes as api_routes
 from geo_analyzer.interface.runner import AnalysisRunner
 from geo_analyzer.interface.web import routes as web_routes
@@ -113,6 +114,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = settings
+    # Fora do lifespan de proposito: nao abre recurso nenhum, so aponta para o
+    # diretorio, e assim as rotas de export funcionam tambem nos testes sem lifespan.
+    app.state.pdf_cache = PdfCache.from_settings(settings)
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> JSONResponse:

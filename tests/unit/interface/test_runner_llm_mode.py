@@ -107,3 +107,27 @@ async def test_runner_sem_motivo_usa_o_gateway() -> None:
     evaluation = await runner._build_evaluate().execute(page_content(text="Texto."))
 
     assert evaluation.warnings == (AI_DISABLED_WARNING,)
+
+
+def test_runner_com_motivo_nao_gera_resumo() -> None:
+    """CA-002.3 vale tambem para o resumo (CA-004.1): modelo fora, nada de chamada."""
+    runner = AnalysisRunner(
+        settings=_settings(),
+        jobs=InMemoryJobRepository(),
+        pages=InMemoryPageRepository(),
+        llm=_AlwaysOnLlm(),  # type: ignore[arg-type]
+        llm_disabled_warning="Análise de IA desabilitada: modelo fora",
+    )
+
+    assert runner._build_summarize().enabled is False
+
+
+def test_runner_sem_motivo_gera_resumo_com_o_gateway() -> None:
+    runner = AnalysisRunner(
+        settings=_settings(),
+        jobs=InMemoryJobRepository(),
+        pages=InMemoryPageRepository(),
+        llm=_AlwaysOnLlm(),  # type: ignore[arg-type]
+    )
+
+    assert runner._build_summarize().enabled is True

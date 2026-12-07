@@ -12,6 +12,8 @@
     <div class="flex gap-2 text-xs">
       <a class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=csv">Exportar CSV</a>
       <a class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=json">Exportar JSON</a>
+      <a id="export-pdf" class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=pdf">Exportar PDF</a>
+      <a id="export-pdf-detail" class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=pdf&amp;detail=true" title="PDF com uma seção por página">PDF detalhado</a>
     </div>
   </div>
 

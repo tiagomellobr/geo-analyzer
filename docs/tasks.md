@@ -21,7 +21,7 @@
 | Fase 1 | MVP Funcional | **22/22** | `concluída` ✔ |
 | Fase 2 | Análise Semântica via OpenRouter | **6/6** | `concluída` ✔ |
 | Fase 3 | Resiliência de Crawling e UX de Erros | **4/4** | `concluída` ✔ |
-| Fase 4 | Resumos de IA e Exportação PDF | 0/5 | `não iniciada` |
+| Fase 4 | Resumos de IA e Exportação PDF | **5/5** | `concluída` ✔ |
 | Fase 5 | Instalação e Execução Local | 0/8 | `não iniciada` |
 | Fase 6 | Seleção de Páginas | 0/7 | `não iniciada` |
 | Fase 7 | Histórico, Comparação e Agendamentos | 0/6 | `não iniciada` |
@@ -33,7 +33,7 @@
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 0/20 | `não iniciada` |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **39/145** | — |
+| **Total** | — | **44/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -367,26 +367,78 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-004 — Resumos LLM por Página e Exportação PDF
 
-- [ ] **T-004.1** Criar migração `0003_llm_summary` (coluna `pages.llm_summary TEXT`)
+- [x] **T-004.1** Criar migração `0003_llm_summary` (coluna `pages.llm_summary TEXT`)
+  - `down_revision = "0015_skipped_urls"`: número reservado, ordem da cadeia (head único `0003_llm_summary`)
+  - `PageRow.llm_summary` + mappers nos dois sentidos; o `SqlPageRepository.add` já grava o campo
+  - O banco de teste passou a ser recriado a partir dos modelos uma vez por execução (`tests/conftest.py`): `create(checkfirst=True)` não acrescenta coluna nova a tabela que já existe
   - _Critério:_ upgrade/downgrade sem erro
 
-- [ ] **T-004.2** Implementar `GenerateLlmSummaryUseCase`
-  - Prompt com os 9 scores + título → parágrafo de 3–5 frases; executado ao final da análise da página
+- [x] **T-004.2** Implementar `GenerateLlmSummaryUseCase`
+  - `application/use_cases/generate_summary.py`. Prompt com os scores dos **8 critérios pontuáveis** + título → parágrafo de 3–5 frases; executado ao final da análise da página (`RunAnalysisUseCase._summary_for`), antes de gravá-la
+  - Título passou para dentro do bloco `<content>` (é dado da página); `parse_summary` normaliza para um parágrafo e corta em 1500 caracteres
+  - Falha do LLM → `None` + aviso agregado no `_LlmTally` (`Resumo de IA indisponivel em N pagina(s).`); IA desligada → nem tenta, nem avisa de novo
+  - `AnalysisRunner._build_summarize` aplica a mesma regra da avaliação: modelo indisponível (CA-002.3) não é consultado
   - _Critério (TDD):_ com gateway mockado, resumo é persistido; sem chave, campo fica `None`
 
-- [ ] **T-004.3** Exibir resumo no detalhe da página e incluir nos exports
-  - Card com ícone de IA; coluna adicional no CSV; campo no JSON
+- [x] **T-004.3** Exibir resumo no detalhe da página e incluir nos exports
+  - Card `#llm-summary` com ícone de IA (SVG inline), texto escapado; não renderiza sem resumo
+  - Coluna `llm_summary` no fim da linha do CSV (colunas existentes não mudam de posição); campo `llm_summary` no JSON
   - _Critério:_ CA-004.1 verificado nos três formatos
 
-- [ ] **T-004.4** Implementar gerador de PDF em `infrastructure/pdf/report.py`
-  - ReportLab; capa + tabela de páginas + seções por página com `?detail=true`; fonte DejaVu registrada para acentuação
+- [x] **T-004.4** Implementar gerador de PDF em `infrastructure/pdf/report.py`
+  - DTO `JobReport` em `application/queries/report.py` (função pura, sem banco); `render_job_report(report) -> bytes`
+  - ReportLab; capa + tabela de páginas + seções por página com `?detail=true`; DejaVu Sans regular e negrito versionadas em `infrastructure/pdf/fonts/` com `LICENSE`
+  - Rótulo de proxy na capa, na tabela e no rodapé de toda folha (CA-001.5b); texto de terceiros escapado para o markup do `Paragraph`
   - Executado via `asyncio.to_thread`
-  - _Critério:_ CA-004.2 — PDF abre sem erro, contém acentos corretos e o número esperado de páginas
+  - _Critério:_ CA-004.2 — PDF abre sem erro, contém acentos corretos e o número esperado de páginas (lido de volta com `pypdf`)
 
-- [ ] **T-004.5** Implementar cache de PDF e rota de export
-  - `GET /jobs/{id}/export?format=pdf[&detail=true]`; cache em `PDF_CACHE_DIR` por 10 min chaveado por `job_id+detail`
-  - Botão "Exportar PDF" no dashboard ao lado de CSV/JSON
+- [x] **T-004.5** Implementar cache de PDF e rota de export
+  - `GET /jobs/{id}/export?format=pdf[&detail=true]`; `PdfCache` em `infrastructure/pdf/cache.py`, 10 min por `mtime`, chaveado por `job_id+detail`; só job terminal é cacheado
+  - Diretório `0700`, recusado se for de outro usuário, nome seguro contra `../`, gravação atômica, poda dos vencidos; erro de disco nunca derruba o export
+  - Excluir o job remove os PDFs dele do cache (`PdfCache.invalidate`, chamado por `delete_job`)
+  - Botões "Exportar PDF" e "PDF detalhado" no dashboard ao lado de CSV/JSON
   - _Critério:_ segunda requisição em menos de 10 min não regenera o arquivo (verificado por mtime)
+
+> **Fase 4 concluída** — verificada em 2026-12-07: 503 testes passando (451 → 503), `ruff` e
+> `mypy --strict` limpos em 77 arquivos, `alembic check` sem drift, head único `0003_llm_summary`
+> (upgrade → downgrade → upgrade testado no banco de desenvolvimento). O round-trip de
+> `pages.llm_summary` roda contra o PostgreSQL real. Os testes do PDF leem o arquivo de volta com
+> `pypdf` (dev dependency nova, junto com `types-reportlab` para o mypy) e conferem texto acentuado,
+> rótulo de proxy em toda folha, número de folhas e a DejaVu embutida.
+>
+> **Verificado também de ponta a ponta pela rota `POST /analyze`, com a API real**
+> (`deepseek/deepseek-v4.1-flash-1017`) contra um site servido em `127.0.0.1`: job de 2 páginas
+> conclui `completed` sem aviso, com um resumo de 4 frases em português por página, gravado em
+> `pages.llm_summary`, presente no JSON e no card do detalhe. `?format=pdf` devolve PDF de 2 folhas;
+> a segunda requisição sai do cache (mesmo `mtime`, bytes idênticos, ~20ms contra ~95ms);
+> `&detail=true` gera arquivo próprio no cache (6 folhas: cada seção com 13 critérios e resumo ocupa
+> duas). Diretório de cache criado com `0700`.
+>
+> **Decisões tomadas na fase:**
+>
+> 1. **"9 scores" na task virou "8 critérios pontuáveis"**, como a CA-004.1 diz. O anti-padrão e os
+>    informativos não entram no prompt do resumo.
+> 2. **Título no bloco de dados.** O prompt de resumo da Fase 2 punha o título da página fora de
+>    `<content>`, no texto de instrução: uma página com título forjado podia instruir o modelo.
+> 3. **PDF de job em andamento não é cacheado.** A CA pedia cache por 10 min sem distinguir; um
+>    retrato parcial congelado enquanto o job ainda grava páginas seria um relatório errado. A spec
+>    foi reescrita para dizer isso.
+> 4. **Falha do resumo avisa.** Sem aviso, o usuário veria páginas sem card e não saberia se a IA
+>    estava desligada ou falhou. Uma linha agregada por job, no mesmo `_LlmTally` da Fase 2.
+> 5. **Default do cache é um subdiretório do temporário** (`geo-analyzer-pdf`), não a raiz dele: a
+>    poda de vencidos precisa de um diretório só seu, e o `0700` + checagem de dono protegem contra
+>    outro usuário da máquina pré-criar o diretório.
+>
+> **Correção pós-fase (2026-12-07, auditoria da Fase 4):** o PDF referenciava **Helvetica não
+> embutida** além da DejaVu. `pdffonts` mostrou; o teste só exigia "alguma" fonte DejaVu e passava.
+> Causa: a `Table` do ReportLab seleciona a fonte padrão da célula antes de desenhar o
+> `Paragraph`. Agora todo `TableStyle` declara `FONTNAME` DejaVu e o documento abre com
+> `initialFontName` DejaVu; o teste exige que **todas** as fontes do PDF sejam DejaVu (falhou antes
+> da correção, passa depois).
+>
+> A mesma auditoria achou o PDF de job **excluído** ficando no cache até a próxima poda; o plano
+> empurrava essa invalidação para fases futuras. Como a exclusão já existe, ela foi feita aqui:
+> `delete_job` chama `PdfCache.invalidate`. 505 testes passando.
 
 ---
 
@@ -945,7 +997,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 |---|---|---|
 | `0001_initial` | SPEC-001 | `jobs`, `pages`, `criterion_results` |
 | `0002_llm_cache` | SPEC-002 | `llm_cache` |
-| `0003_llm_summary` | SPEC-004 | `pages.llm_summary` |
+| `0003_llm_summary` | SPEC-004 | `pages.llm_summary` — **criada**, encadeada após `0015_skipped_urls` |
 | `0004_discovered_pages` | SPEC-006 | `job_discovered_urls`, `jobs.pages_list` |
 | `0005_history_schedules` | SPEC-007 | `scheduled_analyses`, `jobs.regression_note` |
 | `0006_action_plan` | SPEC-008 | `rewrite_suggestions`, `pages.current_rank` |
@@ -957,5 +1009,8 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | `0012_idempotency` | SPEC-014 | `idempotency_keys`, índice único `pages(job_id,url)` |
 | `0013_webhooks` | SPEC-016 | `webhooks`, `webhook_deliveries` |
 | `0014_visibility_simulation` | SPEC-022 | `simulations`, `simulation_sources`, `simulation_runs`, `simulation_scores` |
+| `0015_skipped_urls` | SPEC-003 | `job_skipped_urls` — criada na Fase 3 com o próximo número livre, encadeada após `0001_initial` |
+
+Ordem real de aplicação hoje: `0002_llm_cache` → `0001_initial` → `0015_skipped_urls` → `0003_llm_summary` (head). O número identifica a spec; quem define a ordem é o `down_revision`, e cada revisão reservada, ao ser criada, aponta para o head da vez.
 
 Nenhuma migração cria tabelas de usuários, sessões, organizações, assinaturas, uso por plano ou tokens de API.

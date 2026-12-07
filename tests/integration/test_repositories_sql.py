@@ -8,6 +8,7 @@ no SQL e o CASCADE da exclusao (CA-016.3).
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -231,6 +232,26 @@ async def test_page_add_grava_resultados(session_factory: async_sessionmaker[Asy
     assert guardada.geo_score == pytest.approx(76.5)
     assert set(criterios) == {CriterionName.CITE_SOURCES, CriterionName.KEYWORD_STUFFING}
     assert criterios[CriterionName.CITE_SOURCES].evidence == ("https://a.org", "https://b.org")
+
+
+async def test_resumo_de_ia_persiste_no_postgres(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-004.1: `pages.llm_summary` (migracao 0003) grava texto e NULL."""
+    await SqlJobRepository(session_factory).add(_job("rt-resumo"))
+    repo = SqlPageRepository(session_factory)
+    await repo.add(
+        replace(_page("pr-com", "rt-resumo", score=70.0), llm_summary="Resumo com acentuação.")
+    )
+    await repo.add(_page("pr-sem", "rt-resumo", score=40.0))
+
+    com = await repo.get("pr-com")
+    sem = await repo.get("pr-sem")
+
+    assert com is not None and com.llm_summary == "Resumo com acentuação."
+    assert sem is not None and sem.llm_summary is None
+    listadas = {page.id: page.llm_summary for page in await repo.list_for_job("rt-resumo")}
+    assert listadas == {"pr-com": "Resumo com acentuação.", "pr-sem": None}
 
 
 async def test_list_for_job_ordena_por_score_desc_com_falha_no_fim(

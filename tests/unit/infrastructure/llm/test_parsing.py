@@ -65,3 +65,18 @@ def test_resumo() -> None:
 
     with pytest.raises(LlmUnavailable):
         parse_summary("   ")
+
+
+def test_resumo_vira_um_paragrafo_so() -> None:
+    assert (
+        parse_summary("Primeira frase.\n\nSegunda   frase.\n") == "Primeira frase. Segunda frase."
+    )
+
+
+def test_resumo_longo_e_cortado() -> None:
+    from geo_analyzer.infrastructure.llm.parsing import MAX_SUMMARY_CHARS
+
+    resumo = parse_summary("palavra " * 1000)
+
+    assert len(resumo) <= MAX_SUMMARY_CHARS + 1
+    assert resumo.endswith("…")

@@ -29,6 +29,9 @@ from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 ResultsByPage = Mapping[str, Mapping[CriterionName, CriterionResult]]
 
 BASE_COLUMNS = ("url", "title", "word_count", "geo_score", "badge", "fetch_error")
+SUMMARY_COLUMN = "llm_summary"
+"""Coluna adicional da CA-004.1. Vai depois dos criterios, no fim da linha, para
+que as colunas existentes nao mudem de posicao para quem le o CSV por indice."""
 
 
 def criterion_columns() -> tuple[CriterionName, ...]:
@@ -53,7 +56,7 @@ def build_csv(
 
     columns = criterion_columns()
     writer = csv.writer(buffer)
-    writer.writerow([*BASE_COLUMNS, *(name.value for name in columns)])
+    writer.writerow([*BASE_COLUMNS, *(name.value for name in columns), SUMMARY_COLUMN])
 
     for page in pages:
         page_results = results.get(page.id, {})
@@ -69,6 +72,7 @@ def build_csv(
                     "" if name not in page_results else f"{page_results[name].score:.1f}"
                     for name in columns
                 ),
+                page.llm_summary or "",
             ]
         )
     for item in skipped:
@@ -110,6 +114,7 @@ def build_json(
                 "geo_score": page.geo_score,
                 "badge": page.badge.value if page.badge else None,
                 "fetch_error": page.fetch_error,
+                "llm_summary": page.llm_summary,
                 "criteria": {
                     name.value: {
                         "score": result.score,

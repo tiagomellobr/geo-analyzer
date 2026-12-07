@@ -88,6 +88,8 @@ O sistema é organizado em círculos concêntricos onde as dependências apontam
 2. **Application (casos de uso) — `src/geo_analyzer/application/`**
    - Orquestração do fluxo (`DiscoverUrlsUseCase`, `RunAnalysisUseCase`, `EvaluatePageUseCase`, `GenerateLlmSummaryUseCase`, `CompareJobsUseCase`).
    - Depende **apenas** do domínio. Recebe as portas por injeção no construtor.
+   - Consultas de leitura são funções puras em `application/queries/` (`build_dashboard`, `build_csv`/`build_json`, `build_report`): recebem entidades e devolvem view model ou DTO. O PDF da Fase 4 nasce assim — `build_report` monta o `JobReport` e o gerador em `infrastructure/pdf/` só desenha, sem consultar banco.
+   - `GenerateLlmSummaryUseCase` (Fase 4) roda ao fim da análise de cada página, chamado pelo `RunAnalysisUseCase`; como a avaliação, devolve `None` em vez de falhar quando a IA falta.
    - `EvaluatePageUseCase` (implementado na Fase 2, previsto aqui como `AnalyzePageUseCase`) é onde o LLM entra e, principalmente, onde ele pode faltar: avalia os 13 critérios pela heurística e substitui os 4 subjetivos pelo veredito do LLM quando ele responde. Nenhuma falha de LLM reprova uma página.
 
 3. **Infrastructure (adaptadores técnicos) — `src/geo_analyzer/infrastructure/`**
@@ -129,12 +131,15 @@ geo-analyzer/
 │   ├── settings.py              # pydantic-settings (.env)
 │   ├── domain/
 │   │   ├── entities/ · criteria/ · ports/ · errors.py
-│   ├── application/use_cases/   # evaluate_page.py (+ discover_urls, run_analysis…)
+│   ├── application/
+│   │   ├── use_cases/           # discover_urls · evaluate_page · run_analysis · generate_summary
+│   │   └── queries/             # dashboard · export (CSV/JSON) · report (DTO do PDF)
 │   ├── infrastructure/
 │   │   ├── db/                  # base · engine · models (DBOs) · repositories
 │   │   ├── llm/                 # openrouter · prompts · parsing · cache · sql_cache
 │   │   │                        # · availability (check do modelo) · factory (montagem)
-│   │   ├── http/ · pdf/ · webhooks/ · maintenance/
+│   │   ├── pdf/                 # report (ReportLab) · cache (PDF_CACHE_DIR) · fonts/ (DejaVu + LICENSE)
+│   │   ├── http/ · webhooks/ · maintenance/
 │   └── interface/
 │       ├── web/ (rotas HTML) · api/ (REST) · templates/ · static/
 └── tests/
@@ -337,7 +342,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-07):** Fases 0, 1, 2 e 3 concluídas (39/145 tasks); as 12 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-07):** Fases 0, 1, 2, 3 e 4 concluídas (44/145 tasks); as 11 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
 **Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Job executado em `BackgroundTasks` (a fila é a Fase 11)
@@ -358,7 +363,9 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-003](specs.md#spec-003--resiliência-de-crawling-e-ux-de-erros)
 
 ### Fase 4 — Resumos de IA e Exportação PDF
-**Status:** `não iniciada`
+**Status:** `concluída` ✔ — resumo de 3–5 frases por página gravado em `pages.llm_summary` (card no detalhe, campo no JSON, coluna no CSV) e PDF nativo via ReportLab com capa, tabela e seção por página (`?detail=true`), DejaVu embutida e cache de 10 min em `PDF_CACHE_DIR`. Verificada contra a API real e de ponta a ponta pela rota `POST /analyze`
+**Nota de schema:** `0003_llm_summary` leva o número reservado mas encadeia depois de `0015_skipped_urls`, o head da Fase 3. A ordem real de aplicação é `0002` → `0001` → `0015` → `0003`; as próximas reservadas apontam para o head da vez
+**Nota de cache:** só job terminal entra no cache de PDF, e excluir o job remove os PDFs dele (`PdfCache.invalidate`). Qualquer operação que venha a alterar um job já concluído usa o mesmo `invalidate`
 **Objetivo:** resumo por página gerado pelo LLM e PDF nativo via ReportLab.
 **Specs:** [SPEC-004](specs.md#spec-004--resumos-llm-por-página-e-exportação-pdf)
 

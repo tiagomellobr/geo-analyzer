@@ -71,6 +71,7 @@ def page_to_entity(row: PageRow) -> Page:
         geo_score=row.geo_score,
         badge=Badge(row.badge) if row.badge else None,
         fetch_error=row.fetch_error,
+        llm_summary=row.llm_summary,
     )
 
 
@@ -84,6 +85,7 @@ def page_to_row(page: Page) -> PageRow:
         geo_score=page.geo_score,
         badge=page.badge.value if page.badge else None,
         fetch_error=page.fetch_error,
+        llm_summary=page.llm_summary,
     )
 
 

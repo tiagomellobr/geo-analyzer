@@ -309,29 +309,38 @@ Sites reais respondem com rate limit, erros transitórios e sitemaps malformados
 
 ### SPEC-004 — Resumos LLM por Página e Exportação PDF
 
-**Status:** ready
+**Status:** done
 **Fase:** 4 — Resumos de IA e Exportação PDF
 
 #### Critérios de Aceitação
 
 **CA-004.1 — Resumo por página**
-- Ao final da análise: prompt com os scores dos 8 critérios pontuáveis + título da página → parágrafo de 3–5 frases
+- Ao final da análise de cada página baixada com sucesso: prompt com os scores dos 8 critérios pontuáveis (sem o anti-padrão nem os 4 informativos) + título da página → um parágrafo de 3–5 frases
+- O título vem da página e é dado de terceiros: viaja dentro do bloco `<content>...</content>` junto com os scores, com a mesma contenção de prompt injection da CA-002.4
+- A resposta é normalizada para um parágrafo só (quebras de linha viram espaço) e limitada a 1500 caracteres
 - Armazenado em `pages.llm_summary TEXT` (migração `0003_llm_summary`)
-- Exibido no detalhe da página como card visual com ícone de IA
-- Incluído no export JSON e como coluna adicional no export CSV
-- Sem `OPENROUTER_API_KEY`: coluna fica `NULL` e o card não é renderizado
+- Exibido no detalhe da página como card visual com ícone de IA; o texto do LLM é escapado, nunca interpretado como HTML
+- Incluído no export JSON (campo `llm_summary` por página, `null` sem resumo) e como coluna adicional `llm_summary` no export CSV, **no fim da linha**, para que as colunas existentes não mudem de posição
+- Sem `OPENROUTER_API_KEY`, ou com a IA desligada pela verificação de modelo (CA-002.3): o LLM não é chamado, a coluna fica `NULL` e o card não é renderizado
+- Falha do LLM no resumo (timeout, 429 esgotado, resposta vazia) não reprova a página: a coluna fica `NULL` e o job recebe **um** aviso agregado, `Resumo de IA indisponivel em N pagina(s).`
 
 **CA-004.2 — Exportação PDF nativa**
-- `GET /jobs/{job_id}/export?format=pdf` → download do PDF
-- Estrutura: capa (URL, data, GEO Score médio, badge) + tabela de páginas + seção por página quando `?detail=true`
+- `GET /jobs/{job_id}/export?format=pdf[&detail=true]` → download do PDF (`geo-analyzer-{job_id}.pdf`, ou `geo-analyzer-{job_id}-detalhado.pdf` com `detail=true`); job inexistente → 404
+- Estrutura: capa (URL, data da análise em UTC, GEO Score médio, badge, contadores, aviso/falha do job) + tabela de páginas (score decrescente, falhas de download no fim) + uma seção por página quando `?detail=true` (score, card de resumo da IA quando houver, critérios agrupados como no detalhe da UI). Uma seção pode ocupar mais de uma folha
+- Rótulo de proxy (CA-001.5b) na capa, ao fim da tabela e no rodapé de toda folha
 - Gerado com **ReportLab** (sem browser, Chrome ou Puppeteer)
-- Fonte com suporte a acentuação registrada explicitamente (DejaVu Sans embutida no pacote)
-- Cache do PDF gerado em `PDF_CACHE_DIR` (default: diretório temporário do sistema) por 10 minutos, chaveado por `job_id + detail`
-- Geração executada em thread separada (`asyncio.to_thread`) para não bloquear o event loop
+- Fonte com suporte a acentuação registrada explicitamente: DejaVu Sans (regular e negrito) embutida no pacote, com a licença ao lado. É a **única** fonte do PDF: nenhuma fonte padrão (Helvetica etc.) é referenciada, nem nas células de tabela
+- Cache do PDF gerado em `PDF_CACHE_DIR` por 10 minutos (idade = `mtime` do arquivo), chaveado por `job_id + detail`. Com `PDF_CACHE_DIR` vazio, o cache fica no subdiretório `geo-analyzer-pdf` do diretório temporário do sistema
+- Só job em estado terminal entra no cache: o PDF de um job em andamento é sempre gerado de novo, para não congelar um retrato parcial por 10 minutos
+- Excluir o job (`POST /jobs/{id}/delete`) remove os PDFs dele do cache na hora
+- O cache nunca derruba o export: diretório criado com permissão `0700`, ignorado se pertencer a outro usuário, nome de arquivo sem o `job_id` cru quando ele foge de `[A-Za-z0-9_-]`, gravação atômica, PDFs vencidos removidos a cada gravação; qualquer erro de disco vira log e o PDF sai sem cache
+- Geração e acesso ao disco executados em thread separada (`asyncio.to_thread`) para não bloquear o event loop
+- Dashboard: botões "Exportar PDF" e "PDF detalhado" ao lado de CSV/JSON
 
 #### Restrições Técnicas
-- Dependências: `reportlab`; fonte TTF versionada em `src/geo_analyzer/infrastructure/pdf/fonts/`
-- A montagem do PDF recebe um DTO já pronto da camada de aplicação (não consulta banco)
+- Dependências: `reportlab`; fonte TTF versionada em `src/geo_analyzer/infrastructure/pdf/fonts/`. Só para desenvolvimento: `pypdf` (os testes leem o PDF de volta para conferir texto, acentos e número de folhas) e `types-reportlab` (mypy strict)
+- A montagem do PDF recebe um DTO já pronto da camada de aplicação (`JobReport`, em `application/queries/report.py`) e não consulta banco
+- A migração `0003_llm_summary` encadeia depois de `0015_skipped_urls` (head da Fase 3): o número é o reservado, a ordem é a da cadeia
 
 #### Dependências
 - SPEC-001, SPEC-002
@@ -430,7 +439,7 @@ make worker       # python -m geo_analyzer.worker
 | `LOG_FORMAT` | `pretty` | `pretty` ou `json` |
 | `LOG_LEVEL` | `info` | Nível de log |
 | `OTLP_ENDPOINT` | vazio | Exportação de traces (opcional) |
-| `PDF_CACHE_DIR` | temp do SO | Cache de PDFs gerados |
+| `PDF_CACHE_DIR` | subdiretório `geo-analyzer-pdf` do temp do SO | Cache de PDFs gerados (CA-004.2) |
 
 **CA-005.7 — Health check**
 - `GET /healthz` retorna `200 {"status":"ok","version":"<versão>","db":"ok","worker":"ok|stale|absent"}`

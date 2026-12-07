@@ -18,7 +18,10 @@ from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
 
+_WHITESPACE_RE = re.compile(r"\s+")
+
 MAX_RECOMMENDATION_CHARS = 1200
+MAX_SUMMARY_CHARS = 1500
 
 
 def parse_evaluation(raw: str) -> LlmEvaluation:
@@ -32,10 +35,17 @@ def parse_evaluation(raw: str) -> LlmEvaluation:
 
 
 def parse_summary(raw: str) -> str:
-    """Resumo textual; `LlmUnavailable` quando o modelo devolve nada util."""
-    text = _strip_fences(raw).strip()
+    """Resumo textual em um paragrafo; `LlmUnavailable` quando nao ha nada util.
+
+    Quebras de linha viram espaco (o card e o PDF mostram um paragrafo so) e o
+    texto e limitado a `MAX_SUMMARY_CHARS`, para que um modelo prolixo nao
+    estoure a coluna nem o layout.
+    """
+    text = _WHITESPACE_RE.sub(" ", _strip_fences(raw)).strip()
     if not text:
         raise LlmUnavailable("resumo vazio na resposta do LLM")
+    if len(text) > MAX_SUMMARY_CHARS:
+        text = text[:MAX_SUMMARY_CHARS].rstrip() + "…"
     return text
 
 

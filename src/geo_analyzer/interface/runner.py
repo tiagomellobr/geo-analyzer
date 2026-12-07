@@ -11,6 +11,7 @@ import logging
 
 from geo_analyzer.application.use_cases.discover_urls import DiscoverUrlsUseCase
 from geo_analyzer.application.use_cases.evaluate_page import EvaluatePageUseCase
+from geo_analyzer.application.use_cases.generate_summary import GenerateLlmSummaryUseCase
 from geo_analyzer.application.use_cases.run_analysis import RunAnalysisUseCase
 from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository
@@ -58,6 +59,7 @@ class AnalysisRunner:
                     resolver=SystemHostResolver(),
                     settings=self._settings,
                 ),
+                summarize=self._build_summarize(),
             )
             await use_case.execute(job_id)
         except Exception:
@@ -65,6 +67,11 @@ class AnalysisRunner:
         finally:
             await fetcher.aclose()
             await sitemap.aclose()
+
+    def _build_summarize(self) -> GenerateLlmSummaryUseCase:
+        """Resumo por pagina (CA-004.1). Mesma regra da avaliacao: IA desligada
+        pela verificacao de modelo nao e consultada."""
+        return GenerateLlmSummaryUseCase(None if self._llm_disabled_warning else self._llm)
 
     def _build_evaluate(self) -> EvaluatePageUseCase:
         if self._llm_disabled_warning:

@@ -10,6 +10,7 @@ pela `API_KEY`.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated
@@ -32,6 +33,7 @@ from geo_analyzer.interface.deps import (
     HostResolverDep,
     JobRepositoryDep,
     PageRepositoryDep,
+    PdfCacheDep,
     RunnerDep,
     SettingsDep,
 )
@@ -202,10 +204,17 @@ async def page_detail(
 
 
 @router.post("/jobs/{job_id}/delete")
-async def delete_job(job_id: str, jobs: JobRepositoryDep) -> RedirectResponse:
-    """CA-001.10: exclusao em cascata; paginas e criterios caem com o job."""
+async def delete_job(
+    job_id: str, jobs: JobRepositoryDep, pdf_cache: PdfCacheDep
+) -> RedirectResponse:
+    """CA-001.10: exclusao em cascata; paginas e criterios caem com o job.
+
+    Os PDFs do job em cache (CA-004.2) saem junto: dado de job excluido nao
+    fica no disco esperando a poda.
+    """
     if not await jobs.delete(job_id):
         raise HTTPException(status_code=404, detail="job nao encontrado")
+    await asyncio.to_thread(pdf_cache.invalidate, job_id)
     return RedirectResponse("/", status_code=303)
 
 

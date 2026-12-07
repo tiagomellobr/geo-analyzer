@@ -74,6 +74,8 @@ class PageRow(Base):
     geo_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     badge: Mapped[str | None] = mapped_column(String(16), nullable=True)
     fetch_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    llm_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """Resumo de 3-5 frases gerado pelo LLM (CA-004.1). NULL sem IA."""
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

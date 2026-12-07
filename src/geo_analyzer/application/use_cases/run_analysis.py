@@ -12,6 +12,8 @@ Regras que o fluxo garante:
 - sitemap ausente ou invalido conclui como `completed` com aviso (CA-003.2);
 - URL ignorada na descoberta (robots.txt, outro host) e gravada com o motivo em
   `job_skipped_urls`, e o aviso do job resume a contagem por motivo (CA-003.3);
+- ao fim da analise de cada pagina, o LLM gera o resumo em `pages.llm_summary`
+  (CA-004.1); sem IA ou com falha dela, o resumo fica `None` e o job segue;
 - pagina ja gravada nao e baixada de novo, o que torna o job reassumivel
   (CA-014.3);
 - cancelamento externo interrompe o laco (CA-012.1).
@@ -33,6 +35,7 @@ from geo_analyzer.application.use_cases.evaluate_page import (
     EvaluatePageUseCase,
     PageEvaluation,
 )
+from geo_analyzer.application.use_cases.generate_summary import GenerateLlmSummaryUseCase
 from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
@@ -63,6 +66,8 @@ class _LlmTally:
     disabled_warning: str | None = None
     pages: int = 0
     criteria: set[CriterionName] = field(default_factory=set)
+    missing_summaries: int = 0
+    """Paginas em que a IA estava ligada e o resumo (CA-004.1) nao veio."""
 
     def observe(self, evaluation: PageEvaluation) -> None:
         if evaluation.llm_disabled:
@@ -74,15 +79,27 @@ class _LlmTally:
             self.pages += 1
             self.criteria.update(evaluation.llm_fallback_criteria)
 
+    def observe_summary(self, summary: str | None) -> None:
+        if summary is None:
+            self.missing_summaries += 1
+
     @property
     def warning(self) -> str | None:
         """Uma linha, ou nada. IA desligada tem precedencia: explica tudo."""
         if self.disabled_warning:
             return self.disabled_warning
-        if not self.pages:
-            return None
-        nomes = ", ".join(sorted(criterion.value for criterion in self.criteria))
-        return f"IA indisponivel em {self.pages} pagina(s): {nomes} avaliado(s) por heuristica."
+        criterios: str | None = None
+        if self.pages:
+            nomes = ", ".join(sorted(criterion.value for criterion in self.criteria))
+            criterios = (
+                f"IA indisponivel em {self.pages} pagina(s): {nomes} avaliado(s) por heuristica."
+            )
+        resumos = (
+            f"Resumo de IA indisponivel em {self.missing_summaries} pagina(s)."
+            if self.missing_summaries
+            else None
+        )
+        return _join(criterios, resumos)
 
 
 class RunAnalysisUseCase:
@@ -97,6 +114,7 @@ class RunAnalysisUseCase:
         evaluate: EvaluatePageUseCase,
         settings: Settings,
         discover: DiscoverUrlsUseCase | None = None,
+        summarize: GenerateLlmSummaryUseCase | None = None,
     ) -> None:
         self._jobs = jobs
         self._pages = pages
@@ -104,6 +122,7 @@ class RunAnalysisUseCase:
         self._evaluate = evaluate
         self._settings = settings
         self._discover = discover
+        self._summarize = summarize
 
     async def execute(self, job_id: str, *, urls: Sequence[str] | None = None) -> Job:
         """Roda o job. Erro de orquestracao reprova o job em vez de propagar."""
@@ -205,6 +224,7 @@ class RunAnalysisUseCase:
                     fetched.content, profile=job.weight_profile
                 )
                 tally.observe(evaluation)
+                summary = await self._summary_for(url, fetched.content.title, evaluation, tally)
                 await self._pages.add(
                     Page(
                         id=str(uuid.uuid4()),
@@ -214,6 +234,7 @@ class RunAnalysisUseCase:
                         word_count=fetched.content.word_count,
                         geo_score=evaluation.score.value,
                         badge=Badge.from_score(evaluation.score.value),
+                        llm_summary=summary,
                     ),
                     list(evaluation.results.values()),
                 )
@@ -223,6 +244,26 @@ class RunAnalysisUseCase:
             await self._jobs.save(_with_progress(current, processed=analyzed + failed))
 
         return analyzed, failed, tally
+
+    async def _summary_for(
+        self,
+        url: str,
+        title: str | None,
+        evaluation: PageEvaluation,
+        tally: _LlmTally,
+    ) -> str | None:
+        """Resumo da pagina (CA-004.1), ou None sem IA.
+
+        IA desligada para o job ja tem aviso proprio: nao se tenta o resumo nem
+        se conta a ausencia dele, que e esperada.
+        """
+        if self._summarize is None or not self._summarize.enabled or evaluation.llm_disabled:
+            return None
+        summary = await self._summarize.execute(
+            page_url=url, title=title, results=evaluation.results
+        )
+        tally.observe_summary(summary)
+        return summary
 
     async def _advance(self, job: Job, status: JobStatus) -> Job:
         return await self._jobs.save(job.transition_to(status, now=_now()))

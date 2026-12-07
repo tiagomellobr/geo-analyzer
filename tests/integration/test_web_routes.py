@@ -11,7 +11,9 @@ import csv
 import dataclasses
 import io
 import json
+import os
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -22,10 +24,13 @@ from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResul
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
+from geo_analyzer.infrastructure.pdf import report as pdf_report
+from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.deps import (
     get_host_resolver,
     get_job_repository,
     get_page_repository,
+    get_pdf_cache,
     get_runner,
 )
 from geo_analyzer.main import create_app
@@ -72,8 +77,17 @@ def runner() -> SpyRunner:
 
 
 @pytest.fixture
+def pdf_cache(tmp_path: Path) -> PdfCache:
+    """Cache de PDF isolado por teste: nada vai para o temporario do sistema."""
+    return PdfCache(tmp_path / "pdf-cache")
+
+
+@pytest.fixture
 def web_app(
-    jobs: InMemoryJobRepository, pages: InMemoryPageRepository, runner: SpyRunner
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    runner: SpyRunner,
+    pdf_cache: PdfCache,
 ) -> FastAPI:
     """App com as portas trocadas por dublês: nenhuma rota toca o banco."""
     app = create_app(
@@ -85,6 +99,7 @@ def web_app(
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
     app.dependency_overrides[get_runner] = lambda: runner
+    app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     # resolver dublado por padrao: nenhum teste faz DNS de verdade
     app.dependency_overrides[get_host_resolver] = lambda: StubResolver()
     return app
@@ -434,6 +449,50 @@ async def test_detalhe_de_pagina_com_erro_nao_mostra_score(
     assert 'id="page-score"' not in corpo
 
 
+async def test_detalhe_mostra_card_do_resumo_de_ia(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-004.1: resumo vira card com icone de IA no detalhe da pagina."""
+    await _seed(jobs, pages)
+    pages.pages["p1"] = dataclasses.replace(pages.pages["p1"], llm_summary="Resumo <b>da</b> IA.")
+
+    corpo = (await web.get("/jobs/j1/pages/p1")).text
+
+    assert 'id="llm-summary"' in corpo
+    assert "Resumo da IA" in corpo
+    assert "<svg" in corpo
+    assert "Resumo &lt;b&gt;da&lt;/b&gt; IA." in corpo  # texto do LLM e escapado
+
+
+async def test_detalhe_sem_resumo_nao_renderiza_o_card(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-004.1: sem OPENROUTER_API_KEY o card nao aparece."""
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/jobs/j1/pages/p1")).text
+
+    assert 'id="llm-summary"' not in corpo
+
+
+async def test_exports_csv_e_json_levam_o_resumo(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-004.1 nos formatos de dados: coluna adicional no CSV, campo no JSON."""
+    await _seed(jobs, pages)
+    pages.pages["p1"] = dataclasses.replace(pages.pages["p1"], llm_summary="Resumo da IA.")
+
+    linhas = list(csv.reader(io.StringIO((await web.get("/jobs/j1/export?format=csv")).text)))[1:]
+    payload = json.loads((await web.get("/jobs/j1/export?format=json")).text)
+
+    assert linhas[0][-1] == "llm_summary"
+    assert "Resumo da IA." in [linha[-1] for linha in linhas[1:]]
+    assert {p["url"]: p["llm_summary"] for p in payload["pages"]} == {
+        f"{SITE}a": "Resumo da IA.",
+        f"{SITE}b": None,
+    }
+
+
 # ------------------------------------------------------------------ delete
 
 
@@ -492,6 +551,149 @@ async def test_export_formato_invalido_da_422(
     await _seed(jobs, pages)
 
     assert (await web.get("/jobs/j1/export?format=xml")).status_code == 422
+
+
+# --------------------------------------------------------------- PDF (T-004.5)
+
+
+class _RenderSpy:
+    """Conta as geracoes de PDF, delegando para o gerador real."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self._real = pdf_report.render_job_report
+
+    def __call__(self, report: object) -> bytes:
+        self.calls += 1
+        return self._real(report)  # type: ignore[arg-type]
+
+
+async def test_export_pdf_e_download_valido(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-004.2: `?format=pdf` devolve o PDF como anexo."""
+    await _seed(jobs, pages)
+
+    response = await web.get("/jobs/j1/export?format=pdf")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    assert 'attachment; filename="geo-analyzer-j1.pdf"' in response.headers["content-disposition"]
+    assert response.content.startswith(b"%PDF-")
+
+
+async def test_export_pdf_detalhado_tem_nome_e_cache_proprios(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    pdf_cache: PdfCache,
+) -> None:
+    await _seed(jobs, pages)
+
+    resumo = await web.get("/jobs/j1/export?format=pdf")
+    detalhado = await web.get("/jobs/j1/export?format=pdf&detail=true")
+
+    assert "geo-analyzer-j1-detalhado.pdf" in detalhado.headers["content-disposition"]
+    assert len(detalhado.content) > len(resumo.content)
+    assert pdf_cache.path_for("j1", detail=False).is_file()
+    assert pdf_cache.path_for("j1", detail=True).is_file()
+
+
+async def test_segunda_requisicao_em_10_min_nao_regenera_o_pdf(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    pdf_cache: PdfCache,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Criterio da T-004.5: verificado por mtime (e pela contagem de geracoes)."""
+    await _seed(jobs, pages)
+    spy = _RenderSpy()
+    monkeypatch.setattr(pdf_report, "render_job_report", spy)
+
+    primeira = await web.get("/jobs/j1/export?format=pdf")
+    arquivo = pdf_cache.path_for("j1", detail=False)
+    mtime = arquivo.stat().st_mtime_ns
+    segunda = await web.get("/jobs/j1/export?format=pdf")
+
+    assert arquivo.stat().st_mtime_ns == mtime
+    assert segunda.content == primeira.content
+    assert spy.calls == 1
+
+
+async def test_pdf_vencido_e_regenerado(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    pdf_cache: PdfCache,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed(jobs, pages)
+    spy = _RenderSpy()
+    monkeypatch.setattr(pdf_report, "render_job_report", spy)
+    await web.get("/jobs/j1/export?format=pdf")
+    arquivo = pdf_cache.path_for("j1", detail=False)
+    onze_minutos_atras = arquivo.stat().st_mtime - 11 * 60
+    os.utime(arquivo, (onze_minutos_atras, onze_minutos_atras))
+
+    await web.get("/jobs/j1/export?format=pdf")
+
+    assert spy.calls == 2
+    assert arquivo.stat().st_mtime > onze_minutos_atras
+
+
+async def test_pdf_de_job_em_andamento_nao_entra_no_cache(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    pdf_cache: PdfCache,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Um retrato parcial nao pode ficar congelado 10 min enquanto o job grava paginas."""
+    await _seed(jobs, pages, status=JobStatus.ANALYZING)
+    spy = _RenderSpy()
+    monkeypatch.setattr(pdf_report, "render_job_report", spy)
+
+    await web.get("/jobs/j1/export?format=pdf")
+    await web.get("/jobs/j1/export?format=pdf")
+
+    assert spy.calls == 2
+    assert not pdf_cache.path_for("j1", detail=False).exists()
+
+
+async def test_excluir_job_remove_os_pdfs_em_cache(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    pdf_cache: PdfCache,
+) -> None:
+    await _seed(jobs, pages)
+    await web.get("/jobs/j1/export?format=pdf")
+    await web.get("/jobs/j1/export?format=pdf&detail=true")
+    assert pdf_cache.path_for("j1", detail=False).is_file()
+
+    response = await web.post("/jobs/j1/delete")
+
+    assert response.status_code == 303
+    assert not pdf_cache.path_for("j1", detail=False).exists()
+    assert not pdf_cache.path_for("j1", detail=True).exists()
+
+
+async def test_pdf_de_job_inexistente_da_404(web: AsyncClient) -> None:
+    assert (await web.get("/jobs/nao-existe/export?format=pdf")).status_code == 404
+
+
+async def test_dashboard_tem_botao_de_pdf_ao_lado_de_csv_e_json(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/jobs/j1")).text
+
+    assert "Exportar PDF" in corpo
+    assert 'href="/jobs/j1/export?format=pdf"' in corpo
+    assert 'href="/jobs/j1/export?format=pdf&amp;detail=true"' in corpo
+    assert corpo.index("Exportar CSV") < corpo.index("Exportar JSON") < corpo.index("Exportar PDF")
 
 
 # --------------------------------------------------------------------- SSE
@@ -594,6 +796,7 @@ async def test_allow_private_hosts_libera_a_intranet_no_analyze(
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
     app.dependency_overrides[get_runner] = lambda: runner
+    app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     app.dependency_overrides[get_host_resolver] = lambda: StubResolver(
         {"interno.exemplo": ("10.0.0.5",)}
     )

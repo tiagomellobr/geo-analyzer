@@ -1,10 +1,11 @@
-"""Rotas de dados: progresso por SSE (T-001.13) e export (T-001.17)."""
+"""Rotas de dados: progresso por SSE (T-001.13) e export CSV/JSON/PDF (T-001.17, T-004.5)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -12,8 +13,10 @@ from fastapi.responses import Response
 from sse_starlette.sse import EventSourceResponse
 
 from geo_analyzer.application.queries.export import build_csv, build_json
+from geo_analyzer.application.queries.report import build_report
 from geo_analyzer.domain.entities.job import Job
-from geo_analyzer.interface.deps import JobRepositoryDep, PageRepositoryDep
+from geo_analyzer.infrastructure.pdf import report as pdf_report
+from geo_analyzer.interface.deps import JobRepositoryDep, PageRepositoryDep, PdfCacheDep
 
 router = APIRouter(include_in_schema=False)
 
@@ -61,12 +64,20 @@ async def export_job(
     job_id: str,
     jobs: JobRepositoryDep,
     pages: PageRepositoryDep,
-    format: Annotated[str, Query(pattern="^(csv|json)$")] = "csv",
+    pdf_cache: PdfCacheDep,
+    format: Annotated[str, Query(pattern="^(csv|json|pdf)$")] = "csv",
+    detail: Annotated[bool, Query()] = False,
 ) -> Response:
-    """CA-001.9: CSV ou JSON, sempre como download."""
+    """CA-001.9 e CA-004.2: CSV, JSON ou PDF, sempre como download.
+
+    `detail` so vale para o PDF: acrescenta uma secao por pagina.
+    """
     job = await jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="job nao encontrado")
+
+    if format == "pdf":
+        return await _export_pdf(job, pages, jobs, pdf_cache, detail=detail)
 
     found = list(await pages.list_for_job(job_id))
     results = {page.id: await pages.results_for_page(page.id) for page in found}
@@ -85,6 +96,49 @@ async def export_job(
         content=body,
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="geo-analyzer-{job_id}.{suffix}"'},
+    )
+
+
+async def _export_pdf(
+    job: Job,
+    pages: PageRepositoryDep,
+    jobs: JobRepositoryDep,
+    cache: PdfCacheDep,
+    *,
+    detail: bool,
+) -> Response:
+    """PDF do job (CA-004.2), com cache de 10 min por `job_id + detail`.
+
+    So job terminado entra no cache: o PDF de um job em andamento congelaria um
+    retrato parcial por 10 minutos enquanto a analise segue gravando paginas.
+    Geracao e disco rodam em thread (`asyncio.to_thread`): o ReportLab e
+    sincrono e nao pode travar o event loop, que tambem serve o SSE.
+    """
+    cacheable = job.status.is_terminal
+    body = await asyncio.to_thread(cache.get, job.id, detail=detail) if cacheable else None
+
+    if body is None:
+        found = list(await pages.list_for_job(job.id))
+        results = {page.id: await pages.results_for_page(page.id) for page in found}
+        report = build_report(
+            job,
+            found,
+            results,
+            detail=detail,
+            generated_at=datetime.now(UTC),
+            skipped=await jobs.list_skipped(job.id),
+        )
+        body = await asyncio.to_thread(pdf_report.render_job_report, report)
+        if cacheable:
+            await asyncio.to_thread(cache.put, job.id, detail=detail, data=body)
+
+    suffix = "-detalhado" if detail else ""
+    return Response(
+        content=body,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="geo-analyzer-{job.id}{suffix}.pdf"'
+        },
     )
 
 

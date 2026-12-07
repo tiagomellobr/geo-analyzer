@@ -13,6 +13,7 @@ from fastapi import Depends, Request
 
 from geo_analyzer.domain.ports.fetcher import HostResolver
 from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository
+from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.runner import AnalysisRunner
 from geo_analyzer.settings import Settings
 
@@ -43,8 +44,15 @@ def get_runner(request: Request) -> AnalysisRunner:
     return runner
 
 
+def get_pdf_cache(request: Request) -> PdfCache:
+    """Cache em disco dos PDFs exportados (CA-004.2)."""
+    cache: PdfCache = request.app.state.pdf_cache
+    return cache
+
+
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 JobRepositoryDep = Annotated[JobRepository, Depends(get_job_repository)]
 PageRepositoryDep = Annotated[PageRepository, Depends(get_page_repository)]
 RunnerDep = Annotated[AnalysisRunner, Depends(get_runner)]
 HostResolverDep = Annotated[HostResolver, Depends(get_host_resolver)]
+PdfCacheDep = Annotated[PdfCache, Depends(get_pdf_cache)]

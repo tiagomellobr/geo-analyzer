@@ -152,3 +152,38 @@ def test_csv_lista_ignoradas_sem_quebrar_a_tabela() -> None:
     linhas = [linha for linha in conteudo.splitlines() if not linha.startswith("#")]
     tabela = list(csv.reader(io.StringIO("\n".join(linhas))))
     assert len(tabela) == 1 + len(PAGINAS)
+
+
+# --------------------------------------------------------- resumo (CA-004.1)
+
+COM_RESUMO = (
+    Page(
+        id="p1",
+        job_id="j1",
+        url="https://site.com/a",
+        title="Pagina A",
+        geo_score=76.5,
+        badge=Badge.YELLOW,
+        llm_summary="Boa página, com fontes. Faltam estatísticas, ação: incluir dados.",
+    ),
+    Page(id="p2", job_id="j1", url="https://site.com/b", fetch_error="HTTP 500"),
+)
+
+
+def test_csv_tem_coluna_adicional_de_resumo_no_fim() -> None:
+    linhas = _rows(build_csv(JOB, COM_RESUMO, RESULTADOS))
+    cabecalho = linhas[0]
+
+    assert cabecalho[-1] == "llm_summary"
+    assert cabecalho[:6] == ["url", "title", "word_count", "geo_score", "badge", "fetch_error"]
+    # virgula e acento no resumo nao quebram a coluna
+    assert linhas[1][-1] == "Boa página, com fontes. Faltam estatísticas, ação: incluir dados."
+    assert linhas[2][-1] == ""
+    assert all(len(linha) == len(cabecalho) for linha in linhas[1:])
+
+
+def test_json_traz_o_resumo_e_null_sem_ia() -> None:
+    payload = json.loads(build_json(JOB, COM_RESUMO, RESULTADOS))
+
+    assert payload["pages"][0]["llm_summary"].startswith("Boa página")
+    assert payload["pages"][1]["llm_summary"] is None

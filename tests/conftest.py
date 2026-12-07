@@ -16,6 +16,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from geo_analyzer.infrastructure.db import models as _models  # noqa: F401 - registra as tabelas
+from geo_analyzer.infrastructure.db.base import Base
 from geo_analyzer.infrastructure.db.engine import create_engine
 from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
@@ -49,9 +51,22 @@ async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
             yield http_client
 
 
+_schema_ready = False
+"""O schema do banco de teste e recriado uma vez por processo de pytest."""
+
+
 @pytest.fixture
 async def db_engine(settings: Settings) -> AsyncIterator[AsyncEngine]:
-    """Engine contra o banco de teste; pula o teste se nao houver banco."""
+    """Engine contra o banco de teste; pula o teste se nao houver banco.
+
+    Na primeira vez em cada execucao, apaga e recria as tabelas a partir dos
+    modelos. `create(checkfirst=True)` nao basta: uma tabela que ja existe nao
+    ganha a coluna nova de uma migracao (ex.: `pages.llm_summary`, Fase 4), e o
+    teste quebraria por schema velho, nao por codigo errado. Os modelos sao a
+    mesma fonte das migracoes (`alembic check` garante), e o banco `_test` e
+    descartavel por definicao.
+    """
+    global _schema_ready
     engine = create_engine(settings)
     try:
         async with engine.connect() as conn:
@@ -61,6 +76,11 @@ async def db_engine(settings: Settings) -> AsyncIterator[AsyncEngine]:
         pytest.skip(
             f"PostgreSQL de teste inacessivel ({exc.__class__.__name__}); rode 'make db-up'"
         )
+    if not _schema_ready:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+        _schema_ready = True
     yield engine
     await engine.dispose()
 
