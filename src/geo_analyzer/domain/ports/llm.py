@@ -6,6 +6,7 @@ criterio e devolva score com recomendacao".
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -50,7 +51,7 @@ class LlmGateway(Protocol):
         *,
         page_url: str,
         title: str | None,
-        scores: dict[CriterionName, float],
+        scores: Mapping[CriterionName, float],
     ) -> str: ...
 
 

@@ -1,12 +1,14 @@
 """Entrypoint web do GEO Analyzer.
 
-Fase 0: apenas o esqueleto do app e o health check minimo. As rotas de analise
-entram na Fase 1; o /healthz completo (versao, worker) na Fase 5 (T-005.6).
+Esqueleto do app, health check minimo e os recursos de longa duracao (engine do
+banco e gateway de LLM). As rotas de analise entram na Fase 1; o /healthz
+completo (versao, worker) na Fase 5 (T-005.6).
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
@@ -17,9 +19,15 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from geo_analyzer.infrastructure.db.engine import create_engine, create_session_factory
+from geo_analyzer.infrastructure.llm.availability import ModelCheck, check_model
+from geo_analyzer.infrastructure.llm.factory import build_llm_gateway
+from geo_analyzer.infrastructure.llm.openrouter import OpenRouterGateway
 from geo_analyzer.settings import Settings, get_settings
 
+logger = logging.getLogger(__name__)
+
 DB_PING_TIMEOUT_SECS = 2.0
+MODEL_CHECK_TIMEOUT_SECS = 10.0
 
 
 def _app_version() -> str:
@@ -35,11 +43,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
     engine = create_engine(settings)
     app.state.engine = engine
-    app.state.session_factory = create_session_factory(engine)
+    session_factory = create_session_factory(engine)
+    app.state.session_factory = session_factory
+
+    http_gateway, llm_gateway = build_llm_gateway(settings, session_factory=session_factory)
+    app.state.llm_gateway = llm_gateway
+    app.state.model_check = await _check_model(http_gateway)
+
     try:
         yield
     finally:
+        await http_gateway.aclose()
         await engine.dispose()
+
+
+async def _check_model(http_gateway: OpenRouterGateway) -> ModelCheck:
+    """Verificacao do modelo na subida (CA-002.3). Nunca aborta o boot."""
+    try:
+        return await asyncio.wait_for(check_model(http_gateway), timeout=MODEL_CHECK_TIMEOUT_SECS)
+    except Exception as exc:  # noqa: BLE001 - boot nao falha por verificacao de modelo
+        detail = f"verificacao do modelo nao concluiu: {exc.__class__.__name__}"
+        logger.warning("%s; o app segue no ar em modo heuristico se as chamadas falharem", detail)
+        return ModelCheck(model=http_gateway.model, checked=True, available=None, detail=detail)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

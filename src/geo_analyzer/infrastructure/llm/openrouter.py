@@ -1,0 +1,264 @@
+"""Cliente OpenRouter: a unica implementacao de `LlmGateway` que fala HTTP.
+
+CA-002.1 (integracao), CA-002.6 (timeout e retry) e CA-002.7 (concorrencia).
+
+Contrato com o resto do sistema: **nenhuma falha daqui derruba um job**. Timeout,
+rede caida, 4xx, 5xx, rate limit esgotado ou resposta inutilizavel viram
+`LlmUnavailable`, e quem chamou usa a heuristica (CA-002.6).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any, Final
+
+import httpx
+
+from geo_analyzer.domain.entities.criterion import CriterionName
+from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable
+from geo_analyzer.infrastructure.llm import prompts
+from geo_analyzer.infrastructure.llm.parsing import parse_evaluation, parse_summary
+from geo_analyzer.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+CHAT_PATH: Final = "/chat/completions"
+MODELS_PATH: Final = "/models"
+
+RETRY_BACKOFF_SECONDS: Final[tuple[float, ...]] = (2.0, 8.0)
+"""Backoff exponencial da CA-002.6: ate 2 retentativas, em 2s e 8s."""
+
+RETRYABLE_STATUS: Final = frozenset({429, 500, 502, 503, 504})
+MAX_RETRY_AFTER_SECS: Final = 30.0
+APP_TITLE: Final = "GEO Analyzer"
+
+Sleeper = Callable[[float], Awaitable[None]]
+
+
+class OpenRouterGateway:
+    """`LlmGateway` sobre a API do OpenRouter.
+
+    O `httpx.AsyncClient` e compartilhado (pool reaproveitado entre inferencias)
+    e o semaforo limita as chamadas simultaneas a `LLM_CONCURRENCY`, para nao
+    estourar o rate limit da conta do usuario.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        client: httpx.AsyncClient | None = None,
+        sleep: Sleeper | None = None,
+    ) -> None:
+        self._settings = settings
+        self._model = settings.OPENROUTER_MODEL
+        self._max_chars = settings.LLM_MAX_CONTENT_CHARS
+        self._sleep: Sleeper = sleep or asyncio.sleep
+        self._semaphore = asyncio.Semaphore(max(1, settings.LLM_CONCURRENCY))
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(
+            base_url=settings.OPENROUTER_BASE_URL.rstrip("/"),
+            timeout=httpx.Timeout(float(settings.LLM_TIMEOUT_SECS)),
+            headers=self._headers(settings),
+        )
+        self._json_mode = True
+        """Desligado em definitivo na primeira recusa do modelo a `response_format`."""
+
+    # ------------------------------------------------------------------ porta
+
+    @property
+    def enabled(self) -> bool:
+        """Sem `OPENROUTER_API_KEY` o gateway nao e usado (CA-002.2)."""
+        return self._settings.llm_enabled
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    async def evaluate_criterion(
+        self,
+        *,
+        criterion: CriterionName,
+        page_url: str,
+        content_excerpt: str,
+    ) -> LlmEvaluation:
+        """Avalia um criterio subjetivo. `LlmUnavailable` em qualquer falha."""
+        if not prompts.supports_llm(criterion):
+            raise LlmUnavailable(f"{criterion.value} nao tem rubrica de LLM")
+
+        messages = prompts.build_criterion_messages(
+            criterion=criterion,
+            page_url=page_url,
+            content=content_excerpt,
+            max_chars=self._max_chars,
+        )
+        raw = await self._chat(messages, json_object=True)
+        return parse_evaluation(raw)
+
+    async def summarize_page(
+        self,
+        *,
+        page_url: str,
+        title: str | None,
+        scores: Mapping[CriterionName, float],
+    ) -> str:
+        """Resumo textual da pagina (consumido pela SPEC-004)."""
+        messages = prompts.build_summary_messages(
+            page_url=page_url,
+            title=title,
+            scores=scores,
+            max_chars=self._max_chars,
+        )
+        raw = await self._chat(messages, json_object=False)
+        return parse_summary(raw)
+
+    # ---------------------------------------------------------------- extras
+
+    async def list_models(self) -> tuple[str, ...]:
+        """Ids dos modelos disponiveis para a chave (CA-002.3)."""
+        try:
+            response = await self._client.get(MODELS_PATH)
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise LlmUnavailable(f"nao foi possivel listar modelos: {exc}") from exc
+
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, list):
+            raise LlmUnavailable("resposta de /models sem a lista 'data'")
+        return tuple(str(item["id"]) for item in data if isinstance(item, dict) and item.get("id"))
+
+    async def aclose(self) -> None:
+        """Fecha o pool HTTP, se este gateway for o dono dele."""
+        if self._owns_client:
+            await self._client.aclose()
+
+    # ------------------------------------------------------------- internals
+
+    @staticmethod
+    def _headers(settings: Settings) -> dict[str, str]:
+        """Headers da CA-002.1, incluindo a identificacao pedida pelo OpenRouter."""
+        return {
+            "Authorization": f"Bearer {settings.OPENROUTER_API_KEY.get_secret_value()}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": settings.OPENROUTER_APP_URL,
+            "X-Title": APP_TITLE,
+        }
+
+    async def _chat(self, messages: Sequence[prompts.Message], *, json_object: bool) -> str:
+        """Uma inferencia: semaforo, retry e extracao do texto da resposta."""
+        async with self._semaphore:
+            response = await self._post_chat(messages, json_object=json_object)
+        return _first_message_content(response)
+
+    async def _post_chat(
+        self, messages: Sequence[prompts.Message], *, json_object: bool
+    ) -> httpx.Response:
+        payload = self._payload(messages, json_object=json_object)
+        last_error = "nenhuma tentativa concluida"
+
+        for attempt in range(len(RETRY_BACKOFF_SECONDS) + 1):
+            try:
+                response = await self._client.post(CHAT_PATH, json=payload)
+            except httpx.TimeoutException as exc:
+                # Timeout e o limite de paciencia por inferencia (CA-002.6):
+                # nao se retenta, cai direto no fallback heuristico.
+                raise LlmUnavailable(
+                    f"timeout de {self._settings.LLM_TIMEOUT_SECS}s na chamada ao LLM"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise LlmUnavailable(f"falha de rede na chamada ao LLM: {exc}") from exc
+
+            if response.status_code < 400:
+                return response
+
+            last_error = f"HTTP {response.status_code}"
+
+            if self._should_drop_json_mode(response, json_object=json_object):
+                # Modelo sem suporte a response_format: repete sem ele e passa a
+                # confiar no parser de JSON embutido em texto (CA-002.1).
+                logger.warning(
+                    "modelo %s recusou response_format=json_object; "
+                    "seguindo sem ele e extraindo o JSON do texto",
+                    self._model,
+                )
+                self._json_mode = False
+                payload = self._payload(messages, json_object=False)
+                continue
+
+            if response.status_code not in RETRYABLE_STATUS:
+                raise LlmUnavailable(f"{last_error} do LLM: {_error_detail(response)}")
+
+            if attempt == len(RETRY_BACKOFF_SECONDS):
+                break
+
+            delay = _retry_delay(response, RETRY_BACKOFF_SECONDS[attempt])
+            logger.warning(
+                "LLM respondeu %s; retentativa %d/%d em %.1fs",
+                last_error,
+                attempt + 1,
+                len(RETRY_BACKOFF_SECONDS),
+                delay,
+            )
+            await self._sleep(delay)
+
+        raise LlmUnavailable(f"LLM indisponivel apos as retentativas ({last_error})")
+
+    def _payload(self, messages: Sequence[prompts.Message], *, json_object: bool) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": [dict(message) for message in messages],
+        }
+        if json_object and self._json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        return payload
+
+    def _should_drop_json_mode(self, response: httpx.Response, *, json_object: bool) -> bool:
+        """400 com `response_format` no corpo: modelo sem suporte ao modo JSON."""
+        if not (json_object and self._json_mode) or response.status_code != 400:
+            return False
+        return "response_format" in _error_detail(response).lower()
+
+
+def _first_message_content(response: httpx.Response) -> str:
+    """Texto da primeira escolha. Formato inesperado tambem e indisponibilidade."""
+    try:
+        payload = response.json()
+        content = payload["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise LlmUnavailable(f"resposta do LLM em formato inesperado: {exc}") from exc
+
+    if not isinstance(content, str) or not content.strip():
+        raise LlmUnavailable("resposta do LLM sem conteudo textual")
+    return content
+
+
+def _retry_delay(response: httpx.Response, fallback: float) -> float:
+    """`Retry-After` quando presente e sao, limitado a 30s; senao o backoff."""
+    raw = response.headers.get("Retry-After")
+    if not raw:
+        return fallback
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        return fallback
+    if seconds <= 0:
+        return fallback
+    return min(seconds, MAX_RETRY_AFTER_SECS)
+
+
+def _error_detail(response: httpx.Response) -> str:
+    """Mensagem de erro da API, sem vazar o corpo inteiro no log."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return response.text[:200]
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            return str(error["message"])[:200]
+        if isinstance(error, str):
+            return error[:200]
+    return str(payload)[:200]

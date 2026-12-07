@@ -332,15 +332,15 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto: nada implementado.** Zero linhas de código. Todas as 15 fases estão `não iniciada`; as 22 specs estão em `Status: ready` (prontas para implementar, nenhuma implementada). O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-07):** Fase 0 concluída; Fase 1 e Fase 2 em andamento; as 12 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
-**Status:** `não iniciada`
+**Status:** `em andamento` — domínio puro pronto; infraestrutura, rotas e UI em aberto
 **Objetivo:** app roda end-to-end localmente com critérios heurísticos (sem LLM): crawl do sitemap, os 8 critérios pontuáveis + anti-padrão + 4 informativos, GEO Score, progresso por SSE, dashboard, detalhe de página, export CSV/JSON.
 **Specs:** [SPEC-001](specs.md#spec-001--crawler-heurísticas-geo-e-dashboard-mvp)
 
 ### Fase 2 — Análise Semântica via OpenRouter
-**Status:** `não iniciada`
+**Status:** `em andamento` — gateway, prompts, cache, retry e fallback prontos; falta o aviso na UI (depende dos templates da Fase 1)
 **Objetivo:** critérios subjetivos avaliados por LLM via OpenRouter, com cache, timeout e fallback heurístico.
 **Specs:** [SPEC-002](specs.md#spec-002--análise-semântica-via-llm-openrouter)
 

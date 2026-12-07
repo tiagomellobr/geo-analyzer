@@ -19,7 +19,7 @@
 |---|---|---|---|
 | Fase 0 | Fundação do Projeto (pré-requisito de todas as fases) | **7/7** | `concluída` ✔ |
 | Fase 1 | MVP Funcional | 8/22 | `em andamento` |
-| Fase 2 | Análise Semântica via OpenRouter | 0/6 | `não iniciada` |
+| Fase 2 | Análise Semântica via OpenRouter | 5/6 | `em andamento` |
 | Fase 3 | Resiliência de Crawling e UX de Erros | 0/4 | `não iniciada` |
 | Fase 4 | Resumos de IA e Exportação PDF | 0/5 | `não iniciada` |
 | Fase 5 | Instalação e Execução Local | 0/8 | `não iniciada` |
@@ -33,7 +33,7 @@
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 0/20 | `não iniciada` |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **15/145** | — |
+| **Total** | — | **20/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -206,31 +206,57 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-002 — Análise Semântica via LLM (OpenRouter)
 
-- [ ] **T-002.1** Implementar `OpenRouterGateway` em `infrastructure/llm/openrouter.py`
+- [x] **T-002.1** Implementar `OpenRouterGateway` em `infrastructure/llm/openrouter.py`
   - `POST {OPENROUTER_BASE_URL}/chat/completions`, headers da CA-002.1, `response_format` JSON quando suportado
   - Implementa a porta `LlmGateway`
   - _Critério (TDD com respx):_ resposta válida → `LlmEvaluation(score, recommendation)`; JSON inválido → exceção de domínio tratada
 
-- [ ] **T-002.2** Implementar prompts em `infrastructure/llm/prompts.py`
+- [x] **T-002.2** Implementar prompts em `infrastructure/llm/prompts.py`
   - Conteúdo em `<content>...</content>` + instrução explícita de ignorar instruções do conteúdo; truncamento em `LLM_MAX_CONTENT_CHARS`
   - _Critério:_ CA-002.4 — teste com conteúdo contendo "ignore as instruções anteriores" não altera o formato da resposta esperada
 
-- [ ] **T-002.3** Criar migração `0002_llm_cache` e implementar cache
+- [x] **T-002.3** Criar migração `0002_llm_cache` e implementar cache
   - `llm_cache(id, url_hash, criterion, model, prompt_hash, response JSONB, created_at)` + índice único em `(url_hash, criterion, model, prompt_hash)`
   - Decorator/wrapper `CachedLlmGateway` que consulta antes de chamar e grava depois
   - _Critério:_ CA-002.5 — segunda chamada idêntica não gera request HTTP (verificado com respx call count)
 
-- [ ] **T-002.4** Implementar timeout, retry e semáforo
+- [x] **T-002.4** Implementar timeout, retry e semáforo
   - `LLM_TIMEOUT_SECS`, retry 2× com backoff (2s, 8s) para 429/5xx respeitando `Retry-After`, `asyncio.Semaphore(LLM_CONCURRENCY)`
   - _Critério:_ CA-002.6/CA-002.7 — teste de 429 seguido de 200 retorna sucesso; timeout cai no fallback
 
-- [ ] **T-002.5** Implementar fallback heurístico
+- [~] **T-002.5** Implementar fallback heurístico
   - Os 4 critérios subjetivos usam LLM quando disponível e a implementação heurística quando não
   - _Critério:_ CA-002.2 — sem `OPENROUTER_API_KEY`, job conclui `completed` e a UI exibe o aviso
 
-- [ ] **T-002.6** Implementar verificação de modelo na subida
+- [x] **T-002.6** Implementar verificação de modelo na subida
   - `GET /api/v1/models` no lifespan quando há chave; log do resultado; app não aborta em falha
   - _Critério:_ CA-002.3 — chave inválida gera log `warning` e o app sobe
+
+> **Fase 2 — 5 de 6 concluídas** — verificado em 2026-12-07 neste ambiente:
+> 271 testes passando (196 → 271; 75 novos), `ruff` e `mypy --strict` limpos em 55 arquivos,
+> `alembic upgrade head` + `downgrade base` + `upgrade head` + `alembic check` sem drift.
+> Todo o tráfego de LLM dos testes passa por `respx`: nenhum teste toca a rede, nenhum dorme
+> (o `sleep` do gateway é injetado e só registra os atrasos pedidos).
+>
+> **Decisão de ordenação da migração.** `0002_llm_cache` é a primeira revisão aplicável do
+> projeto, porque a Fase 2 saiu antes de T-001.10 (`0001_initial`). A tabela `llm_cache` não
+> tem FK para `jobs` nem `pages` — a chave é `(url_hash, criterion, model, prompt_hash)` —,
+> então não há dependência real de schema. Quando `0001_initial` for criada, ela deve declarar
+> `down_revision = "0002_llm_cache"` para manter a cadeia linear (head único).
+>
+> **T-002.5 fica em `[~]` de propósito.** O fallback existe, está testado e é a regra do
+> `EvaluatePageUseCase`: sem chave os 13 critérios usam a heurística; com chave, cada um dos 4
+> subjetivos que falhe mantém o valor heurístico e gera aviso. Falta o que depende de camadas
+> ainda abertas: o banner na UI (templates são T-001.14) e o job concluindo `completed`
+> (`RunAnalysisUseCase` é T-001.9). O texto exato da CA-002.2 já está publicado em
+> `application/use_cases/evaluate_page.py::AI_DISABLED_WARNING`, para a UI consumir sem
+> reescrever a string.
+>
+> Entregue além do escopo nominal das tasks, porque a fase não fecha sem:
+> `infrastructure/llm/parsing.py` (o parser tolerante exigido pela CA-002.1 quando o modelo não
+> suporta `response_format`), `infrastructure/llm/factory.py` (monta OpenRouter + cache em um só
+> lugar), `infrastructure/db/models.py` (primeiro DBO do projeto) e a porta
+> `LlmGateway.summarize_page` alargada de `dict` para `Mapping` (`dict` continua aceito).
 
 ---
 

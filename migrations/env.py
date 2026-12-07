@@ -13,11 +13,12 @@ from alembic import context
 from sqlalchemy.ext.asyncio import async_engine_from_config
 from sqlalchemy.pool import NullPool
 
+from geo_analyzer.infrastructure.db import models as _models  # noqa: F401
 from geo_analyzer.infrastructure.db.base import Base
 from geo_analyzer.settings import get_settings
 
-# Importar os modulos de modelos aqui conforme forem criados, para que o
-# autogenerate veja as tabelas. Fase 0: nenhum modelo ainda.
+# `_models` e importado so pelo efeito colateral de registrar as tabelas no
+# metadata da Base, para que o autogenerate as veja.
 
 config = context.config
 
