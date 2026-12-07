@@ -1,0 +1,447 @@
+# GEO Analyzer — Plano de Desenvolvimento
+
+> Analisador de conteúdo para **Generative Engine Optimization (GEO)**, baseado no artigo científico [_"GEO: Generative Engine Optimization"_ (Aggarwal et al., KDD '24)](https://dl.acm.org/doi/abs/10.1145/3637528.3671900).
+
+> **Metodologia:** [Spec-Driven Development](https://martinfowler.com/articles/spec-driven-development.html) apoiado por **Clean Architecture** (Arquitetura em Camadas) e **Test-Driven Development (TDD)**. Cada funcionalidade possui spec formal em [`docs/specs.md`](specs.md) e tarefas executáveis em [`docs/tasks.md`](tasks.md). O plano descreve o **o quê** e o **porquê**; as specs descrevem o **comportamento esperado**; as tasks descrevem o **como fazer**.
+
+---
+
+## 1. Visão Geral
+
+O **GEO Analyzer** é uma aplicação web **de uso local / self-hosted** que permite a um criador de conteúdo avaliar se suas páginas estão otimizadas para serem citadas por motores de busca generativos (Perplexity, ChatGPT Search, Bing Copilot, Google AI Overviews, etc.).
+
+### 1.1. Modelo de Operação (decisão fundamental)
+
+O sistema é **single-user e self-hosted**. Ele roda:
+
+- na máquina do próprio usuário (`localhost`), ou
+- em um servidor que o próprio usuário administra.
+
+Consequências diretas em todo o projeto:
+
+| Decisão | Implicação |
+|---|---|
+| **Sem autenticação** | Não existe login, registro, sessão, CSRF por sessão, recuperação de senha nem perfil de usuário |
+| **Sem multiusuário** | Não existem organizações, convites, papéis (`admin`/`editor`/`viewer`) nem isolamento por `user_id` |
+| **Sem planos / billing** | Não existe Stripe, plano Free/Starter/Pro, trial, limite de uso por plano nem página de pricing |
+| **Sem tokens de API por usuário** | A API é local; proteção opcional por uma única chave estática (`API_KEY`) para quem expõe o app na rede |
+| **O usuário instala tudo** | A documentação de instalação é parte do produto: Python, PostgreSQL, dependências, migrações e execução |
+| **Limites são configuração, não cobrança** | `MAX_PAGES_PER_JOB`, `WORKER_CONCURRENCY` etc. vêm do `.env`, sem verificação de plano |
+
+> ⚠️ **Nota de segurança.** Por não ter autenticação, o app **não deve ser exposto publicamente sem proteção**. Quem publicar em um servidor próprio deve colocá-lo atrás de um reverse proxy (nginx/Caddy) com Basic Auth, VPN ou firewall restringindo o acesso, e/ou habilitar `API_KEY`. Isso está documentado na SPEC-005.
+
+### 1.2. O que o sistema faz
+
+1. O usuário informa a URL de um site.
+2. O sistema descobre as páginas via `sitemap.xml` (com fallback de caminhos comuns).
+3. O usuário escolhe quais páginas analisar.
+4. Cada página é analisada pelos **8 critérios do estudo** (heurísticos + LLM), pelo anti-padrão `keyword_stuffing` e por 4 heurísticas informativas de SEO.
+5. O resultado aparece em um dashboard, com recomendações acionáveis, histórico, comparação entre execuções, benchmark competitivo e exportação (CSV/JSON/PDF).
+
+---
+
+## 2. Tecnologias
+
+| Camada | Tecnologia | Justificativa |
+|---|---|---|
+| Linguagem | **Python 3.12+** | Ecossistema maduro para scraping, NLP e integração com LLMs; fácil de instalar e rodar localmente |
+| Web framework | **FastAPI** + **Uvicorn** | Async nativo (crawling e LLM são I/O-bound), tipagem com Pydantic, SSE simples |
+| Frontend | **HTML** + **HTMX** + **TailwindCSS** (via CDN) | UI reativa sem build de JS; zero Node no ambiente do usuário |
+| Templates | **Jinja2** | Renderização server-side, padrão do ecossistema Python |
+| Banco de dados | **PostgreSQL 16** | Robusto, concorrência real, JSONB, `SELECT ... FOR UPDATE SKIP LOCKED` para fila de jobs |
+| Acesso a dados | **SQLAlchemy 2.0 (async)** + **asyncpg** | Repositórios tipados; permite SQL explícito quando necessário |
+| Migrações | **Alembic** | Versionamento de schema reproduzível na máquina do usuário |
+| LLM | **OpenRouter** (`https://openrouter.ai/api/v1`) | Um único provedor, um único `OPENROUTER_API_KEY`, acesso a múltiplos modelos (inclusive gratuitos) sem trocar de integração |
+| Cliente HTTP | **httpx** (async) | Crawling paralelo e chamadas ao OpenRouter com timeout por requisição |
+| Parsing HTML | **selectolax** (ou **BeautifulSoup + lxml**) | Extração rápida de texto, headings, links e metadados |
+| Parsing XML | **lxml** | Sitemaps e sitemap index |
+| SSE | **sse-starlette** | Progresso em tempo real sem WebSocket |
+| PDF | **ReportLab** | Geração nativa de PDF, sem browser/Chrome/Puppeteer |
+| Validação / config | **Pydantic v2** + **pydantic-settings** | `.env` tipado e validado na subida |
+| Testes | **pytest** + **pytest-asyncio** + **respx** | TDD com mocks de HTTP (crawler e LLM) sem rede |
+| Qualidade | **ruff** (lint + format) + **mypy** | Clean Code verificável em CI local |
+| Empacotamento | **uv** (ou `pip` + `venv`) + `pyproject.toml` | Instalação de uma linha para o usuário final |
+| Execução | **Makefile** + **docker-compose** (opcional) | Dois caminhos de instalação: nativo ou containerizado |
+
+### 2.1. Dependências explicitamente **não** usadas
+
+- Stripe, qualquer SDK de pagamento
+- Qualquer biblioteca de autenticação/sessão (`authlib`, `fastapi-users`, etc.)
+- Redis / RabbitMQ / Celery — a fila de jobs é implementada no próprio PostgreSQL
+- Node.js / build de frontend — Tailwind entra por CDN
+- Chrome / Playwright / Puppeteer — PDF é gerado nativamente
+
+---
+
+## 3. Arquitetura (Clean Architecture)
+
+O sistema é organizado em círculos concêntricos onde as dependências apontam para dentro. A lógica de negócio reside no centro, protegida de mudanças em framework ou banco de dados.
+
+### 3.1. Camadas
+
+1. **Domain (centro) — `src/geo_analyzer/domain/`**
+   - **Entidades:** `dataclass`es puras (`Job`, `Page`, `CriterionResult`, `GeoScore`).
+   - **Regras de negócio:** funções puras que calculam scores, validam domínios e classificam badges.
+   - **Portas (interfaces):** `Protocol`s / ABCs que as camadas externas devem satisfazer (`JobRepository`, `PageRepository`, `HtmlFetcher`, `SitemapSource`, `LlmGateway`).
+   - **Zero dependências externas** (apenas stdlib: `dataclasses`, `datetime`, `uuid`, `enum`).
+
+2. **Application (casos de uso) — `src/geo_analyzer/application/`**
+   - Orquestração do fluxo (`DiscoverUrlsUseCase`, `RunAnalysisUseCase`, `AnalyzePageUseCase`, `GenerateLlmSummaryUseCase`, `CompareJobsUseCase`).
+   - Depende **apenas** do domínio. Recebe as portas por injeção no construtor.
+
+3. **Infrastructure (adaptadores técnicos) — `src/geo_analyzer/infrastructure/`**
+   - Implementações dos repositórios (SQLAlchemy/asyncpg).
+   - Clientes HTTP: `HttpxHtmlFetcher`, `OpenRouterGateway`.
+   - Conversão entre modelos de banco (DBO/ORM) e entidades de domínio.
+   - Geração de PDF, cache de LLM, dispatcher de webhooks.
+
+4. **Interface (web / delivery) — `src/geo_analyzer/interface/`**
+   - Rotas FastAPI, templates Jinja2, endpoints SSE, API REST local.
+   - Ponto de entrada "sujo" que monta as dependências e chama os casos de uso.
+
+```mermaid
+graph TD
+    Interface[Interface: FastAPI/Jinja2/HTMX] --> UseCase[Application: Use Cases]
+    UseCase --> Domain[Domain: Entities + Ports]
+    InfraDB[Infrastructure: PostgreSQL/SQLAlchemy] -- implementa --> Domain
+    InfraHTTP[Infrastructure: httpx + OpenRouter] -- implementa --> Domain
+    Worker[Worker: processo separado] --> UseCase
+```
+
+### 3.2. Estrutura de pastas
+
+```
+geo-analyzer/
+├── pyproject.toml
+├── Makefile
+├── .env.example
+├── docker-compose.yml           # opcional (app + postgres)
+├── Dockerfile                   # opcional
+├── alembic.ini
+├── migrations/                  # versões Alembic
+├── docs/
+│   ├── plan.md · specs.md · tasks.md
+├── src/geo_analyzer/
+│   ├── main.py                  # app FastAPI
+│   ├── worker.py                # entrypoint do worker (processo separado)
+│   ├── settings.py              # pydantic-settings (.env)
+│   ├── domain/
+│   │   ├── entities/ · criteria/ · ports/ · errors.py
+│   ├── application/use_cases/
+│   ├── infrastructure/
+│   │   ├── db/ · http/ · llm/ · pdf/ · webhooks/
+│   └── interface/
+│       ├── web/ (rotas HTML) · api/ (REST) · templates/ · static/
+└── tests/
+    ├── unit/                    # domínio + casos de uso (sem rede, sem banco)
+    └── integration/             # rotas + banco de teste
+```
+
+### 3.3. Modelo de processos
+
+| Processo | Comando | Responsabilidade |
+|---|---|---|
+| **web** | `uvicorn geo_analyzer.main:app` | Serve HTML, SSE e API; só **enfileira** jobs |
+| **worker** | `python -m geo_analyzer.worker` | Consome a fila de jobs no PostgreSQL, faz crawl + análise |
+| **scheduler** | embutido no worker | Dispara reanálises agendadas e rotinas de limpeza |
+
+Para uso simples em `localhost`, `RUN_EMBEDDED_WORKER=true` permite subir o worker dentro do processo web (uma única linha de comando). Em servidor, os processos são separados.
+
+### 3.4. Fluxo de desenvolvimento TDD
+
+1. **Red:** escrever um teste unitário (pytest) para a entidade ou caso de uso que falha.
+2. **Green:** escrever o código mínimo para o teste passar.
+3. **Refactor:** melhorar seguindo Clean Code (nomes expressivos, funções pequenas, sem efeito colateral oculto).
+
+Regras de teste:
+- Domínio e casos de uso: **100% sem rede e sem banco** (mocks das portas).
+- Crawler e LLM: mockados com `respx`.
+- Rotas: `httpx.AsyncClient` contra o app, com PostgreSQL de teste.
+
+---
+
+## 4. Critérios de Análise GEO
+
+### 4.1. O que o estudo mediu (e o que isso implica)
+
+O paper avaliou **9 estratégias** de otimização de conteúdo. Cada estratégia foi aplicada por um LLM a **uma única fonte** entre as 5 primeiras do Google para uma query; o ganho foi medido pelo quanto aquela fonte passou a ser **citada na resposta de um motor generativo** (`gpt-3.5-turbo`, 5 respostas por query, temperatura 0,7).
+
+Resultados da **Tabela 1**, coluna **Position-Adjusted Word Count (PAWC)** — baseline sem otimização: **19,5**:
+
+| # | Método (nome do paper) | PAWC | Δ vs. baseline | Critério no produto | Peso |
+|---|---|---|---|---|---|
+| 1 | Quotation Addition | 27,8 | **+42,6%** | `quotation_addition` | 0,23 |
+| 2 | Statistics Addition | 25,9 | **+32,8%** | `statistics_addition` | 0,18 |
+| 3 | Fluency Optimization | 25,1 | **+28,7%** | `fluency_optimization` | 0,16 |
+| 4 | Cite Sources | 24,9 | **+27,7%** | `cite_sources` | 0,15 |
+| 5 | Technical Terms | 23,1 | **+18,5%** | `technical_terms` | 0,10 |
+| 6 | Easy-to-Understand | 22,2 | **+13,8%** | `easy_to_understand` | 0,08 |
+| 7 | Authoritative | 21,8 | **+11,8%** ⚠️ | `authoritative_tone` | 0,07 |
+| 8 | Unique Words | 20,7 | **+6,2%** | `unique_words` | 0,03 |
+| 9 | Keyword Stuffing | 17,8 | **−8,7%** ❌ | `keyword_stuffing` (penalidade) | — |
+
+⚠️ **Authoritative:** a Tabela 1 mostra +11,8%, mas a §4 do paper afirma textualmente _"no significant improvement"_ e o classifica entre os métodos não-performantes. O produto mantém o critério com peso baixo por causa dessa contradição na própria fonte.
+
+❌ **Keyword Stuffing é o único método que piorou a visibilidade** (−8,7% no PAWC; −9,1% medido no Perplexity.ai real). No produto ele não é um critério a maximizar, e sim um **anti-padrão detectado e penalizado**.
+
+Validações de referência do paper: legenda da Tabela 1 → os melhores métodos melhoram **41%** no PAWC e **28%** no Subjective Impression; §4 → métodos do topo ficam em **30–40%** (PAWC) e **15–30%** (Subjective Impression); abstract → _"up to 40%"_.
+
+### 4.2. Critérios derivados do estudo
+
+#### Citações Diretas / Aspas (`quotation_addition`) — +42,6% · _validado pelo paper_
+- **O que verificar:** há frases entre aspas atribuídas a especialistas ou fontes identificáveis?
+- **Como detectar:** regex para `"texto" (Fonte)`, `segundo X, "..."`, `de acordo com Y`.
+- **Impacto:** maior de todos os métodos do paper.
+- **Recomendação se ausente:** _"Inclua citações diretas de especialistas, pesquisas ou publicações, com atribuição clara da fonte."_
+
+#### Adição de Estatísticas (`statistics_addition`) — +32,8% · _validado pelo paper_
+- **O que verificar:** há dados numéricos, percentuais, pesquisas ou métricas?
+- **Como detectar:** regex para números com contexto (`70%`, `3 em cada 4`, `crescimento de 2x`).
+- **Recomendação se ausente:** _"Adicione dados quantitativos, percentuais e estatísticas para embasar suas afirmações."_
+
+#### Fluidez / Legibilidade (`fluency_optimization`) — +28,7% · _validado pelo paper_
+- **O que verificar:** o texto flui bem, com boa estrutura de frases e parágrafos e transições claras?
+- **Como detectar:** comprimento médio de frases, uso de conectivos, densidade de parágrafos (e avaliação por LLM — ver SPEC-002).
+
+#### Adição de Citações a Fontes (`cite_sources`) — +27,7% · _validado pelo paper_
+- **O que verificar:** o conteúdo referencia fontes externas confiáveis (estudos, publicações, dados oficiais)?
+- **Como detectar:** hyperlinks externos para domínios de autoridade (`.gov`, `.edu`, revistas científicas, instituições reconhecidas).
+- **Recomendação se ausente:** _"Adicione referências a fontes externas confiáveis, como estudos, dados governamentais ou publicações reconhecidas."_
+
+#### Termos Técnicos (`technical_terms`) — +18,5% · _validado pelo paper_
+- **O que verificar:** o conteúdo usa vocabulário técnico e fatos específicos do assunto?
+- **Como detectar:** densidade de vocabulário especializado vs. stopwords.
+
+#### Fácil de Entender (`easy_to_understand`) — +13,8% · _validado pelo paper_
+- **O que verificar:** a linguagem é simples e acessível, sem perder informação?
+- **Como detectar:** Flesch-Kincaid adaptado + presença de listas e subtítulos.
+- **Atenção:** este critério **tensiona** com `technical_terms`. No paper os dois melhoraram isoladamente, mas são estratégias opostas — o produto nunca recomenda maximizar os dois ao mesmo tempo (ver §5.6).
+
+#### Tom Autoritativo (`authoritative_tone`) — +11,8% · _significância contestada pelo próprio paper_
+- **O que verificar:** o conteúdo usa linguagem confiante e especializada, sem hedging excessivo?
+- **Como detectar:** ausência de hedging (`talvez`, `pode ser`), presença de afirmações diretas.
+- **Ressalva:** a Tabela 1 indica +11,8%, mas o texto do paper diz "no significant improvement". A UI exibe essa ressalva junto à recomendação.
+
+#### Vocabulário Único (`unique_words`) — +6,2% · _classificado como não-performante_
+- **O que verificar:** o texto emprega palavras raras/distintivas em vez de repetir vocabulário genérico?
+- **Como detectar:** razão type/token + proporção de termos fora da lista de alta frequência do idioma.
+- **Classificação do paper:** método **não-performante**; entra no score com o menor peso.
+
+#### Keyword Stuffing (`keyword_stuffing`) — **−8,7%** · _anti-padrão: única técnica que piorou_
+- **O que verificar:** repetição artificial de palavras-chave, listas de keywords, densidade anômala de um termo?
+- **Como detectar:** densidade do termo mais frequente acima do limiar, repetição de n-gramas, blocos de keywords sem função sintática.
+- **Efeito no produto:** **penaliza** o GEO Score (ver §5.2). Nunca é apresentado como recomendação.
+- **Recomendação se detectado:** _"Remova a repetição artificial de palavras-chave: no estudo, essa é a única técnica que reduziu a visibilidade em motores generativos."_
+
+### 4.3. Heurísticas complementares de SEO (**não avaliadas pelo paper**)
+
+Estes 4 critérios **não fazem parte do estudo**. São heurísticas de SEO clássico que o produto exibe como **diagnóstico informativo**, **fora do GEO Score**:
+
+| Critério | Método de detecção | Status |
+|---|---|---|
+| `content_structure` | Hierarquia `<h1>–<h3>` + listas `<ul>/<ol>` | Informativo — não avaliado no paper |
+| `metadata_quality` | `<title>` (50–60 chars), `<meta description>` (150–160 chars), OG tags | Informativo — não avaliado no paper |
+| `schema_markup` | Presença de `JSON-LD` schema.org | Informativo — não avaliado no paper |
+| `content_depth` | Contagem de palavras ≥ 600 | Informativo — não avaliado no paper |
+
+> **Por que ficam fora do score.** A única técnica de SEO clássico que o paper testou — Keyword Stuffing — foi a única que **reduziu** a visibilidade. Não há evidência no estudo de que metadados, schema.org, profundidade ou hierarquia de headings aumentem citação em motores generativos. Incluí-los no GEO Score seria apresentar palpite como resultado medido. Eles permanecem no produto porque são úteis para SEO tradicional, claramente rotulados como tal.
+
+---
+
+## 5. Modelo de Score
+
+### 5.1. Pesos derivados do PAWC
+
+Cada página recebe um **GEO Score Global (0–100)** sobre os **8 critérios pontuáveis**. Os pesos não são arbitrários: são a **participação proporcional de cada método no ganho total de PAWC** medido na Tabela 1 do paper.
+
+```
+peso_i = Δ_PAWC_i / Σ Δ_PAWC     (Σ Δ = 182,1 pontos percentuais)
+
+quotation_addition   × 0.23      (42,6 / 182,1)
+statistics_addition  × 0.18      (32,8 / 182,1)
+fluency_optimization × 0.16      (28,7 / 182,1)
+cite_sources         × 0.15      (27,7 / 182,1)
+technical_terms      × 0.10      (18,5 / 182,1)
+easy_to_understand   × 0.08      (13,8 / 182,1)
+authoritative_tone   × 0.07      (11,8 / 182,1)
+unique_words         × 0.03      ( 6,2 / 182,1)
+                                 ──────────────
+                                 Σ = 1.00
+```
+
+Classificações: 🟢 80–100 · 🟡 50–79 · 🔴 0–49
+
+### 5.2. Penalidade de keyword stuffing
+
+```
+geo_score = soma_ponderada × (1 − 0.09 × severidade_stuffing)
+```
+
+`severidade_stuffing ∈ [0,1]`; o fator 0,09 reflete os −8,7% medidos no paper. Penalidade máxima: 9% do score.
+
+### 5.3. O que o GEO Score **não** é
+
+O GEO Score é um **proxy heurístico de características do conteúdo**. Ele **não** é a métrica do paper.
+
+A métrica do paper (PAWC, Eq. 3) mede a participação citacional da sua página **dentro de uma resposta efetivamente gerada** por um motor generativo:
+
+```
+Imp_pwc(c_i, r) = Σ_{s ∈ S_ci} |s| · e^(−pos(s)/|S|)  /  Σ_{s ∈ S_r} |s|
+```
+
+onde `S_ci` são as sentenças da resposta que citam a fonte `c_i`, `pos(s)` é a posição da sentença e sentenças com `k` citações dividem o peso por `k`. Isso exige **rodar uma engine generativa sobre um conjunto de queries** — é o que a [SPEC-022](specs.md#spec-022--simulação-de-visibilidade-pawc-e-subjective-impression) implementa, como funcionalidade separada e opcional.
+
+Toda a UI que exibe o GEO Score traz o rótulo: _"proxy de conteúdo — não é medição de citação real"_.
+
+### 5.4. Perfis de peso por tipo de conteúdo
+
+A §5.1 do paper mostra que o método mais eficaz **varia por domínio da query**:
+
+| Domínio / tipo (paper) | Método que se destaca |
+|---|---|
+| Perguntas factuais | Cite Sources |
+| Debate · histórico | Authoritative |
+| Law & Government · opinião | Statistics Addition |
+| People & Society · explicação · história | Quotation Addition |
+
+O produto suporta **perfis de peso**: `peso_ajustado = peso_base × fator_do_perfil`, renormalizado para somar 1,0 (fator 1,3 para o método reforçado do perfil). Perfis: `geral` (default, pesos puros do PAWC), `factual`, `opiniao_debate`, `juridico_governo`, `sociedade_historia`. Configurável por `WEIGHT_PROFILE` e selecionável por job.
+
+### 5.5. Efeito da posição no ranking (crítico)
+
+A §5.2 do paper (Tabela 2) mede a variação de visibilidade **por posição da fonte no Google**:
+
+| Método | Rank 1 | Rank 2 | Rank 3 | Rank 4 | Rank 5 |
+|---|---|---|---|---|---|
+| Cite Sources | **−30,3%** | +2,5% | +20,4% | +15,5% | **+115,1%** |
+| Quotation Addition | −22,9% | −7,0% | +3,5% | +25,1% | **+99,7%** |
+| Statistics Addition | −20,6% | −3,9% | +8,1% | +10,0% | **+97,9%** |
+| Fluency Optimization | −2,0% | +5,2% | +3,6% | −4,4% | +2,2% |
+| Authoritative | −6,0% | +4,1% | −0,6% | +12,6% | +6,1% |
+
+Conclusão do paper: _"lower-ranked websites ... benefit significantly more"_. Para conteúdo **já no topo**, as mesmas otimizações podem **reduzir** a visibilidade.
+
+O produto trata isso com um campo opcional de rank aproximado por página/site e um aviso explícito no plano de ação quando o rank informado é 1 ou 2.
+
+### 5.6. Combinação de métodos não é aditiva
+
+A §5.3 do paper mostra efeitos de combinação: o melhor par é **Fluency Optimization + Statistics Addition** (mais de 5,5% acima do melhor método isolado), e combinações envolvendo Cite Sources ficam em 31,4% médio. Portanto, o "score potencial" do produto **não** soma ganhos independentemente — ele aplica o recálculo do score com teto e marca o resultado como estimativa, nunca como ganho previsto (ver CA-008.3).
+
+O cálculo do score, da penalidade, dos perfis e do potencial são **funções puras de domínio** (`domain/criteria/score.py`), testadas isoladamente.
+
+---
+
+## 6. Fases de Desenvolvimento
+
+> **Estado do projeto: nada implementado.** Zero linhas de código. Todas as 15 fases estão `não iniciada`; as 22 specs estão em `Status: ready` (prontas para implementar, nenhuma implementada). O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+
+### Fase 1 — MVP Funcional
+**Status:** `não iniciada`
+**Objetivo:** app roda end-to-end localmente com critérios heurísticos (sem LLM): crawl do sitemap, os 8 critérios pontuáveis + anti-padrão + 4 informativos, GEO Score, progresso por SSE, dashboard, detalhe de página, export CSV/JSON.
+**Specs:** [SPEC-001](specs.md#spec-001--crawler-heurísticas-geo-e-dashboard-mvp)
+
+### Fase 2 — Análise Semântica via OpenRouter
+**Status:** `não iniciada`
+**Objetivo:** critérios subjetivos avaliados por LLM via OpenRouter, com cache, timeout e fallback heurístico.
+**Specs:** [SPEC-002](specs.md#spec-002--análise-semântica-via-llm-openrouter)
+
+### Fase 3 — Resiliência de Crawling e UX de Erros
+**Status:** `não iniciada`
+**Objetivo:** retry por código HTTP, sitemap inválido como aviso (não erro), distinção visual entre aviso e falha.
+**Specs:** [SPEC-003](specs.md#spec-003--resiliência-de-crawling-e-ux-de-erros)
+
+### Fase 4 — Resumos de IA e Exportação PDF
+**Status:** `não iniciada`
+**Objetivo:** resumo por página gerado pelo LLM e PDF nativo via ReportLab.
+**Specs:** [SPEC-004](specs.md#spec-004--resumos-llm-por-página-e-exportação-pdf)
+
+### Fase 5 — Instalação e Execução Local
+**Status:** `não iniciada`
+**Objetivo:** o usuário instala e roda tudo: pré-requisitos, `.env`, migrações, `make dev`, docker-compose opcional, `GET /healthz`, orientações de exposição segura.
+**Specs:** [SPEC-005](specs.md#spec-005--instalação-execução-local-e-configuração)
+
+### Fase 6 — Seleção de Páginas
+**Status:** `não iniciada`
+**Objetivo:** descoberta ilimitada de URLs e seleção manual do que analisar, respeitando `MAX_PAGES_PER_JOB`.
+**Specs:** [SPEC-006](specs.md#spec-006--seleção-de-páginas-para-análise)
+
+### Fase 7 — Histórico, Comparação e Agendamentos
+**Status:** `não iniciada`
+**Objetivo:** histórico por domínio com sparkline, comparação entre execuções, alerta de regressão e reanálise agendada.
+**Specs:** [SPEC-007](specs.md#spec-007--histórico-por-domínio-comparação-e-agendamentos)
+
+### Fase 8 — Plano de Ação
+**Status:** `não iniciada`
+**Objetivo:** recomendações priorizadas por impacto, sugestões de reescrita via LLM e score potencial simulado.
+**Specs:** [SPEC-008](specs.md#spec-008--recomendações-acionáveis-e-reescrita-assistida)
+
+### Fase 9 — Benchmark Competitivo
+**Status:** `não iniciada`
+**Objetivo:** comparação de scores e gaps por critério entre o site de referência e concorrentes.
+**Specs:** [SPEC-009](specs.md#spec-009--benchmark-competitivo)
+
+### Fase 10 — Anotações e Acompanhamento
+**Status:** `não iniciada`
+**Objetivo:** notas por página, status operacional das recomendações (`pendente`/`em andamento`/`concluída`), relatório estático exportável e log de atividades local.
+**Specs:** [SPEC-010](specs.md#spec-010--anotações-status-de-recomendações-e-relatório-estático)
+
+### Fase 11 — Fila de Jobs e Workers
+**Status:** `não iniciada`
+**Objetivo:** desacoplar web e worker usando o PostgreSQL como fila (`FOR UPDATE SKIP LOCKED`), com heartbeat e retomada após restart.
+**Specs:** [SPEC-011](specs.md#spec-011--fila-de-jobs-com-workers-desacoplados)
+
+### Fase 12 — Controle de Crawling e Cancelamento
+**Status:** `não iniciada`
+**Objetivo:** limite de crawls simultâneos por domínio, cancelamento manual de jobs e deduplicação/idempotência.
+**Specs:** [SPEC-012](specs.md#spec-012--controle-de-concorrência-por-domínio) · [SPEC-013](specs.md#spec-013--cancelamento-manual-de-jobs) · [SPEC-014](specs.md#spec-014--deduplicação-e-idempotência)
+
+### Fase 13 — API Local e Webhooks
+**Status:** `não iniciada`
+**Objetivo:** API REST `/api/v1` para automação local (CI/CD, scripts, CMS) e webhooks de notificação assinados com HMAC.
+**Specs:** [SPEC-015](specs.md#spec-015--api-rest-local) · [SPEC-016](specs.md#spec-016--webhooks-de-notificação)
+
+### Fase 14 — Observabilidade e Manutenção
+**Status:** `não iniciada`
+**Objetivo:** logs estruturados, métricas Prometheus, tracing OTLP opcional, painel de saúde local e rotinas de limpeza.
+**Specs:** [SPEC-017](specs.md#spec-017--logs-estruturados) a [SPEC-021](specs.md#spec-021--rotinas-de-limpeza-automática)
+
+### Fase 15 — Simulação de Visibilidade (métrica do paper)
+**Status:** `não iniciada`
+**Objetivo:** implementar a medição real do estudo — rodar uma engine generativa sobre queries com as fontes concorrentes e calcular **Position-Adjusted Word Count** e **Subjective Impression** (7 rubricas G-Eval), comparando conteúdo original vs. otimizado.
+**Specs:** [SPEC-022](specs.md#spec-022--simulação-de-visibilidade-pawc-e-subjective-impression)
+
+---
+
+## 7. Instalação (visão geral)
+
+O detalhe verificável está na [SPEC-005](specs.md#spec-005--instalação-execução-local-e-configuração). Resumo dos dois caminhos:
+
+**Nativo (recomendado para uso local):**
+```bash
+# pré-requisitos: Python 3.12+, PostgreSQL 16 rodando
+git clone <repo> && cd geo-analyzer
+cp .env.example .env            # editar DATABASE_URL e OPENROUTER_API_KEY
+make install                    # cria venv e instala dependências
+make migrate                    # aplica migrações Alembic
+make dev                        # sobe web + worker embutido em http://127.0.0.1:8000
+```
+
+**Docker Compose (app + PostgreSQL):**
+```bash
+cp .env.example .env
+docker compose up -d            # migrações rodam no entrypoint
+```
+
+Sem `OPENROUTER_API_KEY` o app funciona: os critérios subjetivos caem no **fallback heurístico** e os resumos de IA ficam desabilitados.
+
+---
+
+## 8. Referências
+
+- Aggarwal, P. et al. (2024). **GEO: Generative Engine Optimization**. KDD '24, Barcelona. [generative-engines.com/GEO](https://generative-engines.com/GEO/) · [arXiv:2311.09735v3](https://arxiv.org/abs/2311.09735)
+- Repositório oficial do estudo (Apache-2.0): [github.com/GEO-optim/GEO](https://github.com/GEO-optim/GEO) — `src/geo_functions.py` (prompts dos 9 métodos), `src/utils.py` (implementação do PAWC), `geval_prompts/` (7 rubricas de Subjective Impression), `src/run_geo.py` (laço de avaliação)
+- Benchmark: [huggingface.co/datasets/GEO-optim/geo-bench](https://huggingface.co/datasets/GEO-optim/geo-bench) — 10K queries (8K/1K/1K), 9 fontes de queries, top-5 resultados do Google por query
+- Liu, N. F. et al. (2023). **Evaluating Verifiability in Generative Search Engines** — prompt da engine usada no paper
+- Liu, Y. et al. (2023). **G-Eval: NLG Evaluation using GPT-4 with Better Human Alignment** — base das métricas subjetivas
+- Robert C. Martin. **Clean Architecture: A Craftsman's Guide to Software Structure and Design**.
+- Kent Beck. **Test Driven Development: By Example**.
+- [OpenRouter API Reference](https://openrouter.ai/docs)

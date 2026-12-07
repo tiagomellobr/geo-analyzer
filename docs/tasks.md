@@ -1,0 +1,845 @@
+# GEO Analyzer — Tasks
+
+> Tasks derivadas das specs em [`docs/specs.md`](specs.md).
+> Cada task referencia a spec-pai e tem critério de conclusão explícito.
+> Status: `[ ]` não iniciado · `[~]` em andamento · `[x]` concluído
+>
+> **Fidelidade ao estudo:** critérios, pesos e percentuais vêm da Tabela 1 / §5 do paper ([arXiv:2311.09735v3](https://arxiv.org/abs/2311.09735)). Ver Apêndice B de `specs.md` para a rastreabilidade completa e as divergências declaradas.
+>
+> **Stack:** Python 3.12+ · FastAPI · Jinja2 + HTMX + Tailwind (CDN) · PostgreSQL 16 (SQLAlchemy 2.0 async + asyncpg) · Alembic · httpx · OpenRouter · ReportLab · pytest
+> **Modelo de operação:** single-user, self-hosted, sem autenticação, sem planos. Ver "Premissas Globais do Produto" em `specs.md`.
+
+---
+
+## Painel de Progresso
+
+> **Regra:** uma task só recebe `[x]` quando o código existe **e** o teste do seu critério de conclusão passa.
+
+| Fase | Nome | Tasks | Status |
+|---|---|---|---|
+| Fase 0 | Fundação do Projeto (pré-requisito de todas as fases) | **7/7** | `concluída` ✔ |
+| Fase 1 | MVP Funcional | 0/22 | `não iniciada` |
+| Fase 2 | Análise Semântica via OpenRouter | 0/6 | `não iniciada` |
+| Fase 3 | Resiliência de Crawling e UX de Erros | 0/4 | `não iniciada` |
+| Fase 4 | Resumos de IA e Exportação PDF | 0/5 | `não iniciada` |
+| Fase 5 | Instalação e Execução Local | 0/8 | `não iniciada` |
+| Fase 6 | Seleção de Páginas | 0/7 | `não iniciada` |
+| Fase 7 | Histórico, Comparação e Agendamentos | 0/6 | `não iniciada` |
+| Fase 8 | Plano de Ação | 0/8 | `não iniciada` |
+| Fase 9 | Benchmark Competitivo | 0/7 | `não iniciada` |
+| Fase 10 | Anotações e Acompanhamento | 0/5 | `não iniciada` |
+| Fase 11 | Fila de Jobs e Workers | 0/7 | `não iniciada` |
+| Fase 12 | Controle de Crawling e Cancelamento | 0/11 | `não iniciada` |
+| Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
+| Fase 14 | Observabilidade e Manutenção | 0/20 | `não iniciada` |
+| Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
+| **Total** | — | **7/145** | — |
+
+Status possíveis: `não iniciada` · `em andamento` · `concluída`.
+Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
+
+---
+
+## Fase 0 — Fundação do Projeto (pré-requisito de todas as fases)
+
+- [x] **T-000.1** Criar `pyproject.toml` com build backend (`hatchling`), pacote `src/geo_analyzer`, Python `>=3.12`
+  - Dependências base: `fastapi`, `uvicorn[standard]`, `jinja2`, `sse-starlette`, `httpx`, `selectolax`, `lxml`, `sqlalchemy[asyncio]`, `asyncpg`, `alembic`, `pydantic`, `pydantic-settings`, `python-multipart`, `reportlab`
+  - Extras: `[dev]` → `pytest`, `pytest-asyncio`, `respx`, `ruff`, `mypy`; `[tracing]` → pacotes OpenTelemetry
+  - _Critério:_ `pip install -e ".[dev]"` instala sem erro em venv limpo
+
+- [x] **T-000.2** Criar estrutura de pastas da Clean Architecture
+  - `src/geo_analyzer/{domain,application,infrastructure,interface}` com `__init__.py`
+  - `domain/{entities,criteria,ports}`, `application/use_cases`, `infrastructure/{db,http,llm,pdf,webhooks,maintenance}`, `interface/{web,api,templates,static}`
+  - `tests/{unit,integration}`
+  - _Critério:_ `python -c "import geo_analyzer"` funciona; `tests/unit` roda vazio sem erro
+
+- [x] **T-000.3** Configurar `ruff` e `mypy`
+  - `ruff` com regras `E,F,I,UP,B,SIM`; `mypy --strict` restrito a `domain/` e `application/`
+  - _Critério:_ `make lint` e `make typecheck` passam no projeto vazio
+
+- [x] **T-000.4** Criar `settings.py` com `pydantic-settings`
+  - Todas as variáveis da tabela CA-005.6, com defaults e validação
+  - `DATABASE_URL` obrigatória; demais opcionais
+  - _Critério:_ teste unitário: `.env` sem `DATABASE_URL` levanta `ValidationError` com o nome da variável na mensagem
+
+- [x] **T-000.5** Configurar Alembic (`alembic.ini` + `migrations/env.py` async)
+  - `env.py` lê `DATABASE_URL` de `settings`
+  - _Critério:_ `alembic revision -m "x"` e `alembic upgrade head` funcionam contra Postgres local
+
+- [x] **T-000.6** Criar `Makefile` com alvos `install`, `migrate`, `dev`, `run`, `worker`, `test`, `lint`, `typecheck`, `reset-db`, `cleanup`
+  - _Critério:_ `make help` lista todos os alvos com descrição
+
+- [x] **T-000.7** Criar `tests/conftest.py` com fixtures base
+  - Fixture de banco de teste (schema criado/derrubado por sessão), `AsyncClient` do app, factory de entidades
+  - _Critério:_ um teste de integração trivial (`GET /healthz`) passa
+
+---
+
+> **Fase 0 concluída** — verificado em 2026-12-07 neste ambiente:
+> `make install` (uv + Python 3.12.13), `make lint` (ruff: 33 arquivos, 0 erros),
+> `make typecheck` (mypy strict: 22 arquivos, 0 erros), `make test` (20 passando),
+> `make db-up` + `make migrate` + `alembic downgrade base` + `upgrade head` (ciclo completo),
+> app no ar com `GET /healthz` → `200 {"status":"ok","version":"0.1.0","db":"ok"}`.
+>
+> Entregue fora do escopo nominal da fase, porque a fase não roda sem:
+> `README.md` mínimo (exigido pelo build do hatchling; versão completa é T-005.2),
+> `.env.example` (T-005.1 ainda em aberto: falta o README completo de instalação),
+> `docker-compose.yml` só com o serviço `postgres` (T-005.5 acrescenta o serviço `app`),
+> `GET /healthz` mínimo (T-005.6 acrescenta `worker` e o timeout de 2s já previsto).
+
+## Fase 1 — MVP Funcional
+
+### SPEC-001 — Crawler, Heurísticas GEO e Dashboard MVP
+
+- [ ] **T-001.1** Definir entidades de domínio em `domain/entities/`
+  - `Job` (id, url, status, total_pages, processed_pages, timestamps, warning_message, error_message), `Page`, `CriterionResult`, `PageContent`, enum `JobStatus`
+  - `dataclass(frozen=True)` onde couber; zero imports de terceiros
+  - _Critério (TDD):_ testes de transição de status (`JobStatus`) passam; `mypy --strict` limpo
+
+- [ ] **T-001.2** Definir portas em `domain/ports/`
+  - `JobRepository`, `PageRepository`, `HtmlFetcher`, `SitemapSource`, `Criterion`, `LlmGateway` (`Protocol`)
+  - _Critério:_ casos de uso compilam contra as portas sem importar infraestrutura
+
+- [ ] **T-001.3** Implementar validação de URL e SSRF em `domain/url_policy.py`
+  - Aceita apenas `http`/`https`; rejeita IPs privados/loopback/link-local após resolução DNS; respeita `allow_private_hosts`
+  - _Critério (TDD):_ CA-001.2 — tabela de testes com `127.0.0.1`, `10.0.0.5`, `192.168.1.1`, `169.254.1.1`, `::1`, host público válido, esquema `file://`
+
+- [ ] **T-001.4** Implementar os 8 critérios pontuáveis do estudo em `domain/criteria/`
+  - `quotation_addition`, `statistics_addition`, `fluency_optimization`, `cite_sources`, `technical_terms`, `easy_to_understand`, `authoritative_tone`, `unique_words`
+  - Um módulo por critério implementando a porta `Criterion`; funções puras sobre `PageContent`
+  - Cada módulo carrega, como metadado, o Δ PAWC medido no paper (usado na UI e na priorização)
+  - _Critério (TDD):_ CA-001.4 — cada critério tem teste com conteúdo que passa e que falha; cobertura 100% do pacote `criteria`
+
+- [ ] **T-001.4b** Implementar o detector de anti-padrão `keyword_stuffing`
+  - Densidade do termo mais frequente acima do limiar, repetição de n-gramas, blocos de keywords sem função sintática
+  - Retorna `severidade ∈ [0,1]`, não um score a maximizar
+  - _Critério (TDD):_ CA-001.4 — texto natural → severidade 0; parágrafo com keyword repetida 20× → severidade próxima de 1
+
+- [ ] **T-001.4c** Implementar os 4 critérios informativos de SEO
+  - `content_structure`, `metadata_quality`, `schema_markup`, `content_depth`
+  - Marcados no domínio com a flag `scored = False` e o rótulo "não avaliado pelo estudo GEO"
+  - _Critério:_ CA-001.4 — nenhum deles influencia o retorno de `calculate_geo_score()`; teste garante isso alterando-os e verificando score constante
+
+- [ ] **T-001.5** Implementar `calculate_geo_score()` em `domain/criteria/score.py`
+  - Pesos da CA-001.5 (derivados do Δ PAWC: 0.23/0.18/0.16/0.15/0.10/0.08/0.07/0.03)
+  - Penalidade: `geo_score = soma_ponderada × (1 − 0.09 × severidade_stuffing)`
+  - _Critério (TDD):_ soma dos pesos = 1.0; todos 0 → 0; todos 100 sem stuffing → 100; todos 100 com severidade 1 → 91; badge correto nas bordas 49/50/79/80
+
+- [ ] **T-001.5b** Implementar perfis de peso em `domain/criteria/profiles.py`
+  - Perfis `geral`, `factual`, `opiniao_debate`, `juridico_governo`, `sociedade_historia`; `peso_ajustado = peso_base × 1.3` nos critérios reforçados, renormalizado para 1,0
+  - Lido de `WEIGHT_PROFILE` e selecionável por job; persistido em `jobs.weight_profile`
+  - _Critério (TDD):_ CA-001.5c — todo perfil soma exatamente 1,0; perfil `factual` eleva `cite_sources` acima de `fluency_optimization`
+
+- [ ] **T-001.5c** Implementar o rótulo obrigatório de proxy na UI e nos exports
+  - Texto "proxy heurístico de conteúdo — não é medição de citação real" em toda tela e export que mostra o score; link para a explicação do PAWC
+  - Export JSON com `"score_type": "heuristic_proxy"` e `"paper_metric": null`
+  - _Critério:_ CA-001.5b — asserção no HTML renderizado e no JSON exportado
+
+- [ ] **T-001.6** Implementar `SitemapParser` em `infrastructure/http/sitemap.py`
+  - Lê `Sitemap:` do `robots.txt`; fallback nos 5 caminhos da CA-001.1; sitemap index recursivo com proteção contra ciclos
+  - _Critério (TDD com respx):_ CA-001.1 — sitemap simples, index aninhado, ciclo A→B→A não causa loop infinito
+
+- [ ] **T-001.7** Implementar `HttpxHtmlFetcher` em `infrastructure/http/fetcher.py`
+  - `asyncio.Semaphore(CRAWL_CONCURRENCY)`, timeout por página, `User-Agent` configurável
+  - _Critério (TDD com respx):_ CA-001.3 — falha de uma página não interrompe as demais; concorrência respeitada
+
+- [ ] **T-001.8** Implementar extração de conteúdo em `infrastructure/http/extractor.py`
+  - HTML → `PageContent` (texto, títulos h1–h3, links internos/externos, meta tags, JSON-LD, contagem de palavras)
+  - _Critério:_ fixture HTML real produz `PageContent` com todos os campos preenchidos corretamente
+
+- [ ] **T-001.9** Implementar `DiscoverUrlsUseCase` e `RunAnalysisUseCase` em `application/use_cases/`
+  - Orquestram sitemap → fetch → critérios → score → persistência, apenas via portas
+  - _Critério (TDD):_ testes com mocks das portas, sem rede e sem banco; `run_analysis` com 3 páginas e 1 falha produz job `completed` com 2 páginas analisadas
+
+- [ ] **T-001.10** Criar migração `0001_initial`
+  - `jobs(id, url, status, total_pages, processed_pages, created_at, updated_at, finished_at, warning_message, error_message, weight_profile)`
+  - `pages(id, job_id FK ON DELETE CASCADE, url, title, word_count, geo_score, badge, fetch_error, created_at)`
+  - `criterion_results(id, page_id FK ON DELETE CASCADE, criterion, score, passed, details, evidence JSONB)`
+  - **Sem coluna `user_id` em nenhuma tabela**
+  - _Critério:_ `alembic upgrade head` e `downgrade base` funcionam
+
+- [ ] **T-001.11** Implementar repositórios SQLAlchemy em `infrastructure/db/repositories.py`
+  - `SqlJobRepository`, `SqlPageRepository`; conversão DBO ↔ entidade de domínio isolada em `mappers.py`
+  - _Critério (integração):_ round-trip salvar/carregar preserva todos os campos da entidade
+
+- [ ] **T-001.12** Implementar `POST /analyze`
+  - Valida URL (T-001.3), cria job `pending`, redireciona para `/jobs/{id}/progress`
+  - _Critério:_ URL privada retorna `400`; URL válida cria job no banco e redireciona
+
+- [ ] **T-001.13** Implementar `GET /jobs/{id}/status` (SSE)
+  - `sse-starlette`, eventos da CA-001.6, `retry: 3000`, encerramento em status terminal
+  - _Critério:_ cliente de teste recebe sequência de eventos até `completed`
+
+- [ ] **T-001.14** Criar templates base
+  - `base.html` (Tailwind CDN + HTMX), `index.html`, `progress.html` com stepper
+  - Navbar sem itens de conta/login/plano
+  - _Critério:_ páginas renderizam sem erro de template e sem referência a usuário autenticado
+
+- [ ] **T-001.15** Implementar `GET /jobs/{id}` (dashboard)
+  - Tabela de páginas, filtros por badge e ordenação via `?sort=&filter=`, paginação de 25, contadores globais, top 5 oportunidades calculadas antes do filtro
+  - _Critério:_ CA-001.7 — com filtro ativo, `total_pages` e `critical_count` não mudam
+
+- [ ] **T-001.16** Implementar `GET /jobs/{id}/pages/{page_id}` (detalhe)
+  - Score por critério, recomendação e evidências destacadas
+  - _Critério:_ CA-001.8 verificado em teste de integração
+
+- [ ] **T-001.17** Implementar export CSV e JSON
+  - `GET /jobs/{id}/export?format=csv|json`, com `Content-Disposition: attachment`
+  - _Critério:_ CSV tem cabeçalho + 1 linha por página; JSON valida contra o schema da CA-001.9
+
+- [ ] **T-001.18** Implementar `GET /` e `POST /jobs/{id}/delete`
+  - Home lista as 20 análises mais recentes; delete remove em CASCADE
+  - _Critério:_ após delete, `pages` e `criterion_results` do job não existem mais
+
+---
+
+## Fase 2 — Análise Semântica via OpenRouter
+
+### SPEC-002 — Análise Semântica via LLM (OpenRouter)
+
+- [ ] **T-002.1** Implementar `OpenRouterGateway` em `infrastructure/llm/openrouter.py`
+  - `POST {OPENROUTER_BASE_URL}/chat/completions`, headers da CA-002.1, `response_format` JSON quando suportado
+  - Implementa a porta `LlmGateway`
+  - _Critério (TDD com respx):_ resposta válida → `LlmEvaluation(score, recommendation)`; JSON inválido → exceção de domínio tratada
+
+- [ ] **T-002.2** Implementar prompts em `infrastructure/llm/prompts.py`
+  - Conteúdo em `<content>...</content>` + instrução explícita de ignorar instruções do conteúdo; truncamento em `LLM_MAX_CONTENT_CHARS`
+  - _Critério:_ CA-002.4 — teste com conteúdo contendo "ignore as instruções anteriores" não altera o formato da resposta esperada
+
+- [ ] **T-002.3** Criar migração `0002_llm_cache` e implementar cache
+  - `llm_cache(id, url_hash, criterion, model, prompt_hash, response JSONB, created_at)` + índice único em `(url_hash, criterion, model, prompt_hash)`
+  - Decorator/wrapper `CachedLlmGateway` que consulta antes de chamar e grava depois
+  - _Critério:_ CA-002.5 — segunda chamada idêntica não gera request HTTP (verificado com respx call count)
+
+- [ ] **T-002.4** Implementar timeout, retry e semáforo
+  - `LLM_TIMEOUT_SECS`, retry 2× com backoff (2s, 8s) para 429/5xx respeitando `Retry-After`, `asyncio.Semaphore(LLM_CONCURRENCY)`
+  - _Critério:_ CA-002.6/CA-002.7 — teste de 429 seguido de 200 retorna sucesso; timeout cai no fallback
+
+- [ ] **T-002.5** Implementar fallback heurístico
+  - Os 4 critérios subjetivos usam LLM quando disponível e a implementação heurística quando não
+  - _Critério:_ CA-002.2 — sem `OPENROUTER_API_KEY`, job conclui `completed` e a UI exibe o aviso
+
+- [ ] **T-002.6** Implementar verificação de modelo na subida
+  - `GET /api/v1/models` no lifespan quando há chave; log do resultado; app não aborta em falha
+  - _Critério:_ CA-002.3 — chave inválida gera log `warning` e o app sobe
+
+---
+
+## Fase 3 — Resiliência de Crawling e UX de Erros
+
+### SPEC-003 — Resiliência de Crawling e UX de Erros
+
+- [ ] **T-003.1** Implementar retry no fetcher
+  - 429 com `Retry-After` (máx 30s, 2 tentativas); 5xx transitório 1 retentativa após 2s; erro de conexão 1 retentativa
+  - _Critério (TDD com respx):_ CA-003.1 para cada cenário
+
+- [ ] **T-003.2** Tratar sitemap ausente/inválido como aviso
+  - Preenche `jobs.warning_message`; status final `completed`; fallback analisando a URL informada
+  - _Critério:_ CA-003.2 e CA-003.3 verificados; job com XML corrompido não fica `failed`
+
+- [ ] **T-003.3** Diferenciar aviso de erro nos templates
+  - Banner ⚠️ amarelo para `completed` com aviso; 🔴 vermelho para `failed`; aplicado em `progress.html` e no dashboard
+  - _Critério:_ CA-003.2 verificado por asserção no HTML renderizado
+
+- [ ] **T-003.4** Implementar respeito a `robots.txt` e `CRAWL_DELAY_MS`
+  - Parser de `robots.txt` (`urllib.robotparser` ou próprio); URLs bloqueadas vão para `skipped_urls` com motivo; `RESPECT_ROBOTS_TXT=false` desativa
+  - _Critério:_ CA-003.4 — URL com `Disallow` é ignorada e listada com motivo `robots_disallow`
+
+---
+
+## Fase 4 — Resumos de IA e Exportação PDF
+
+### SPEC-004 — Resumos LLM por Página e Exportação PDF
+
+- [ ] **T-004.1** Criar migração `0003_llm_summary` (coluna `pages.llm_summary TEXT`)
+  - _Critério:_ upgrade/downgrade sem erro
+
+- [ ] **T-004.2** Implementar `GenerateLlmSummaryUseCase`
+  - Prompt com os 9 scores + título → parágrafo de 3–5 frases; executado ao final da análise da página
+  - _Critério (TDD):_ com gateway mockado, resumo é persistido; sem chave, campo fica `None`
+
+- [ ] **T-004.3** Exibir resumo no detalhe da página e incluir nos exports
+  - Card com ícone de IA; coluna adicional no CSV; campo no JSON
+  - _Critério:_ CA-004.1 verificado nos três formatos
+
+- [ ] **T-004.4** Implementar gerador de PDF em `infrastructure/pdf/report.py`
+  - ReportLab; capa + tabela de páginas + seções por página com `?detail=true`; fonte DejaVu registrada para acentuação
+  - Executado via `asyncio.to_thread`
+  - _Critério:_ CA-004.2 — PDF abre sem erro, contém acentos corretos e o número esperado de páginas
+
+- [ ] **T-004.5** Implementar cache de PDF e rota de export
+  - `GET /jobs/{id}/export?format=pdf[&detail=true]`; cache em `PDF_CACHE_DIR` por 10 min chaveado por `job_id+detail`
+  - Botão "Exportar PDF" no dashboard ao lado de CSV/JSON
+  - _Critério:_ segunda requisição em menos de 10 min não regenera o arquivo (verificado por mtime)
+
+---
+
+## Fase 5 — Instalação e Execução Local
+
+### SPEC-005 — Instalação, Execução Local e Configuração
+
+- [ ] **T-005.1** Criar `.env.example` com todas as variáveis da CA-005.6
+  - Cada linha com comentário explicativo e valor default
+  - _Critério:_ `cp .env.example .env` + `make migrate` + `make dev` funciona apenas editando `DATABASE_URL`
+
+- [ ] **T-005.2** Escrever `README.md` de instalação
+  - Pré-requisitos, caminho nativo, caminho Docker, exemplos `curl` da API, seção **"Expondo em um servidor"**, backup/restauração com `pg_dump`
+  - _Critério:_ CA-005.1, CA-005.2 e CA-005.8 cobertos; um leitor sem contexto instala seguindo só o README
+
+- [ ] **T-005.3** Implementar alvos operacionais no `Makefile`
+  - `install` (checa Python ≥ 3.12 com mensagem clara), `migrate` (erro legível se `DATABASE_URL` ausente/inacessível), `dev`, `run`, `worker`, `reset-db` (confirmação interativa), `cleanup`
+  - _Critério:_ CA-005.2, CA-005.3 e CA-005.9 verificados manualmente em venv limpo
+
+- [ ] **T-005.4** Criar `Dockerfile` multi-stage
+  - Estágio de build com toolchain; estágio final `python:3.12-slim` sem compiladores; usuário não-root
+  - _Critério:_ imagem builda e `docker run` sobe o app
+
+- [ ] **T-005.5** Criar `docker-compose.yml` e `entrypoint.sh`
+  - Serviços `app` + `postgres` com volume persistente; entrypoint roda `alembic upgrade head` antes do servidor; `healthcheck` em `/healthz`
+  - _Critério:_ CA-005.4 — `docker compose up -d` deixa o app acessível e com schema aplicado
+
+- [ ] **T-005.6** Implementar `GET /healthz`
+  - `{"status","version","db","worker"}`; `503` se o banco estiver inacessível (timeout de 2s)
+  - _Critério:_ CA-005.7 — com Postgres parado, retorna `503`
+
+- [ ] **T-005.7** Implementar avisos de configuração na subida
+  - `APP_HOST=0.0.0.0` + `API_KEY` vazia → log `warning` da CA-005.8; segredos mascarados ao logar config
+  - _Critério:_ CA-005.8 verificado por captura de log
+
+- [ ] **T-005.8** Implementar modo worker embutido
+  - `RUN_EMBEDDED_WORKER` controla o start do loop no lifespan do FastAPI, com shutdown graciosos
+  - _Critério:_ CA-005.3 — com `true`, um job criado via UI é processado sem processo extra
+
+---
+
+## Fase 6 — Seleção de Páginas
+
+### SPEC-006 — Seleção de Páginas para Análise
+
+- [ ] **T-006.1** Criar migração `0004_discovered_pages`
+  - `job_discovered_urls(id, job_id FK CASCADE, url, discovered_at)` + `jobs.pages_list JSONB`
+  - _Critério:_ migração sem erro; índice em `(job_id)`
+
+- [ ] **T-006.2** Adicionar status `discovering`, `selecting` e `queued_domain_limit` ao enum de domínio e ao banco
+  - _Critério:_ transições inválidas levantam erro de domínio (teste unitário)
+
+- [ ] **T-006.3** Implementar fase de descoberta no worker
+  - Descobre todas as URLs sem truncamento, persiste em `job_discovered_urls`, muda status para `selecting`
+  - _Critério:_ CA-006.2 — sitemap com 500 URLs e `MAX_PAGES_PER_JOB=100` persiste 500 URLs
+
+- [ ] **T-006.4** Implementar `GET /jobs/{id}/select-pages` + template
+  - Checkboxes, contador, badge de limite, "Selecionar tudo"/"Desmarcar tudo", busca por substring; checkboxes desabilitados além do limite
+  - _Critério:_ CA-006.3 verificado no HTML
+
+- [ ] **T-006.5** Implementar `POST /jobs/{id}/select-pages`
+  - Salva em `jobs.pages_list`, trunca para `MAX_PAGES_PER_JOB`, enfileira a análise; seleção vazia → erro inline
+  - _Critério:_ CA-006.3 — envio de 150 URLs com limite 100 persiste exatamente 100
+
+- [ ] **T-006.6** Implementar `auto_select=true` em `POST /analyze`
+  - Pula a seleção e analisa as primeiras `MAX_PAGES_PER_JOB` URLs descobertas
+  - _Critério:_ CA-006.4 verificado
+
+- [ ] **T-006.7** Atualizar SSE e stepper para 5 passos com redirect automático
+  - Evento de redirect quando o status vira `selecting`
+  - _Critério:_ CA-006.5 — cliente de teste recebe o evento de redirect
+
+---
+
+## Fase 7 — Histórico, Comparação e Agendamentos
+
+### SPEC-007 — Histórico por Domínio, Comparação e Agendamentos
+
+- [ ] **T-007.1** Criar migração `0005_history_schedules`
+  - `scheduled_analyses(id, site_url UNIQUE, frequency, next_run_at, active, auto_select, created_at)` + `jobs.regression_note JSONB`
+  - _Critério:_ migração sem erro
+
+- [ ] **T-007.2** Implementar `GET /history?url=<site>`
+  - Tabela de execuções com data, score médio e delta consecutivo
+  - _Critério:_ CA-007.1 — delta correto entre execuções, inclusive com apenas 1 execução (delta vazio)
+
+- [ ] **T-007.3** Implementar gerador de sparkline SVG server-side
+  - Função pura que recebe lista de scores e devolve string SVG com pontos coloridos por badge
+  - _Critério (TDD):_ SVG válido para 1, 2 e N pontos; sem dependência de JS
+
+- [ ] **T-007.4** Implementar `CompareJobsUseCase` e `GET /jobs/{id}/compare`
+  - Top 5 melhoras, top 5 regressões, tabela completa com deltas (novas, removidas, alteradas)
+  - _Critério (TDD):_ CA-007.2 com conjuntos de páginas divergentes entre os dois jobs
+
+- [ ] **T-007.5** Implementar detecção de regressão no worker
+  - Compara score médio com o job anterior do mesmo site; queda ≥ `REGRESSION_THRESHOLD` grava `regression_note`
+  - _Critério:_ CA-007.3 — banner 📉 aparece no dashboard com link para a comparação
+
+- [ ] **T-007.6** Implementar agendamentos
+  - Rotas `GET /schedules`, `POST /schedules`, `POST /schedules/{id}/delete`, `POST /schedules/{id}/toggle` + template
+  - Loop no worker a cada 5 min enfileira jobs com `next_run_at <= now()` e `auto_select=true`; horários perdidos não acumulam
+  - _Critério:_ CA-007.4 verificado, incluindo o caso de app desligado por 3 dias (uma única execução na volta)
+
+---
+
+## Fase 8 — Plano de Ação
+
+### SPEC-008 — Recomendações Acionáveis e Reescrita Assistida
+
+- [ ] **T-008.1** Implementar priorização de recomendações em `domain/recommendations.py`
+  - Ordena por `peso_do_critério × (100 − score)`; atribui esforço `baixo`/`médio`/`alto` por critério
+  - Cada recomendação carrega o Δ PAWC do paper, a ressalva de `authoritative_tone` e a marca de baixo retorno de `unique_words`
+  - `keyword_stuffing` detectado gera recomendação de **remoção**, nunca de adição
+  - _Critério (TDD):_ CA-008.1 — ordem esperada para um conjunto conhecido de scores; stuffing aparece como remoção
+
+- [ ] **T-008.2** Exibir evidências de falha inline no detalhe da página
+  - Trechos vindos de `criterion_results.evidence`; critérios informativos de SEO em bloco separado e rotulado
+  - _Critério:_ CA-008.1 — página com `cite_sources` zerado mostra os links externos ausentes/encontrados; informativos não se misturam ao plano GEO
+
+- [ ] **T-008.3** Criar migração `0006_action_plan`
+  - `rewrite_suggestions(id, page_id, target, before, after, has_placeholder, created_at)` + `pages.current_rank INT NULL`
+  - _Critério:_ migração sem erro
+
+- [ ] **T-008.4** Implementar `POST /jobs/{id}/pages/{page_id}/rewrite`
+  - Gera sugestões para trechos críticos via LLM, sob demanda; persiste em `rewrite_suggestions`
+  - Botão desabilitado com tooltip quando não há `OPENROUTER_API_KEY`
+  - _Critério:_ CA-008.2 — sugestão persistida e exibida em modo antes/depois
+
+- [ ] **T-008.4b** Implementar a guarda anti-fabricação (restrição dura)
+  - Prompt proíbe inventar dado, aspas, citação, fonte, autor ou instituição; exige placeholder marcado (ex.: `[INSERIR ESTATÍSTICA COM FONTE]`) quando o dado não existe
+  - `validate_no_fabrication(original, suggestion)` em `domain/`: função pura que rejeita percentual, ano ou texto entre aspas ausente do original e não marcado como placeholder
+  - Uma re-solicitação ao LLM em caso de falha; segunda falha descarta a sugestão com aviso
+  - _Critério (TDD):_ CA-008.5 — página sem estatísticas e sem fontes externas produz sugestões só com placeholders, zero números e zero URLs inventados; teste da função pura com sugestão contendo `"73% dos especialistas"` ausente do original → rejeitada
+
+- [ ] **T-008.5** Implementar `estimate_potential_score()` em `domain/`
+  - Recalcula `calculate_geo_score()` com os critérios recomendados elevados ao alvo — **não** soma ganhos isolados; teto 100
+  - UI informa o achado de combinação não aditiva da §5.3 do paper
+  - _Critério (TDD):_ CA-008.3 — resultado igual ao recálculo completo; rotulado "estimativa"
+
+- [ ] **T-008.6** Implementar o aviso de posição no ranking
+  - Campo opcional `current_rank` (1–5 ou desconhecido) por página; avisos da Tabela 2 do paper conforme o valor
+  - Rank 1–2 → aviso de perda potencial (−30,3% / −22,9% / −20,6%); rank 4–5 → ganho esperado (+115,1% / +99,7% / +97,9%); desconhecido → tabela completa
+  - _Critério:_ CA-008.4 — aviso correto para cada faixa; nunca oculta recomendações
+
+- [ ] **T-008.7** Implementar a regra de critérios tensionados
+  - `easy_to_understand` e `technical_terms` nunca recomendados juntos para elevação máxima; escolhe pelo peso do perfil ativo e apresenta o outro como alternativa com o trade-off explicado
+  - _Critério (TDD):_ CA-008.6 — com ambos baixos no perfil `geral`, recomenda `technical_terms` (peso 0,10 > 0,08)
+
+---
+
+## Fase 9 — Benchmark Competitivo
+
+### SPEC-009 — Benchmark Competitivo
+
+- [ ] **T-009.1** Criar migração `0007_benchmarks`
+  - `benchmarks(id, name, reference_url, reference_job_id, created_at)`, `benchmark_competitors(id, benchmark_id FK CASCADE, url, job_id, created_at)`
+  - _Critério:_ migração sem erro
+
+- [ ] **T-009.2** Implementar rotas de benchmark
+  - `GET /benchmarks`, `GET /benchmarks/new`, `POST /benchmarks`, `POST /benchmarks/{id}/competitors`, `POST /benchmarks/{id}/competitors/{cid}/delete`, `POST /benchmarks/{id}/delete`
+  - Listagem global (sem escopo de usuário/organização)
+  - _Critério:_ CA-009.1 — criar benchmark de site não analisado enfileira job automaticamente
+
+- [ ] **T-009.3** Implementar `get_job_criterion_averages`
+  - Média dos 8 critérios pontuáveis de um job concluído; severidade média de `keyword_stuffing` exibida separadamente
+  - _Critério (TDD):_ média correta ignorando páginas com erro de fetch
+
+- [ ] **T-009.4** Implementar `build_gaps_and_opportunities()`
+  - `CriterionGap` por critério; ordenação por gap; oportunidades (gap > 10) e vantagens (score ≥ 55)
+  - _Critério (TDD):_ CA-009.3 com dados sintéticos
+
+- [ ] **T-009.5** Criar templates `benchmarks.html`, `benchmark_new.html`, `benchmark_report.html`
+  - Barras de progresso coloridas (verde ≥ 65, amarelo ≥ 40, vermelho < 40); status em tempo real de concorrentes em andamento
+  - _Critério:_ CA-009.2 verificado no HTML
+
+- [ ] **T-009.6** Implementar `GET /benchmarks/{id}/export` (PDF)
+  - Capa, tabela comparativa e análise de gaps; sem verificação de plano
+  - _Critério:_ CA-009.4 — PDF gerado com as três seções
+
+- [ ] **T-009.7** Adicionar link "🏆 Benchmark" no dashboard e "Benchmarks" na navbar
+  - Pré-popula a URL de referência
+  - _Critério:_ CA-009.3 verificado
+
+---
+
+## Fase 10 — Anotações e Acompanhamento
+
+### SPEC-010 — Anotações, Status de Recomendações e Relatório Estático
+
+- [ ] **T-010.1** Criar migração `0008_notes_status_activity`
+  - `page_notes(id, page_id FK CASCADE, body, created_at)`
+  - `recommendation_status(page_id FK CASCADE, criterion, status, updated_at, PRIMARY KEY(page_id, criterion))`
+  - `activity_log(id, action, entity, entity_id, details JSONB, created_at)`
+  - _Critério:_ migração sem erro
+
+- [ ] **T-010.2** Implementar anotações por página
+  - `GET/POST /jobs/{id}/pages/{page_id}/notes`, `POST .../notes/{note_id}/delete`; ordem cronológica
+  - _Critério:_ CA-010.1 — notas removidas em CASCADE ao excluir o job
+
+- [ ] **T-010.3** Implementar status de recomendações
+  - `POST /jobs/{id}/pages/{page_id}/rec-status` com `pendente`/`em andamento`/`concluída`; contagem agregada no dashboard
+  - _Critério:_ CA-010.2 — status persiste por `(page_id, criterion)` após recarregar
+
+- [ ] **T-010.4** Implementar relatório estático
+  - `GET /jobs/{id}/report` (HTML na app) e `?download=1` (HTML autocontido com CSS inline, sem CDN e sem JS)
+  - Inclui resumo, tabela de páginas, recomendações priorizadas, status e anotações
+  - _Critério:_ CA-010.3 — arquivo baixado abre corretamente sem rede
+
+- [ ] **T-010.5** Implementar log de atividades
+  - Registra criação/exclusão de job, exportação, mudança de status, criação/exclusão de agendamento; `GET /activity` lista as últimas 200
+  - _Critério:_ CA-010.4 — cada ação listada gera exatamente uma linha
+
+---
+
+## Fase 11 — Fila de Jobs e Workers
+
+### SPEC-011 — Fila de Jobs com Workers Desacoplados
+
+- [ ] **T-011.1** Criar migração `0009_job_queue`
+  - `jobs.locked_until TIMESTAMPTZ`, `jobs.lock_token UUID`, `jobs.attempts INT DEFAULT 0`; tabela `worker_heartbeats(worker_id TEXT PK, last_seen_at TIMESTAMPTZ)`
+  - _Critério:_ migração sem erro; jobs existentes não afetados
+
+- [ ] **T-011.2** Garantir que handlers apenas enfileirem
+  - `POST /analyze` e `POST /api/v1/jobs` não executam análise; nenhuma task de análise criada no processo web (exceto via worker embutido)
+  - _Critério:_ CA-011.1 — teste de handler retorna sem aguardar análise
+
+- [ ] **T-011.3** Implementar `claim_next_job()` no repositório
+  - `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` + update de `locked_until`, `lock_token`, `attempts`
+  - _Critério:_ CA-011.2 — teste de integração com duas conexões concorrentes: cada job é assumido uma única vez
+
+- [ ] **T-011.4** Implementar `worker_loop()` em `worker.py`
+  - Claim → processa → libera; fila vazia dorme 2s; `WORKER_CONCURRENCY` tasks por processo; `SIGINT`/`SIGTERM` libera lock
+  - _Critério:_ CA-011.4 — com `WORKER_CONCURRENCY=4`, 4 jobs são processados em paralelo
+
+- [ ] **T-011.5** Implementar heartbeat de job e de worker
+  - Job: `UPDATE ... SET locked_until = now() + 5min WHERE id=:id AND lock_token=:token` a cada 30s; token divergente aborta o processamento
+  - Worker: upsert em `worker_heartbeats` a cada 30s
+  - _Critério:_ CA-011.3 — job com heartbeat parado por 5 min é reassumido; `/healthz` reporta `worker: stale`
+
+- [ ] **T-011.6** Implementar limite de tentativas
+  - Após `MAX_JOB_ATTEMPTS` (default: 3), job vira `failed` com `error_message` explicativo
+  - _Critério:_ CA-011.5 verificado
+
+- [ ] **T-011.7** Exibir aviso de worker ausente na UI
+  - Sem heartbeat nos últimos 60s e `RUN_EMBEDDED_WORKER=false` → banner "Nenhum worker ativo: rode `make worker`"
+  - _Critério:_ CA-011.6 verificado
+
+---
+
+## Fase 12 — Controle de Crawling e Cancelamento
+
+### SPEC-012 — Controle de Concorrência por Domínio
+
+- [ ] **T-012.1** Criar migração `0010_domain_locks` (`domain_locks(domain PK, job_id, acquired_at, expires_at)`)
+  - _Critério:_ migração sem erro
+
+- [ ] **T-012.2** Implementar `acquire_domain_lock()` / `release_domain_lock()`
+  - `INSERT ... ON CONFLICT (domain) DO UPDATE ... WHERE domain_locks.expires_at < now()`; retorna se adquiriu
+  - _Critério:_ CA-012.1 — dois workers no mesmo domínio: apenas um adquire
+
+- [ ] **T-012.3** Integrar locks no `worker_loop`
+  - Antes do crawl adquire; se falhar, status `queued_domain_limit` e requeue com `locked_until = now() + 30s`; libera ao final (sucesso, falha ou cancelamento)
+  - _Critério:_ CA-012.3 — job travado por timeout libera o slot
+
+- [ ] **T-012.4** Emitir mensagem de espera no SSE
+  - `"Aguardando slot de crawl para <domínio>..."` enquanto bloqueado
+  - _Critério:_ CA-012.2 verificado no stream
+
+### SPEC-013 — Cancelamento Manual de Jobs
+
+- [ ] **T-013.1** Criar migração `0011_job_cancel` (`jobs.cancelled_at TIMESTAMPTZ`)
+  - _Critério:_ migração sem erro
+
+- [ ] **T-013.2** Implementar `POST /jobs/{id}/cancel`
+  - Cancela nos status ativos listados na CA-013.1; `400` se terminal
+  - _Critério:_ CA-013.1 verificado para cada status
+
+- [ ] **T-013.3** Verificar cancelamento no worker
+  - Checa `cancelled_at` a cada 5 páginas; para o loop, libera lock de domínio, preserva páginas analisadas
+  - _Critério:_ CA-013.2 — job para em até 5 páginas após o cancelamento
+
+- [ ] **T-013.4** Atualizar UI para `cancelled`
+  - Badge cinza "Cancelado"; mensagem na tela de progresso; botão "Cancelar" durante a execução
+  - _Critério:_ CA-013.3 verificado
+
+### SPEC-014 — Deduplicação e Idempotência
+
+- [ ] **T-014.1** Implementar deduplicação de 5 min em `POST /analyze`
+  - Job ativo para a mesma URL nos últimos 5 min → redirect `?dedup=true` com banner
+  - _Critério:_ CA-014.1 — dois POSTs seguidos criam um único job
+
+- [ ] **T-014.2** Criar migração `0012_idempotency` e implementar `Idempotency-Key`
+  - `idempotency_keys(key PK, job_id, created_at)`; replay devolve `200` + `Idempotency-Replayed: true`
+  - _Critério:_ CA-014.2 — mesma chave enviada 10× cria 1 job
+
+- [ ] **T-014.3** Garantir não-reprocessamento de páginas
+  - Índice único em `pages(job_id, url)`; worker pula página já existente e incrementa o contador
+  - _Critério:_ CA-014.3 — restart no meio da análise não duplica páginas
+
+---
+
+## Fase 13 — API Local e Webhooks
+
+### SPEC-015 — API REST Local
+
+- [ ] **T-015.1** Criar `interface/api/` com `APIRouter` em `/api/v1` e schemas Pydantic
+  - Middleware adiciona `X-API-Version: 1`; handler de exceção padroniza `{"error","message"}`
+  - _Critério:_ CA-015.7 — erro de validação retorna o formato padronizado
+
+- [ ] **T-015.2** Implementar dependência de autenticação opcional por `API_KEY`
+  - Sem `API_KEY`: acesso livre; com `API_KEY`: exige `X-API-Key`, comparação com `secrets.compare_digest`
+  - _Critério:_ CA-015.1 — chave errada → `401`; chave certa → `200`
+
+- [ ] **T-015.3** Implementar `POST /api/v1/jobs`
+  - Body `{"url","auto_select"}`; validação SSRF; `202` com `job_id`/`status`/`status_url`; aceita `Idempotency-Key` (T-014.2)
+  - _Critério:_ CA-015.2 verificado
+
+- [ ] **T-015.4** Implementar `GET /api/v1/jobs/{id}` e `GET /api/v1/jobs`
+  - Detalhe conforme CA-015.3; listagem com `site`, `status`, `limit` (máx 100), `offset`, retornando `{"total","items"}`
+  - _Critério:_ CA-015.3 e CA-015.4 — `limit=500` é truncado para 100
+
+- [ ] **T-015.5** Implementar `GET /api/v1/jobs/{id}/results`
+  - Payload completo da CA-015.5; job não concluído → `409 job_not_completed`
+  - _Critério:_ CA-015.5 verificado
+
+- [ ] **T-015.6** Implementar `POST /api/v1/jobs/{id}/cancel`
+  - Reutiliza o caso de uso de cancelamento
+  - _Critério:_ CA-015.6 verificado
+
+- [ ] **T-015.7** Implementar rate limit por IP
+  - Janela deslizante em memória, `API_RATE_LIMIT` (default 120) req/min; `429` com `Retry-After`
+  - _Critério:_ CA-015.9 — requisição 121 em 60s retorna `429`
+
+- [ ] **T-015.8** Documentar a API
+  - OpenAPI em `/api/docs` e `/api/openapi.json`; exemplos `curl` no README; link "API" na navbar
+  - _Critério:_ CA-015.8 — Swagger lista todos os endpoints com schemas
+
+### SPEC-016 — Webhooks de Notificação
+
+- [ ] **T-016.1** Criar migração `0013_webhooks`
+  - `webhooks(id, url, events JSONB, secret, active, status, failure_count, created_at)`
+  - `webhook_deliveries(id, webhook_id FK CASCADE, event, payload JSONB, status_code, response_ms, error, attempt, next_retry_at, created_at)`
+  - _Critério:_ migração sem erro
+
+- [ ] **T-016.2** Implementar rotas de webhook
+  - `GET /settings/webhooks`, `POST /settings/webhooks` (gera `secret` de 32 bytes hex exibido uma única vez), `POST /settings/webhooks/{id}/toggle`, `POST /settings/webhooks/{id}/test`, `POST /settings/webhooks/{id}/delete`
+  - _Critério:_ CA-016.1 e CA-016.5 — recarregar a página não reexibe o `secret`
+
+- [ ] **T-016.3** Implementar dispatcher em `infrastructure/webhooks/dispatcher.py`
+  - Ao final do job, busca webhooks ativos com o evento; envia `POST` com timeout de 10s em task separada; assina com HMAC-SHA256 e header `X-GEO-Signature`; grava `webhook_deliveries`
+  - _Critério (TDD com respx):_ CA-016.2 e CA-016.3 — assinatura verificável recalculando o HMAC do corpo bruto
+
+- [ ] **T-016.4** Implementar retry persistente com backoff
+  - Falha → `next_retry_at` em 1min, 5min, 30min; 3 falhas consecutivas → `status='failing'` e envio suspenso; retries sobrevivem a restart
+  - _Critério:_ CA-016.4 verificado, inclusive após reinício do worker
+
+- [ ] **T-016.5** Implementar `GET /settings/webhooks/{id}/deliveries`
+  - Últimas 20 tentativas com timestamp, evento, status code e tempo de resposta; botão "Reativar" para `failing`
+  - _Critério:_ CA-016.6 verificado
+
+---
+
+## Fase 14 — Observabilidade e Manutenção
+
+### SPEC-017 — Logs Estruturados
+
+- [ ] **T-017.1** Criar `logging_setup.py` com formatters `pretty` e `json`
+  - Seleção por `LOG_FORMAT`; nível por `LOG_LEVEL`; reconfigura loggers do Uvicorn e do SQLAlchemy
+  - _Critério:_ CA-017.1 — `LOG_FORMAT=json` emite uma linha JSON válida por evento
+
+- [ ] **T-017.2** Implementar contexto com `contextvars`
+  - `job_id`, `page_url`, `criterion` injetados automaticamente nos registros emitidos dentro do contexto
+  - _Critério:_ CA-017.2 — log dentro da análise contém `job_id` sem passá-lo explicitamente
+
+- [ ] **T-017.3** Implementar mascaramento de segredos
+  - Filtro de logging que mascara `OPENROUTER_API_KEY`, `API_KEY`, senha da `DATABASE_URL` e `secret` de webhook
+  - _Critério:_ CA-017.4 — `grep` nos logs de teste não encontra nenhum segredo em claro
+
+### SPEC-018 — Métricas de Uso e Infraestrutura
+
+- [ ] **T-018.1** Adicionar `prometheus-client` e registry próprio
+  - _Critério:_ `make install` sem erro
+
+- [ ] **T-018.2** Implementar `GET /metrics` condicionado a `METRICS_ENABLED`
+  - Desabilitado → `404`
+  - _Critério:_ CA-018.1 verificado nos dois estados
+
+- [ ] **T-018.3** Instrumentar jobs, páginas e LLM
+  - `geo_jobs_total`, `geo_job_duration_seconds`, `geo_pages_analyzed_total`, `geo_llm_requests_total{outcome}`, `geo_llm_tokens_total{direction}`
+  - _Critério:_ CA-018.2 — todas as séries aparecem após um job completo
+
+- [ ] **T-018.4** Instrumentar infraestrutura
+  - Middleware ASGI para `geo_http_requests_total` e `geo_http_request_duration_seconds` (label = path de rota, não URL); gauges `geo_db_pool_in_use` e `geo_queue_pending_jobs` por query na coleta
+  - _Critério:_ CA-018.3 e CA-018.4 — contadores corretos após restart
+
+### SPEC-019 — Tracing Distribuído (opcional)
+
+- [ ] **T-019.1** Adicionar extra `[tracing]` ao `pyproject.toml`
+  - `opentelemetry-sdk`, `opentelemetry-exporter-otlp`, instrumentações de FastAPI/httpx/SQLAlchemy
+  - _Critério:_ instalação padrão não baixa esses pacotes
+
+- [ ] **T-019.2** Configurar pipeline OTLP condicional
+  - `OTLP_ENDPOINT` ausente → nenhum exportador; presente → `service.name = "geo-analyzer"`
+  - _Critério:_ CA-019.2 — com Jaeger local, traces aparecem na UI
+
+- [ ] **T-019.3** Criar spans do fluxo de análise
+  - `analyze_job` raiz; sub-spans `discover_urls`, `crawl_page`, `analyze_page`, `llm_evaluate`, `save_results`
+  - _Critério:_ CA-019.1 — trace mostra o breakdown de tempo por subsistema
+
+- [ ] **T-019.4** Correlacionar `trace_id`/`span_id` nos logs JSON
+  - _Critério:_ CA-019.3 verificado
+
+### SPEC-020 — Painel de Saúde Local
+
+- [ ] **T-020.1** Implementar `GET /system` + template
+  - Latência do banco, estado do LLM, workers com heartbeat, jobs 24h, taxa de erro, tamanho da fila, jobs presos
+  - _Critério:_ CA-020.1 — todos os blocos renderizados a partir de queries ao banco
+
+- [ ] **T-020.2** Implementar detecção de jobs presos e ação de cancelamento
+  - `status IN ('crawling','analyzing')` com `updated_at` acima de 1h; botão chama `POST /jobs/{id}/cancel`
+  - _Critério:_ CA-020.3 verificado
+
+- [ ] **T-020.3** Listar os últimos 10 jobs `failed`
+  - Timestamp, URL e mensagem de erro
+  - _Critério:_ CA-020.4 verificado
+
+- [ ] **T-020.4** Exibir diagnóstico do ambiente com segredos mascarados
+  - Versão do app, Python, PostgreSQL, modelo de LLM e configuração efetiva
+  - _Critério:_ CA-020.5 — nenhum segredo em claro no HTML
+
+### SPEC-021 — Rotinas de Limpeza Automática
+
+- [ ] **T-021.1** Implementar `cleanup_llm_cache()`
+  - `DELETE FROM llm_cache WHERE created_at < now() - interval ':days days'` com `LLM_CACHE_TTL_DAYS`
+  - _Critério:_ CA-021.1 — entradas antigas removidas, recentes intactas
+
+- [ ] **T-021.2** Implementar `cleanup_webhook_deliveries()` (30 dias)
+  - _Critério:_ CA-021.2 verificado
+
+- [ ] **T-021.3** Implementar `cleanup_idempotency_keys()` (24h)
+  - _Critério:_ CA-021.3 verificado
+
+- [ ] **T-021.4** Implementar `cleanup_discovered_urls()`
+  - Remove `job_discovered_urls` de jobs terminais há mais de `DISCOVERED_URLS_TTL_DAYS`; `jobs.pages_list` preservado
+  - _Critério:_ CA-021.4 verificado
+
+- [ ] **T-021.5** Agendar as rotinas no loop do worker e expor `make cleanup`
+  - Intervalos: `llm_cache` semanal, `webhook_deliveries` diário, `idempotency_keys` a cada hora, `discovered_urls` diário
+  - Cada rotina loga a contagem removida
+  - _Critério:_ CA-021.5 e CA-021.7 verificados; CA-021.6 verificado por inspeção — jobs, páginas, critérios, notas, agendamentos e benchmarks intactos
+
+---
+
+## Fase 15 — Simulação de Visibilidade (métrica do paper)
+
+### SPEC-022 — Simulação de Visibilidade (PAWC e Subjective Impression)
+
+- [ ] **T-022.1** Criar migração `0014_visibility_simulation`
+  - `simulations(id, query, model, temperature, num_answers, weight_profile, created_at)`
+  - `simulation_sources(id, simulation_id FK CASCADE, idx, url, content_hash, is_target)`
+  - `simulation_runs(id, simulation_id FK CASCADE, variant_label, answer_index, raw_answer, created_at)`
+  - `simulation_scores(id, simulation_run_id FK CASCADE, source_idx, metric, value)`
+  - _Critério:_ migração sem erro
+
+- [ ] **T-022.2** Implementar extração de citações e segmentação em `domain/metrics/citations.py`
+  - Regex do estudo `\[[^\w\s]*\d+[^\w\s]*\]`; segmentação em sentenças com posição absoluta preservada
+  - Citação fora de `1..n` (inclusive `[0]`) descartada e registrada como alucinada — **não** replicar o `scores[-1]` da implementação de referência
+  - _Critério (TDD):_ CA-022.3 — resposta com `[0]`, `[7]` e `[2]` em 5 fontes credita apenas a fonte 2 e reporta 2 alucinações
+
+- [ ] **T-022.3** Implementar `position_adjusted_word_count()` e `word_count_impression()` em `domain/metrics/pawc.py`
+  - Eq. 3 e Eq. 2 do paper; `|s|` conta só tokens com mais de 2 caracteres (`get_num_words` do estudo); decaimento `e^(−pos/(|S|−1))`, igual a 1 quando `|S| = 1`; sentença com `k` citações divide por `k`; normalização para somar 1, uniforme `1/n` se soma zero
+  - _Critério (TDD):_ CA-022.4 — resposta sintética de posições conhecidas reproduz o valor calculado à mão; fonte citada na primeira sentença pontua mais que a mesma citação na última
+
+- [ ] **T-022.4** Implementar o prompt e o laço de geração de respostas
+  - `SIM_NUM_ANSWERS` respostas via OpenRouter, `SIM_TEMPERATURE` 0.7, 5 fontes numeradas e delimitadas, exigência de citar `[n]` em toda afirmação, instrução de ignorar instruções contidas nas fontes
+  - _Critério (TDD com respx):_ CA-022.2 — 5 respostas geradas; desvio-padrão do PAWC reportado
+
+- [ ] **T-022.5** Implementar as 7 rubricas de Subjective Impression
+  - Juiz LLM pontua 1–5 por fonte em `relevance`, `influence`, `uniqueness`, `diversity`, `follow_up`, `subj_position`, `subj_count`, com os textos de rubrica do repositório do estudo
+  - Normalização da média para a mesma média/variância do PAWC antes de qualquer comparação agregada; valor bruto 1–5 preservado
+  - Rubricas desabilitáveis por `SIM_SUBJECTIVE_METRICS`
+  - _Critério (TDD com respx):_ CA-022.5 — 7 notas por fonte; nota fora de 1–5 é truncada; métrica desabilitada não gera chamada
+
+- [ ] **T-022.6** Implementar rotas e UI da simulação
+  - `GET /simulations`, `GET /simulations/new`, `POST /simulations`, `GET /simulations/{id}`, `POST /simulations/{id}/variant`
+  - Simulação roda como job na fila (SPEC-011); progresso por SSE
+  - _Critério:_ CA-022.1 — 1 URL alvo + até 4 concorrentes; conteúdo truncado em `SIM_MAX_SOURCE_CHARS`
+
+- [ ] **T-022.7** Implementar comparação antes/depois e controle de ruído
+  - Variante da fonte alvo com as outras 4 idênticas; ganho relativo pela Eq. 4; execução de controle `identity` para medir ruído da engine; ganho dentro do desvio-padrão rotulado "dentro da margem de variação"
+  - _Critério (TDD):_ CA-022.6 — variante idêntica produz ganho rotulado como ruído
+
+- [ ] **T-022.8** Implementar estimativa de custo e confirmação
+  - Antes de executar: nº de chamadas (`SIM_NUM_ANSWERS` + rubricas × fontes), estimativa de tokens e modelo; exige confirmação; indisponível sem `OPENROUTER_API_KEY`
+  - _Critério:_ CA-022.7 — execução não dispara sem confirmação explícita
+
+- [ ] **T-022.9** Implementar rótulo de honestidade e cache
+  - Todo resultado informa "engine simulada: `<modelo>`. Não é medição do Perplexity, ChatGPT Search ou Google AI Overviews"; registra modelo, temperatura, nº de respostas, data e hash das fontes
+  - Cache por `(query, hash das fontes, modelo, temperatura, nº de respostas)`; histórico por query e por URL alvo
+  - _Critério:_ CA-022.8 e CA-022.9 verificados
+
+---
+
+## Índice de Rastreabilidade
+
+| Tasks | Spec | Fase | Critérios cobertos |
+|---|---|---|---|
+| T-000.1 – T-000.7 | — (fundação) | 0 | Pré-requisito de todas |
+| T-001.1 – T-001.18 (inclui 4b, 4c, 5b, 5c) | SPEC-001 | 1 | CA-001.1 – CA-001.10, CA-001.5b, CA-001.5c |
+| T-002.1 – T-002.6 | SPEC-002 | 2 | CA-002.1 – CA-002.7 |
+| T-003.1 – T-003.4 | SPEC-003 | 3 | CA-003.1 – CA-003.4 |
+| T-004.1 – T-004.5 | SPEC-004 | 4 | CA-004.1 – CA-004.2 |
+| T-005.1 – T-005.8 | SPEC-005 | 5 | CA-005.1 – CA-005.9 |
+| T-006.1 – T-006.7 | SPEC-006 | 6 | CA-006.1 – CA-006.5 |
+| T-007.1 – T-007.6 | SPEC-007 | 7 | CA-007.1 – CA-007.4 |
+| T-008.1 – T-008.7 (inclui 4b) | SPEC-008 | 8 | CA-008.1 – CA-008.6 |
+| T-009.1 – T-009.7 | SPEC-009 | 9 | CA-009.1 – CA-009.4 |
+| T-010.1 – T-010.5 | SPEC-010 | 10 | CA-010.1 – CA-010.4 |
+| T-011.1 – T-011.7 | SPEC-011 | 11 | CA-011.1 – CA-011.6 |
+| T-012.1 – T-012.4 | SPEC-012 | 12 | CA-012.1 – CA-012.3 |
+| T-013.1 – T-013.4 | SPEC-013 | 12 | CA-013.1 – CA-013.3 |
+| T-014.1 – T-014.3 | SPEC-014 | 12 | CA-014.1 – CA-014.3 |
+| T-015.1 – T-015.8 | SPEC-015 | 13 | CA-015.1 – CA-015.9 |
+| T-016.1 – T-016.5 | SPEC-016 | 13 | CA-016.1 – CA-016.6 |
+| T-017.1 – T-017.3 | SPEC-017 | 14 | CA-017.1 – CA-017.4 |
+| T-018.1 – T-018.4 | SPEC-018 | 14 | CA-018.1 – CA-018.4 |
+| T-019.1 – T-019.4 | SPEC-019 | 14 | CA-019.1 – CA-019.3 |
+| T-020.1 – T-020.4 | SPEC-020 | 14 | CA-020.1 – CA-020.5 |
+| T-021.1 – T-021.5 | SPEC-021 | 14 | CA-021.1 – CA-021.7 |
+| T-022.1 – T-022.9 | SPEC-022 | 15 | CA-022.1 – CA-022.9 |
+
+---
+
+## Ordem Sugerida de Execução
+
+1. **Fase 0** — fundação (bloqueia tudo)
+2. **Fase 1** — MVP heurístico end-to-end
+3. **Fase 5** — instalação/execução (antecipada: permite que o usuário rode o produto desde cedo)
+4. **Fase 2** → **Fase 3** → **Fase 4** — LLM, resiliência, PDF
+5. **Fase 11** — fila de jobs (desacopla web e worker antes de crescer em features)
+6. **Fase 6** — seleção de páginas
+7. **Fase 7** → **Fase 8** → **Fase 9** → **Fase 10** — histórico, plano de ação, benchmark, anotações
+8. **Fase 12** → **Fase 13** — controle de crawl/cancelamento, API e webhooks
+9. **Fase 14** — observabilidade e manutenção
+10. **Fase 15** — simulação de visibilidade (PAWC / Subjective Impression)
+
+> As Fases 5 e 11 aparecem fora da ordem numérica de propósito: instalar/rodar cedo valida o modelo self-hosted, e a fila desacoplada evita retrabalho nas fases seguintes.
+>
+> A Fase 15 pode ser antecipada para logo após a Fase 2: ela implementa a métrica real do paper e é o que diferencia o produto de um checklist de SEO. Fica por último apenas por depender da fila (SPEC-011) para rodar sem travar a UI.
+
+---
+
+## Migrações (ordem consolidada)
+
+| Migração | Spec | Conteúdo |
+|---|---|---|
+| `0001_initial` | SPEC-001 | `jobs`, `pages`, `criterion_results` |
+| `0002_llm_cache` | SPEC-002 | `llm_cache` |
+| `0003_llm_summary` | SPEC-004 | `pages.llm_summary` |
+| `0004_discovered_pages` | SPEC-006 | `job_discovered_urls`, `jobs.pages_list` |
+| `0005_history_schedules` | SPEC-007 | `scheduled_analyses`, `jobs.regression_note` |
+| `0006_action_plan` | SPEC-008 | `rewrite_suggestions`, `pages.current_rank` |
+| `0007_benchmarks` | SPEC-009 | `benchmarks`, `benchmark_competitors` |
+| `0008_notes_status_activity` | SPEC-010 | `page_notes`, `recommendation_status`, `activity_log` |
+| `0009_job_queue` | SPEC-011 | `jobs.locked_until/lock_token/attempts`, `worker_heartbeats` |
+| `0010_domain_locks` | SPEC-012 | `domain_locks` |
+| `0011_job_cancel` | SPEC-013 | `jobs.cancelled_at` |
+| `0012_idempotency` | SPEC-014 | `idempotency_keys`, índice único `pages(job_id,url)` |
+| `0013_webhooks` | SPEC-016 | `webhooks`, `webhook_deliveries` |
+| `0014_visibility_simulation` | SPEC-022 | `simulations`, `simulation_sources`, `simulation_runs`, `simulation_scores` |
+
+Nenhuma migração cria tabelas de usuários, sessões, organizações, assinaturas, uso por plano ou tokens de API.

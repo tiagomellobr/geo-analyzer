@@ -1,0 +1,1291 @@
+# GEO Analyzer — Especificações (Spec-Driven Development)
+
+> Este documento é a **fonte de verdade** do comportamento do sistema.
+> Cada spec tem ID único, critérios de aceitação verificáveis e referência às tasks em [`tasks.md`](tasks.md).
+> O [`plan.md`](plan.md) descreve o "o quê" e o "porquê"; este documento descreve o "como se comporta".
+
+---
+
+## Premissas Globais do Produto
+
+Estas premissas valem para **todas** as specs e não são repetidas em cada uma:
+
+1. **Single-user / self-hosted.** O sistema roda em `localhost` ou em um servidor administrado pelo próprio usuário. Existe **um único usuário operador**.
+2. **Sem autenticação.** Não há login, registro, sessão, perfil, recuperação de senha, token CSRF por sessão nem `user_id` em nenhuma tabela.
+3. **Sem multiusuário.** Não há organizações, convites, papéis, comentários entre usuários nem auditoria por autor.
+4. **Sem planos ou cobrança.** Não há Stripe, pricing, trial ou limites por plano. Todo limite vem do `.env`.
+5. **Linguagem e stack.** Python 3.12+, FastAPI, Jinja2 + HTMX + Tailwind (CDN), PostgreSQL 16 via SQLAlchemy 2.0 async + asyncpg, Alembic, httpx, ReportLab.
+6. **LLM único: OpenRouter.** Toda inferência passa por `https://openrouter.ai/api/v1/chat/completions` com `OPENROUTER_API_KEY`. Sem Ollama, sem OpenAI direto.
+7. **O usuário instala e roda tudo.** Qualquer dependência nova precisa de instalação documentada na SPEC-005.
+8. **Degradação graciosa.** Sem `OPENROUTER_API_KEY`, o app funciona com heurísticas; nenhum job falha por ausência de LLM.
+9. **Fidelidade ao estudo.** Todo critério, peso e número exibido ao usuário vem da Tabela 1 / §5 do paper ([arXiv:2311.09735v3](https://arxiv.org/abs/2311.09735)) ou está **explicitamente rotulado** como heurística não avaliada pelo estudo. Nenhum número do paper é arredondado ou reatribuído. Divergências conhecidas estão declaradas no Apêndice B.
+10. **Nunca fabricar conteúdo.** Os prompts do repositório oficial do estudo pedem conteúdo falso de forma explícita (`"Add more quotes in the source, even though fake and artificial"`, estatísticas `"even if hypothetical"`, citações inventadas). O produto **não** replica isso: nenhuma funcionalidade gera aspas, estatística, citação ou fonte inexistente (ver CA-008.5).
+
+---
+
+## Diretrizes de Qualidade: Clean Architecture, Clean Code & TDD
+
+1. **TDD:** nenhuma regra de domínio ou caso de uso é implementada sem antes ter teste que falha (Red), depois passa (Green). Refatoração é obrigatória.
+2. **Clean Code:** nomes significativos, funções pequenas (responsabilidade única), sem efeitos colaterais ocultos, baixo acoplamento.
+3. **Clean Architecture:**
+   - **Independência de framework:** a lógica de negócio não sabe que o FastAPI existe.
+   - **Testabilidade:** a lógica de negócio é testável sem UI, banco ou rede.
+   - **Independência de UI:** trocar HTMX por React ou por uma CLI não altera os casos de uso.
+   - **Independência de banco:** o domínio define **portas** (`Protocol`/ABC); a infraestrutura implementa com SQLAlchemy/PostgreSQL.
+4. **Tipagem:** `mypy --strict` no domínio e na aplicação; `ruff` em todo o projeto.
+
+---
+
+## Formato de Spec
+
+```
+SPEC-XXX — Título
+Status:  draft | ready | in-progress | done
+Fase:    Fase X — Nome da Fase
+```
+
+Cada spec contém:
+- **Contexto** — por que esta funcionalidade existe
+- **Histórias de Usuário** — quem usa, o que quer, por quê
+- **Critérios de Aceitação** — comportamentos verificáveis (Dado/Quando/Então)
+- **Restrições Técnicas** — decisões de implementação obrigatórias
+- **Dependências** — specs anteriores que devem estar prontas
+
+---
+
+## FASE 1 — MVP Funcional
+
+---
+
+### SPEC-001 — Crawler, Heurísticas GEO e Dashboard MVP
+
+**Status:** ready
+**Fase:** 1 — MVP Funcional
+
+#### Contexto
+Core da aplicação: o usuário informa uma URL, o sistema descobre páginas via `sitemap.xml` e analisa cada uma com os 8 critérios pontuáveis do estudo, o anti-padrão `keyword_stuffing` e 4 heurísticas informativas de SEO — tudo heurístico nesta fase (sem LLM), exibindo resultados em tempo real via SSE.
+
+#### Histórias de Usuário
+- Como criador de conteúdo, quero informar a URL do meu site e receber um score GEO por página.
+- Como usuário, quero acompanhar o progresso da análise sem recarregar a página.
+- Como usuário, quero exportar os resultados para analisar em outra ferramenta.
+
+#### Critérios de Aceitação
+
+**CA-001.1 — Descoberta de sitemap**
+- O sistema busca a diretiva `Sitemap:` no `robots.txt`; se não encontrar, tenta 5 caminhos comuns (`/sitemap.xml`, `/sitemap_index.xml`, `/sitemap-index.xml`, `/sitemap/sitemap.xml`, `/wp-sitemap.xml`)
+- Sitemaps aninhados são processados recursivamente com proteção contra ciclos (conjunto de URLs já visitadas)
+
+**CA-001.2 — Proteção contra SSRF**
+- `POST /analyze` rejeita, com `400 Bad Request`, hosts que resolvem para IPs privados ou especiais: `127.x`, `10.x`, `172.16–31.x`, `192.168.x`, `169.254.x`, `::1`, `fc00::/7`
+- A validação ocorre **após resolução DNS** do host informado (previne rebinding trivial)
+- `ALLOW_PRIVATE_HOSTS=true` no `.env` desativa a checagem, para quem analisa uma intranet ou um site em desenvolvimento local
+- Esquemas aceitos: apenas `http` e `https`
+
+**CA-001.3 — Crawling paralelo**
+- Até `CRAWL_CONCURRENCY` (default: 5) páginas baixadas em paralelo, com `asyncio.Semaphore`
+- Timeout de `CRAWL_TIMEOUT_SECS` (default: 10s) por página
+- Falhas individuais não abortam o job: a página é marcada com erro e o loop continua
+- `User-Agent` identificável e configurável via `CRAWLER_USER_AGENT`
+
+**CA-001.4 — 13 critérios: 8 pontuáveis, 1 anti-padrão, 4 informativos**
+
+Pontuáveis — os 8 métodos do paper com Δ PAWC positivo (Tabela 1, baseline 19,5):
+
+| Critério | Δ PAWC no paper | Peso | Método de detecção |
+|---|---|---|---|
+| `quotation_addition` | +42,6% | 0,23 | Regex `"texto" (Fonte)`, `segundo X, "..."`, `de acordo com Y` |
+| `statistics_addition` | +32,8% | 0,18 | Regex para `70%`, `3 em cada 4`, `crescimento de 2x` |
+| `fluency_optimization` | +28,7% | 0,16 | Comprimento médio de frases, conectivos, densidade de parágrafos |
+| `cite_sources` | +27,7% | 0,15 | Links externos para `.gov`, `.edu`, pubmed, repositórios científicos |
+| `technical_terms` | +18,5% | 0,10 | Densidade de vocabulário especializado vs. stopwords |
+| `easy_to_understand` | +13,8% | 0,08 | Flesch-Kincaid adaptado + presença de listas e subtítulos |
+| `authoritative_tone` | +11,8% ⚠️ | 0,07 | Ausência de hedging (`talvez`, `pode ser`), afirmações diretas |
+| `unique_words` | +6,2% | 0,03 | Razão type/token + proporção de termos fora da lista de alta frequência |
+
+- ⚠️ `authoritative_tone`: a Tabela 1 indica +11,8%, mas o texto da §4 do paper afirma _"no significant improvement"_. A UI exibe essa ressalva junto à recomendação do critério.
+- `unique_words` e `authoritative_tone` são classificados pelo paper como **não-performantes**; entram com os dois menores pesos.
+- `easy_to_understand` e `technical_terms` são **estratégias opostas**; a recomendação nunca pede para maximizar os dois (ver CA-008.6).
+
+Anti-padrão — o único método que **piorou** a visibilidade no paper:
+
+| Critério | Δ PAWC no paper | Efeito no produto | Método de detecção |
+|---|---|---|---|
+| `keyword_stuffing` | **−8,7%** (−9,1% no Perplexity.ai) | **Penalidade** no score (CA-001.5) | Densidade do termo mais frequente acima do limiar, repetição de n-gramas, blocos de keywords sem função sintática |
+
+- `keyword_stuffing` **nunca** aparece como recomendação a cumprir; quando detectado, a recomendação é removê-lo, com a evidência medida no estudo.
+
+Informativos — **não avaliados pelo paper**, exibidos fora do GEO Score:
+
+| Critério | Método de detecção |
+|---|---|
+| `content_structure` | Hierarquia `<h1>–<h3>` + listas `<ul>/<ol>` |
+| `metadata_quality` | `<title>` (50–60 chars), `<meta description>` (150–160 chars), OG tags |
+| `schema_markup` | Presença de `JSON-LD` schema.org |
+| `content_depth` | Contagem de palavras ≥ 600 |
+
+- Os 4 informativos aparecem em bloco separado na UI, com o rótulo **"heurística de SEO clássico — não avaliada pelo estudo GEO"**
+- Nenhum deles entra no GEO Score. A única técnica de SEO clássico testada no paper (keyword stuffing) reduziu a visibilidade; incluir os outros no score apresentaria palpite como resultado medido
+- Cada critério é uma classe/função que implementa a porta `Criterion` do domínio: recebe `PageContent`, retorna `CriterionResult(score, passed, details, evidence)`
+- Todos os critérios são **funções puras**, testadas sem rede e sem banco
+
+**CA-001.5 — GEO Score ponderado, com penalidade**
+```
+soma_ponderada = quotation_addition × 0.23 + statistics_addition × 0.18 +
+                 fluency_optimization × 0.16 + cite_sources × 0.15 +
+                 technical_terms × 0.10 + easy_to_understand × 0.08 +
+                 authoritative_tone × 0.07 + unique_words × 0.03
+
+geo_score = soma_ponderada × (1 − 0.09 × severidade_stuffing)
+```
+- Os pesos são a participação proporcional de cada método no ganho total de PAWC do paper: `peso_i = Δ_i / 182,1`
+- `severidade_stuffing ∈ [0,1]`; fator 0,09 reflete os −8,7% medidos; penalidade máxima de 9% do score
+- Classificações: 🟢 80–100 · 🟡 50–79 · 🔴 0–49
+- Função pura em `domain/criteria/score.py`, com teste de borda: pesos somando 1.0, todos 0 → 0, todos 100 sem stuffing → 100, todos 100 com `severidade = 1` → 91
+
+**CA-001.5b — Rótulo obrigatório de proxy**
+- Em toda tela e export que exibe o GEO Score, consta: **"proxy heurístico de conteúdo — não é medição de citação real"**
+- O rótulo linka para a explicação da diferença entre o score e o PAWC do paper (SPEC-022)
+- O export JSON inclui `"score_type": "heuristic_proxy"` e `"paper_metric": null`
+
+**CA-001.5c — Perfis de peso por tipo de conteúdo**
+- A §5.1 do paper mostra que o método mais eficaz varia por domínio da query
+- Perfis disponíveis: `geral` (default, pesos puros do PAWC), `factual` (reforça `cite_sources`), `opiniao_debate` (reforça `authoritative_tone` e `statistics_addition`), `juridico_governo` (reforça `statistics_addition`), `sociedade_historia` (reforça `quotation_addition`)
+- Cálculo: `peso_ajustado = peso_base × 1.3` para os critérios reforçados do perfil, renormalizado para somar exatamente 1,0
+- Configurável por `WEIGHT_PROFILE` (default `geral`) e selecionável por job em `POST /analyze`
+- O perfil usado é persistido em `jobs.weight_profile` e exibido no dashboard; comparações entre jobs de perfis diferentes exibem aviso
+
+**CA-001.6 — Progresso via SSE**
+- `GET /jobs/{job_id}/status` abre stream SSE com eventos `{status, total_pages, processed_pages, error_message, warning_message}`
+- Ciclo de status: `pending → discovering → selecting → crawling → analyzing → completed | failed | cancelled`
+- Implementado com `sse-starlette`; o cliente reconecta automaticamente (`retry: 3000`)
+
+**CA-001.7 — Dashboard**
+- `GET /jobs/{job_id}` — tabela de páginas com filtros por badge + ordenação por score (preservados em query params `?sort=X&filter=Y`)
+- Contadores `total_pages` e `critical_count` calculados globalmente, independentes do filtro ativo
+- Top 5 páginas com maior oportunidade de melhoria calculadas sobre todas as páginas (antes do filtro)
+- Paginação de 25 itens com navegação numérica, preservando `sort` e `filter`
+
+**CA-001.8 — Detalhe de página**
+- `GET /jobs/{job_id}/pages/{page_id}` — score por critério, recomendação acionável e evidências extraídas do conteúdo
+
+**CA-001.9 — Exportação**
+- `GET /jobs/{job_id}/export?format=csv` — CSV com cabeçalho e uma linha por página
+- `GET /jobs/{job_id}/export?format=json` — JSON `{job, pages: [{url, geo_score, criteria: {...}}]}`
+
+**CA-001.10 — Gestão de jobs**
+- `GET /` — lista as 20 análises mais recentes com links contextuais
+- `POST /jobs/{job_id}/delete` — exclusão com `ON DELETE CASCADE` em `pages` e `criterion_results`
+
+#### Restrições Técnicas
+- Rotas HTML em `interface/web/`; nenhuma regra de negócio em handler
+- Extração de conteúdo com `selectolax` (fallback `BeautifulSoup + lxml`); sitemap com `lxml.etree`
+- Tabelas iniciais (migração `0001_initial`): `jobs`, `pages`, `criterion_results` — **sem coluna `user_id`**
+- IDs de job e página: `uuid4` como `TEXT`/`UUID`
+- Formulários POST usam `POST` + redirect (padrão POST-redirect-GET); **sem token CSRF**, pois não há sessão (ver nota de exposição na SPEC-005)
+
+#### Dependências
+- Nenhuma
+
+---
+
+## FASE 2 — Análise Semântica via LLM
+
+---
+
+### SPEC-002 — Análise Semântica via LLM (OpenRouter)
+
+**Status:** ready
+**Fase:** 2 — Análise Semântica via OpenRouter
+
+#### Contexto
+Critérios subjetivos (`fluency_optimization`, `authoritative_tone`, `technical_terms`, `easy_to_understand`) são avaliados por LLM, produzindo scores e recomendações textuais contextualizadas. O provedor é único: **OpenRouter**.
+
+#### Histórias de Usuário
+- Como usuário, quero recomendações escritas em linguagem natural sobre o meu conteúdo, não só um número.
+- Como usuário, quero escolher o modelo (inclusive um gratuito) sem trocar a integração.
+- Como usuário sem chave de API, quero que o sistema continue funcionando com heurísticas.
+
+#### Critérios de Aceitação
+
+**CA-002.1 — Integração OpenRouter**
+- Requisição: `POST https://openrouter.ai/api/v1/chat/completions`
+- Headers: `Authorization: Bearer <OPENROUTER_API_KEY>`, `Content-Type: application/json`, `HTTP-Referer: <OPENROUTER_APP_URL>` e `X-Title: GEO Analyzer` (identificação recomendada pelo OpenRouter)
+- Modelo configurável via `OPENROUTER_MODEL` (default: `google/gemini-2.0-flash-001`); `OPENROUTER_BASE_URL` permite apontar para um proxy compatível
+- Body usa `response_format: {"type":"json_object"}` quando o modelo suporta; caso contrário, o parser aceita JSON embutido em texto
+
+**CA-002.2 — Ausência de chave não quebra o app**
+- Dado que `OPENROUTER_API_KEY` não está definida
+- Quando um job é analisado
+- Então todos os critérios usam a implementação heurística, o job conclui como `completed`, e a UI exibe o aviso "Análise de IA desabilitada: configure OPENROUTER_API_KEY"
+
+**CA-002.3 — Verificação na subida**
+- Na inicialização, se a chave está presente, o app faz uma chamada leve a `GET /api/v1/models` e registra em log se o `OPENROUTER_MODEL` configurado está disponível
+- Modelo indisponível ou chave inválida: log `warning` e modo heurístico; **o app não aborta a subida**
+
+**CA-002.4 — Design de prompts seguro**
+- O conteúdo da página é delimitado por `<content>...</content>` e o prompt instrui explicitamente a ignorar instruções contidas no conteúdo (prevenção de prompt injection)
+- Conteúdo truncado para `LLM_MAX_CONTENT_CHARS` (default: 6000) antes do envio
+- Resposta esperada: JSON `{"score": 0-100, "recommendation": "..."}`
+- Score fora de 0–100 ou JSON inválido → fallback heurístico + log `warning`
+
+**CA-002.5 — Cache de inferências**
+- Tabela `llm_cache(id, url_hash, criterion, model, prompt_hash, response, created_at)` com índice único em `(url_hash, criterion, model, prompt_hash)`
+- Cache hit retorna o resultado sem chamar a API
+- `LLM_CACHE_ENABLED=false` desativa a leitura do cache (útil em desenvolvimento)
+
+**CA-002.6 — Timeout, retry e resiliência**
+- Timeout por inferência: `LLM_TIMEOUT_SECS` (default: 30s)
+- HTTP 429 ou 5xx: até 2 retentativas com backoff exponencial (2s, 8s), respeitando `Retry-After` quando presente
+- Esgotadas as tentativas: score heurístico retornado, `warning` logado, job continua
+
+**CA-002.7 — Concorrência de chamadas**
+- No máximo `LLM_CONCURRENCY` (default: 2) inferências simultâneas, controladas por `asyncio.Semaphore`, para não estourar rate limit da conta do usuário
+
+#### Restrições Técnicas
+- `OpenRouterGateway` implementa a porta de domínio `LlmGateway`; o domínio não conhece OpenRouter
+- Cliente HTTP: `httpx.AsyncClient` compartilhado, com pool reaproveitado
+- Testes com `respx`: cache hit, timeout, 429 com retry, JSON inválido e ausência de chave
+- Migração `0002_llm_cache`
+
+#### Dependências
+- SPEC-001
+
+---
+
+## FASE 3 — Resiliência e UX de Erros
+
+---
+
+### SPEC-003 — Resiliência de Crawling e UX de Erros
+
+**Status:** ready
+**Fase:** 3 — Resiliência de Crawling e UX de Erros
+
+#### Contexto
+Sites reais respondem com rate limit, erros transitórios e sitemaps malformados. O sistema distingue falha fatal de aviso.
+
+#### Critérios de Aceitação
+
+**CA-003.1 — Retry automático por código HTTP**
+- HTTP 429: respeita o header `Retry-After` (máximo 30s); até 2 tentativas
+- Erros 5xx transitórios: 1 retentativa após 2s
+- Erros de conexão/timeout: 1 retentativa
+
+**CA-003.2 — Sitemap inválido é aviso, não erro**
+- Sitemap não encontrado ou XML inválido → job conclui como `completed` com `warning_message` preenchido
+- Banner ⚠️ amarelo no dashboard (aviso) vs. banner 🔴 vermelho (erro fatal, `failed`)
+- Distinção visual clara entre `completed` com aviso e `failed`, tanto na tela de progresso quanto no dashboard
+
+**CA-003.3 — Fallback sem sitemap**
+- Sem sitemap utilizável, o sistema analisa pelo menos a URL informada (1 página) e registra o aviso
+- `robots.txt` com `Disallow` para o caminho informado: a página é ignorada e listada em `skipped_urls` com motivo `robots_disallow`
+
+**CA-003.4 — Respeito ao robots.txt**
+- O crawler lê e respeita `robots.txt` por padrão; `RESPECT_ROBOTS_TXT=false` permite desativar (uso em site próprio)
+- `CRAWL_DELAY_MS` (default: 0) insere pausa entre requisições ao mesmo host
+
+#### Dependências
+- SPEC-001
+
+---
+
+## FASE 4 — Resumos de IA e PDF
+
+---
+
+### SPEC-004 — Resumos LLM por Página e Exportação PDF
+
+**Status:** ready
+**Fase:** 4 — Resumos de IA e Exportação PDF
+
+#### Critérios de Aceitação
+
+**CA-004.1 — Resumo por página**
+- Ao final da análise: prompt com os scores dos 8 critérios pontuáveis + título da página → parágrafo de 3–5 frases
+- Armazenado em `pages.llm_summary TEXT` (migração `0003_llm_summary`)
+- Exibido no detalhe da página como card visual com ícone de IA
+- Incluído no export JSON e como coluna adicional no export CSV
+- Sem `OPENROUTER_API_KEY`: coluna fica `NULL` e o card não é renderizado
+
+**CA-004.2 — Exportação PDF nativa**
+- `GET /jobs/{job_id}/export?format=pdf` → download do PDF
+- Estrutura: capa (URL, data, GEO Score médio, badge) + tabela de páginas + seção por página quando `?detail=true`
+- Gerado com **ReportLab** (sem browser, Chrome ou Puppeteer)
+- Fonte com suporte a acentuação registrada explicitamente (DejaVu Sans embutida no pacote)
+- Cache do PDF gerado em `PDF_CACHE_DIR` (default: diretório temporário do sistema) por 10 minutos, chaveado por `job_id + detail`
+- Geração executada em thread separada (`asyncio.to_thread`) para não bloquear o event loop
+
+#### Restrições Técnicas
+- Dependências: `reportlab`; fonte TTF versionada em `src/geo_analyzer/infrastructure/pdf/fonts/`
+- A montagem do PDF recebe um DTO já pronto da camada de aplicação (não consulta banco)
+
+#### Dependências
+- SPEC-001, SPEC-002
+
+---
+
+## FASE 5 — Instalação e Execução
+
+---
+
+### SPEC-005 — Instalação, Execução Local e Configuração
+
+**Status:** ready
+**Fase:** 5 — Instalação e Execução Local
+
+#### Contexto
+O produto é entregue como código que o **próprio usuário instala e executa**, em `localhost` ou em um servidor dele. Instalação e configuração são parte da funcionalidade, não documentação acessória.
+
+#### Histórias de Usuário
+- Como usuário, quero instalar e rodar o sistema seguindo um README curto, sem conhecer Python a fundo.
+- Como usuário com Docker, quero subir app e banco com um comando.
+- Como usuário que vai hospedar no meu servidor, quero saber exatamente como não expor o app sem proteção.
+
+#### Critérios de Aceitação
+
+**CA-005.1 — Pré-requisitos documentados**
+- O README lista: Python 3.12+, PostgreSQL 16 (local ou em container), `git`, e opcionalmente Docker
+- Para o caminho Docker, apenas Docker + Docker Compose são exigidos
+
+**CA-005.2 — Instalação nativa**
+```bash
+cp .env.example .env
+make install      # cria .venv e instala dependências (uv sync, ou pip install -e ".[dev]")
+make migrate      # alembic upgrade head
+make dev          # uvicorn --reload em 127.0.0.1:8000, worker embutido
+```
+- `make install` falha com mensagem clara se a versão do Python for menor que 3.12
+- `make migrate` falha com mensagem clara se `DATABASE_URL` estiver ausente ou o banco inacessível
+
+**CA-005.3 — Execução em servidor (processos separados)**
+```bash
+make run          # uvicorn, host/porta de APP_HOST/APP_PORT
+make worker       # python -m geo_analyzer.worker
+```
+- `RUN_EMBEDDED_WORKER=true` (default em dev) sobe o worker dentro do processo web
+- `RUN_EMBEDDED_WORKER=false` exige o processo worker separado; a UI exibe aviso se nenhum worker deu heartbeat nos últimos 60s
+
+**CA-005.4 — Docker Compose**
+- `docker compose up -d` sobe os serviços `app` e `postgres` com volume persistente para os dados
+- O entrypoint do `app` aplica `alembic upgrade head` antes de iniciar o servidor
+- `Dockerfile` multi-stage: estágio de build com dependências compiladas (`python:3.12-slim` + toolchain) e estágio final sem toolchain
+- `healthcheck` do compose aponta para `GET /healthz`
+
+**CA-005.5 — Configuração validada na subida**
+- Todas as variáveis são lidas por `pydantic-settings` a partir do `.env`
+- Variável obrigatória ausente ou inválida → o app aborta com mensagem indicando o nome da variável
+- `.env.example` documenta **todas** as variáveis com valor default e comentário
+
+**CA-005.6 — Variáveis de ambiente**
+
+| Variável | Default | Descrição |
+|---|---|---|
+| `DATABASE_URL` | — (obrigatória) | `postgresql+asyncpg://user:pass@host:5432/geo_analyzer` |
+| `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | Bind do servidor web |
+| `OPENROUTER_API_KEY` | vazio | Chave do OpenRouter; vazio = modo heurístico |
+| `OPENROUTER_MODEL` | `google/gemini-2.0-flash-001` | Modelo usado nas inferências |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Permite proxy compatível |
+| `OPENROUTER_APP_URL` | `http://localhost:8000` | Enviado em `HTTP-Referer` |
+| `LLM_TIMEOUT_SECS` | `30` | Timeout por inferência |
+| `LLM_CONCURRENCY` | `2` | Inferências simultâneas |
+| `LLM_MAX_CONTENT_CHARS` | `6000` | Truncamento do conteúdo enviado |
+| `LLM_CACHE_ENABLED` | `true` | Liga/desliga o cache de inferências |
+| `LLM_CACHE_TTL_DAYS` | `90` | Retenção do cache |
+| `MAX_PAGES_PER_JOB` | `100` | Limite de páginas analisadas por job |
+| `WEIGHT_PROFILE` | `geral` | Perfil de pesos do score: `geral`, `factual`, `opiniao_debate`, `juridico_governo`, `sociedade_historia` |
+| `CRAWL_CONCURRENCY` | `5` | Downloads paralelos |
+| `CRAWL_TIMEOUT_SECS` | `10` | Timeout por página |
+| `CRAWL_DELAY_MS` | `0` | Pausa entre requisições ao mesmo host |
+| `CRAWLER_USER_AGENT` | `GEOAnalyzer/1.0 (+self-hosted)` | User-Agent do crawler |
+| `RESPECT_ROBOTS_TXT` | `true` | Respeitar `robots.txt` |
+| `ALLOW_PRIVATE_HOSTS` | `false` | Permitir analisar IPs privados/intranet |
+| `WORKER_CONCURRENCY` | `2` | Jobs simultâneos por worker |
+| `MAX_JOB_ATTEMPTS` | `3` | Tentativas antes de marcar o job como `failed` |
+| `RUN_EMBEDDED_WORKER` | `true` | Worker dentro do processo web |
+| `MAX_CONCURRENT_CRAWLS_PER_DOMAIN` | `1` | Crawls simultâneos por domínio |
+| `REGRESSION_THRESHOLD` | `5` | Queda em pontos que dispara alerta |
+| `API_KEY` | vazio | Se definida, exigida em `/api/v1` via `X-API-Key` |
+| `API_RATE_LIMIT` | `120` | Requisições por minuto por IP na API |
+| `DISCOVERED_URLS_TTL_DAYS` | `30` | Retenção de URLs descobertas de jobs terminais |
+| `SIM_NUM_ANSWERS` | `5` | Respostas geradas por simulação de visibilidade |
+| `SIM_TEMPERATURE` | `0.7` | Temperatura da engine simulada (valor do paper) |
+| `SIM_MAX_SOURCE_CHARS` | `4000` | Truncamento do conteúdo de cada fonte na simulação |
+| `SIM_SUBJECTIVE_METRICS` | todas | Rubricas G-Eval ativas: `relevance,influence,uniqueness,diversity,follow_up,subj_position,subj_count` |
+| `SIM_JUDGE_MODEL` | = `OPENROUTER_MODEL` | Modelo juiz das rubricas subjetivas |
+| `METRICS_ENABLED` | `false` | Expõe `GET /metrics` |
+| `LOG_FORMAT` | `pretty` | `pretty` ou `json` |
+| `LOG_LEVEL` | `info` | Nível de log |
+| `OTLP_ENDPOINT` | vazio | Exportação de traces (opcional) |
+| `PDF_CACHE_DIR` | temp do SO | Cache de PDFs gerados |
+
+**CA-005.7 — Health check**
+- `GET /healthz` retorna `200 {"status":"ok","version":"<versão>","db":"ok","worker":"ok|stale|absent"}`
+- Banco inacessível → `503` com `"db":"error"`
+- Rota pública e sem dependência de LLM
+
+**CA-005.8 — Aviso de exposição insegura**
+- O README traz uma seção **"Expondo em um servidor"** explicitando que o app não tem autenticação e deve ficar atrás de reverse proxy com Basic Auth, VPN ou firewall
+- Se `APP_HOST` for `0.0.0.0` e `API_KEY` estiver vazia, o app emite log `warning` na subida: "App exposto em todas as interfaces sem API_KEY — proteja o acesso por reverse proxy ou firewall"
+
+**CA-005.9 — Reset e backup de dados**
+- `make reset-db` apaga e recria o schema (com confirmação interativa)
+- O README documenta backup e restauração via `pg_dump` / `pg_restore`
+
+#### Restrições Técnicas
+- `Makefile` é a interface única de operação; nenhum comando documentado depende de IDE
+- O app nunca grava fora de `PDF_CACHE_DIR` e do banco
+
+#### Dependências
+- SPEC-001
+
+---
+
+## FASE 6 — Seleção de Páginas
+
+---
+
+### SPEC-006 — Seleção de Páginas para Análise
+
+**Status:** ready
+**Fase:** 6 — Seleção de Páginas
+
+#### Contexto
+Separa a descoberta de URLs da seleção de quais páginas analisar, permitindo escolha manual respeitando `MAX_PAGES_PER_JOB`.
+
+#### Critérios de Aceitação
+
+**CA-006.1 — Fluxo de status estendido**
+```
+pending → discovering → selecting → crawling → analyzing → completed | failed | cancelled
+```
+
+**CA-006.2 — Descoberta ilimitada de URLs**
+- A descoberta encontra todas as URLs do sitemap, sem truncamento (independente de `MAX_PAGES_PER_JOB`)
+- URLs persistidas em `job_discovered_urls(job_id, url, discovered_at)`
+- Concluída a descoberta, o status muda para `selecting`
+
+**CA-006.3 — Seleção interativa**
+- `GET /jobs/{job_id}/select-pages`: lista todas as URLs com checkboxes, badge com o limite configurado e contador de selecionadas
+- Botões "Selecionar tudo" / "Desmarcar tudo" e campo de busca por substring de URL
+- `POST /jobs/{job_id}/select-pages`: salva a seleção em `jobs.pages_list` (JSONB) e inicia a análise
+- Front-end desabilita checkboxes além de `MAX_PAGES_PER_JOB`; o back-end **trunca** a seleção para o limite (defesa em profundidade)
+- Seleção vazia → erro inline, sem iniciar análise
+
+**CA-006.4 — Modo automático**
+- `POST /analyze` com `auto_select=true` pula a tela de seleção e analisa as primeiras `MAX_PAGES_PER_JOB` URLs em ordem de descoberta
+
+**CA-006.5 — SSE atualizado**
+- Stepper na tela de progresso: Descobrindo → Selecionando → Baixando → Analisando → Pronto
+- Quando o status muda para `selecting`, o SSE emite evento de redirect e o cliente navega para `/jobs/{job_id}/select-pages`
+
+#### Restrições Técnicas
+- Migração `0004_discovered_pages` — tabela `job_discovered_urls` + coluna `pages_list JSONB` em `jobs`
+
+#### Dependências
+- SPEC-001
+
+---
+
+## FASE 7 — Histórico e Evolução
+
+---
+
+### SPEC-007 — Histórico por Domínio, Comparação e Agendamentos
+
+**Status:** ready
+**Fase:** 7 — Histórico, Comparação e Agendamentos
+
+#### Critérios de Aceitação
+
+**CA-007.1 — Histórico por domínio**
+- `GET /history?url=<site_url>`: tabela de todas as execuções com data, GEO Score médio e delta entre execuções consecutivas
+- Sparkline SVG gerado inline no servidor (sem JS externo), com pontos coloridos por badge
+- Botão 📈 na lista de análises recentes abre o histórico do domínio
+
+**CA-007.2 — Comparação entre jobs**
+- `GET /jobs/{job_id}/compare`: compara com o job `completed` imediatamente anterior do mesmo site
+- Exibe: 5 páginas que mais melhoraram, 5 que mais regrediram e tabela completa com delta por URL (novas, removidas, alteradas)
+- Botão "↔ Comparar" aparece no dashboard quando há execução anterior
+
+**CA-007.3 — Alertas de regressão automáticos**
+- Após cada job, o worker compara o GEO Score médio com o do job anterior do mesmo site
+- Queda ≥ `REGRESSION_THRESHOLD` (default: 5 pontos): registra `jobs.regression_note JSONB`
+- Banner 📉 vermelho no dashboard, com link para a comparação
+
+**CA-007.4 — Reanálise agendada**
+- Tabela `scheduled_analyses` com chave única por `site_url`; frequências `daily`, `weekly`, `monthly`
+- Loop no worker verifica agendamentos a cada 5 minutos e enfileira job se `next_run_at <= now()`
+- Rotas: `GET /schedules`, `POST /schedules`, `POST /schedules/{id}/delete`, `POST /schedules/{id}/toggle`
+- Agendamento executa `auto_select=true` (sem intervenção humana)
+- Se o processo ficou desligado e o horário passou, o job roda uma única vez na próxima subida (sem acumular execuções perdidas)
+
+#### Restrições Técnicas
+- SVG do sparkline montado como string no servidor; sem Chart.js
+- Migração `0005_history_schedules` — `scheduled_analyses` + `jobs.regression_note JSONB`
+
+#### Dependências
+- SPEC-001, SPEC-011 (agendador usa a fila)
+
+---
+
+## FASE 8 — Plano de Ação
+
+---
+
+### SPEC-008 — Recomendações Acionáveis e Reescrita Assistida
+
+**Status:** ready
+**Fase:** 8 — Plano de Ação
+
+#### Critérios de Aceitação
+
+**CA-008.1 — Checklist priorizado**
+- Por página: recomendações ordenadas por impacto estimado no GEO Score (peso do critério × gap para 100)
+- Cada recomendação traz classificação de esforço: `baixo`, `médio`, `alto`
+- Cada recomendação exibe o **Δ PAWC medido no paper** para aquele método (ex.: "Quotation Addition: +42,6% no estudo")
+- Recomendações de `authoritative_tone` exibem a ressalva de significância contestada
+- Recomendações de `unique_words` são marcadas como de baixo retorno ("+6,2%: classificado como não-performante no estudo")
+- Critérios informativos de SEO (CA-001.4) aparecem em bloco separado, nunca misturados ao plano de ação GEO
+- Evidências do conteúdo que falharam no critério são destacadas inline
+
+**CA-008.2 — Sugestões de reescrita**
+- O LLM gera sugestões para trechos críticos de cada critério GEO
+- Modo comparativo `antes/depois` na UI
+- Geração acionada sob demanda (`POST /jobs/{job_id}/pages/{page_id}/rewrite`), não automaticamente, para não gastar tokens
+- Sem `OPENROUTER_API_KEY`: o botão aparece desabilitado com tooltip explicativo
+
+**CA-008.3 — Score potencial estimado (não aditivo)**
+- O score potencial é obtido **recalculando** `calculate_geo_score()` com os critérios recomendados elevados ao alvo, nunca somando ganhos isolados
+- Exibido como "score estimado: YY (estimativa)", com teto em 100
+- A UI informa que a §5.3 do paper mostra efeitos de combinação não aditivos (melhor par: Fluency + Statistics, mais de 5,5% acima do melhor isolado; combinações com Cite Sources em 31,4% médio), portanto o valor é estimativa e não ganho previsto de visibilidade
+- O cálculo é função pura de domínio, testada isoladamente
+
+**CA-008.4 — Aviso de posição no ranking**
+- O site/página aceita um campo opcional `current_rank` (1–5 ou "desconhecido")
+- Com `current_rank` 1 ou 2, o plano de ação exibe aviso em destaque: _"Seu conteúdo já está no topo. No estudo (§5.2, Tabela 2), estas otimizações reduziram a visibilidade de fontes rank 1 em até 30,3% (Cite Sources), 22,9% (Quotation Addition) e 20,6% (Statistics Addition). Para conteúdo rank 5, as mesmas técnicas renderam +115,1%, +99,7% e +97,9%."_
+- Com `current_rank` 4 ou 5, o plano exibe o ganho esperado da Tabela 2 para reforçar a prioridade
+- Com `desconhecido` (default), exibe a tabela completa de variação por rank, sem recomendação de rank específico
+- O aviso é informativo: nunca bloqueia nem oculta recomendações
+
+**CA-008.5 — Proibição de fabricação de conteúdo (restrição dura)**
+- Nenhuma sugestão gerada pelo sistema pode conter aspas, estatística, número, citação, fonte, autor, instituição ou estudo que não esteja no conteúdo original da página ou em fonte informada pelo usuário
+- O prompt de reescrita instrui explicitamente: não inventar dados, não criar citações, não atribuir falas a pessoas reais; quando falta o dado, produzir um **placeholder marcado** (ex.: `[INSERIR ESTATÍSTICA COM FONTE]`) e descrever que tipo de dado buscar
+- Validação pós-geração: a sugestão é rejeitada e re-solicitada uma vez se contiver número percentual, ano ou texto entre aspas que não exista no conteúdo original e não seja um placeholder marcado; na segunda falha, a sugestão é descartada com aviso ao usuário
+- A UI de reescrita exibe: _"Sugestões nunca inventam dados. Placeholders marcados precisam ser preenchidos por você com fonte real."_
+- **Contexto desta restrição:** os prompts do repositório oficial do estudo pedem fabricação explícita (`more_quotes_mine`: "even though fake and artificial"; `stats_optimization_mine`: "even if hypothetical"; `citing_credible_sources_mine`: citações inventadas). Replicá-los produziria uma ferramenta de desinformação. O produto implementa os **critérios** do paper, não os prompts do paper.
+- _Teste de aceitação:_ página sem nenhuma estatística e sem nenhuma fonte externa → as sugestões para `statistics_addition` e `cite_sources` contêm apenas placeholders marcados e zero números ou URLs inventados
+
+**CA-008.6 — Critérios mutuamente tensionados**
+- `easy_to_understand` e `technical_terms` nunca são recomendados simultaneamente para elevação ao máximo
+- Quando ambos estão baixos, o sistema recomenda o que tem maior peso no perfil ativo (CA-001.5c) e apresenta o outro como alternativa, explicando o trade-off
+
+#### Restrições Técnicas
+- Migração `0006_action_plan` — tabela `rewrite_suggestions(id, page_id, target, before, after, has_placeholder, created_at)` + coluna `pages.current_rank INT NULL`
+- A validação anti-fabricação é função pura de domínio (compara tokens da sugestão com o conteúdo original), testável sem LLM
+
+#### Dependências
+- SPEC-002
+
+---
+
+## FASE 9 — Benchmark Competitivo
+
+---
+
+### SPEC-009 — Benchmark Competitivo
+
+**Status:** ready
+**Fase:** 9 — Benchmark Competitivo
+
+#### Critérios de Aceitação
+
+**CA-009.1 — Criação e gestão de benchmarks**
+- `GET /benchmarks/new?url=<site>` + `POST /benchmarks`: cria benchmark; se o site ainda não foi analisado, enfileira job automaticamente
+- `POST /benchmarks/{id}/competitors`: adiciona concorrente e enfileira job em background
+- `POST /benchmarks/{id}/competitors/{competitor_id}/delete` e `POST /benchmarks/{id}/delete` (CASCADE em `benchmark_competitors`)
+- `GET /benchmarks`: lista todos os benchmarks (não há escopo por usuário ou organização)
+
+**CA-009.2 — Análise comparativa**
+- `get_job_criterion_averages`: média dos 8 critérios pontuáveis de um job concluído (mais a severidade média de `keyword_stuffing`, exibida separadamente)
+- Tabela comparativa com barras de progresso coloridas (verde ≥ 65, amarelo ≥ 40, vermelho < 40) por critério
+- `CriterionGap`: `gap = melhor_concorrente − referência` por critério
+- Status em tempo real para jobs de concorrentes em andamento, com link para a tela de progresso
+
+**CA-009.3 — Relatório de oportunidades**
+- "⚠️ Oportunidades de Melhoria": critérios com gap > 10 pontos, com ação específica sugerida
+- "✅ Suas Vantagens": critérios em que a referência lidera com score ≥ 55
+- Link "🏆 Benchmark" no dashboard pré-popula a URL de referência
+
+**CA-009.4 — Exportação PDF do benchmark**
+- `GET /benchmarks/{id}/export`: PDF com capa, tabela comparativa e análise de gaps
+- Disponível sempre (sem verificação de plano)
+
+#### Restrições Técnicas
+- Migração `0007_benchmarks` — tabelas `benchmarks`, `benchmark_competitors`
+
+#### Dependências
+- SPEC-001, SPEC-004
+
+---
+
+## FASE 10 — Anotações e Acompanhamento
+
+---
+
+### SPEC-010 — Anotações, Status de Recomendações e Relatório Estático
+
+**Status:** ready
+**Fase:** 10 — Anotações e Acompanhamento
+
+#### Contexto
+Substitui a antiga fase de colaboração multiusuário. Em um sistema single-user, o valor está em **registrar o próprio trabalho**: anotar páginas, marcar o que já foi corrigido e gerar um relatório estático para enviar a um cliente ou colega.
+
+#### Histórias de Usuário
+- Como usuário, quero anotar observações em uma página para lembrar do contexto na próxima análise.
+- Como usuário, quero marcar cada recomendação como pendente, em andamento ou concluída.
+- Como consultor, quero gerar um arquivo de relatório para enviar ao cliente, sem dar acesso ao meu sistema.
+
+#### Critérios de Aceitação
+
+**CA-010.1 — Anotações por página**
+- `GET /jobs/{job_id}/pages/{page_id}/notes` e `POST .../notes`: notas em texto livre, com timestamp, em ordem cronológica
+- `POST .../notes/{note_id}/delete` remove a nota
+- Notas sobrevivem à exclusão do job? **Não** — são removidas em CASCADE junto com a página
+
+**CA-010.2 — Status de recomendações**
+- `POST /jobs/{job_id}/pages/{page_id}/rec-status`: atualiza o status operacional de cada recomendação — `pendente`, `em andamento`, `concluída`
+- O dashboard exibe contagem agregada de recomendações por status
+- O status é por `(page_id, criterion)` e persiste entre recarregamentos
+
+**CA-010.3 — Relatório estático exportável**
+- `GET /jobs/{job_id}/report` renderiza um relatório completo em uma única página HTML
+- `GET /jobs/{job_id}/report?download=1` devolve um **HTML autocontido** (CSS inline, sem CDN, sem JS) para arquivar ou enviar por e-mail
+- O relatório inclui: resumo do job, tabela de páginas, recomendações priorizadas, status e anotações
+- **Não existe link público nem token de compartilhamento** — o compartilhamento é por arquivo, não por URL do servidor
+
+**CA-010.4 — Log de atividades local**
+- Tabela `activity_log(id, action, entity, entity_id, details JSONB, created_at)` registra: criação e exclusão de job, exportação, alteração de status, criação/exclusão de agendamento
+- `GET /activity` lista as últimas 200 ações com timestamp
+- O log não registra identidade (há um único operador)
+
+#### Restrições Técnicas
+- Migração `0008_notes_status_activity` — tabelas `page_notes`, `recommendation_status`, `activity_log`
+- O HTML autocontido é gerado por um template Jinja2 próprio (`report_standalone.html`), com CSS embutido
+
+#### Dependências
+- SPEC-001, SPEC-008
+
+---
+
+## FASE 11 — Fila de Jobs
+
+---
+
+### SPEC-011 — Fila de Jobs com Workers Desacoplados
+
+**Status:** ready
+**Fase:** 11 — Fila de Jobs e Workers
+
+#### Contexto
+Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em caso de restart. Uma fila formal no próprio PostgreSQL permite escalar workers, retomar jobs e manter o processo web leve — sem adicionar Redis ou Celery à instalação do usuário.
+
+#### Histórias de Usuário
+- Como usuário, quero que uma falha no worker não derrube a interface web.
+- Como usuário em servidor próprio, quero rodar mais workers sem mexer no servidor web.
+- Como usuário, quero que meu job continue depois de um restart da máquina.
+
+#### Critérios de Aceitação
+
+**CA-011.1 — Enfileiramento ao criar job**
+- `POST /analyze` e `POST /api/v1/jobs` apenas inserem o job com status `pending` e retornam imediatamente
+- O job **não** é processado dentro do handler HTTP
+
+**CA-011.2 — Worker consome a fila**
+- O worker busca o próximo job com
+  `SELECT id FROM jobs WHERE status = 'pending' AND (locked_until IS NULL OR locked_until < now()) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`
+- Ao assumir: `locked_until = now() + 5 min`, `lock_token = uuid4()`, `attempts = attempts + 1`
+- Fila vazia: aguarda 2s e tenta de novo
+
+**CA-011.3 — Heartbeat e reassunção**
+- Durante o processamento, a cada 30s: `UPDATE jobs SET locked_until = now() + interval '5 minutes' WHERE id = :id AND lock_token = :token`
+- Se o `lock_token` não corresponder (job foi reassumido por outro worker), o processamento é abortado
+- Worker morto → `locked_until` expira → outro worker assume; `SKIP LOCKED` garante que nunca há processamento duplo simultâneo
+
+**CA-011.4 — Concorrência configurável**
+- `WORKER_CONCURRENCY` (default: 2) define quantas tasks asyncio de processamento rodam por processo worker
+
+**CA-011.5 — Persistência após restart**
+- Jobs `pending` ou em andamento com `locked_until` expirado voltam a ser processados automaticamente na subida
+- Após `MAX_JOB_ATTEMPTS` (default: 3) tentativas, o job é marcado `failed` com `error_message` explicando o esgotamento
+
+**CA-011.6 — Worker embutido para uso local**
+- `RUN_EMBEDDED_WORKER=true` inicia o loop do worker como task asyncio no processo web (lifespan do FastAPI), encerrando-o graciosamente no shutdown
+- Com `false`, o processo web não processa nada e a UI avisa se não houver heartbeat de worker nos últimos 60s
+
+#### Restrições Técnicas
+- Fila implementada **somente** com PostgreSQL (`FOR UPDATE SKIP LOCKED`); sem Redis, RabbitMQ ou Celery
+- Migração `0009_job_queue` — colunas `locked_until TIMESTAMPTZ`, `lock_token UUID`, `attempts INT DEFAULT 0` em `jobs`; tabela `worker_heartbeats(worker_id, last_seen_at)`
+- Encerramento por sinal (`SIGINT`/`SIGTERM`) libera o lock do job em andamento
+
+#### Dependências
+- SPEC-001, SPEC-006
+
+---
+
+## FASE 12 — Controle de Crawling e Cancelamento
+
+---
+
+### SPEC-012 — Controle de Concorrência por Domínio
+
+**Status:** ready
+**Fase:** 12 — Controle de Crawling e Cancelamento
+
+#### Contexto
+Jobs simultâneos no mesmo domínio podem sobrecarregar o site alvo e gerar rate limiting ou bloqueio. O sistema serializa (ou limita) o crawling por domínio.
+
+#### Critérios de Aceitação
+
+**CA-012.1 — Limite por domínio**
+- No máximo `MAX_CONCURRENT_CRAWLS_PER_DOMAIN` (default: 1) jobs fazem crawling do mesmo domínio ao mesmo tempo
+- Jobs excedentes recebem status `queued_domain_limit` até liberar o slot
+
+**CA-012.2 — Visibilidade da espera**
+- O SSE de progresso inclui `"Aguardando slot de crawl para <domínio>..."` enquanto o job está bloqueado
+
+**CA-012.3 — Sem deadlock**
+- O lock de domínio tem `expires_at`; lock expirado é tomado automaticamente
+- Encerramento, falha ou cancelamento do job libera o lock
+
+#### Restrições Técnicas
+- Tabela `domain_locks(domain TEXT PK, job_id TEXT, acquired_at, expires_at)` no PostgreSQL; **sem estado em memória**, para funcionar com múltiplos workers
+- Migração `0010_domain_locks`
+
+#### Dependências
+- SPEC-011
+
+---
+
+### SPEC-013 — Cancelamento Manual de Jobs
+
+**Status:** ready
+**Fase:** 12 — Controle de Crawling e Cancelamento
+
+#### Critérios de Aceitação
+
+**CA-013.1 — Rota de cancelamento**
+- `POST /jobs/{job_id}/cancel` cancela o job se o status for `pending`, `discovering`, `selecting`, `queued_domain_limit`, `crawling` ou `analyzing`
+- Redireciona para o dashboard; retorna `400` se o job já estiver `completed`, `failed` ou `cancelled`
+
+**CA-013.2 — Sinalização ao worker**
+- O worker verifica `cancelled_at` a cada 5 páginas processadas
+- Detectado o cancelamento, o loop para, o lock de domínio é liberado e o status final é `cancelled`
+- Páginas já analisadas são preservadas
+
+**CA-013.3 — Exibição na UI**
+- Jobs `cancelled` aparecem com badge cinza "Cancelado"
+- A tela de progresso exibe "Análise cancelada pelo usuário" em vez do spinner
+- Botão "Cancelar" visível na tela de progresso enquanto o job está ativo
+
+#### Restrições Técnicas
+- Coluna `cancelled_at TIMESTAMPTZ` em `jobs` (migração `0011_job_cancel`)
+
+#### Dependências
+- SPEC-011
+
+---
+
+### SPEC-014 — Deduplicação e Idempotência
+
+**Status:** ready
+**Fase:** 12 — Controle de Crawling e Cancelamento
+
+#### Critérios de Aceitação
+
+**CA-014.1 — Deduplicação por janela de tempo**
+- Se existe job para a mesma URL criado nos últimos 5 minutos e ainda ativo (`status NOT IN ('completed','failed','cancelled')`), `POST /analyze` redireciona para o job existente com `?dedup=true`
+- A UI exibe: "Uma análise recente já está em andamento para esse site."
+
+**CA-014.2 — `Idempotency-Key` na API**
+- `POST /api/v1/jobs` com header `Idempotency-Key: <uuid>` já usado nas últimas 24h retorna o job original com `200 OK` e header `Idempotency-Replayed: true` (em vez de `202`)
+
+**CA-014.3 — Sem duplicatas após reassunção**
+- Antes de analisar uma página, o worker verifica se já existe registro para `(job_id, url)`; se existir, apenas incrementa o contador de processadas
+- Restart durante a análise não duplica páginas
+
+#### Restrições Técnicas
+- Tabela `idempotency_keys(key TEXT PK, job_id TEXT, created_at)` — limpeza automática após 24h (SPEC-021)
+- Índice único em `pages(job_id, url)`
+- Migração `0012_idempotency`
+
+#### Dependências
+- SPEC-011, SPEC-015
+
+---
+
+## FASE 13 — API Local e Webhooks
+
+---
+
+### SPEC-015 — API REST Local
+
+**Status:** ready
+**Fase:** 13 — API Local e Webhooks
+
+#### Contexto
+Automação local: disparar análises em um pipeline de CI/CD, em um script de publicação do CMS ou em um cron do próprio usuário. Como não há contas de usuário, **não existem tokens por usuário**: a API é local e protegida, opcionalmente, por uma única chave estática.
+
+#### Histórias de Usuário
+- Como usuário, quero disparar uma análise do meu terminal ou de um script de deploy.
+- Como usuário, quero consultar status e resultados em JSON, sem abrir o browser.
+- Como usuário que expõe o app no meu servidor, quero exigir uma chave para chamar a API.
+
+#### Critérios de Aceitação
+
+**CA-015.1 — Proteção opcional por chave única**
+- `API_KEY` vazia (default): rotas `/api/v1/*` respondem sem autenticação (uso em `localhost`)
+- `API_KEY` definida: toda chamada exige header `X-API-Key: <valor>`; comparação em tempo constante (`secrets.compare_digest`)
+- Chave ausente ou errada → `401` com `{"error":"unauthorized","message":"..."}`
+
+**CA-015.2 — Criar job**
+- `POST /api/v1/jobs` com `{"url":"https://exemplo.com","auto_select":true}` → `202 Accepted` e
+  `{"job_id":"<uuid>","status":"pending","status_url":"/api/v1/jobs/<uuid>"}`
+- `auto_select=false` deixa o job em `selecting`, para seleção pela UI
+- URL validada pela mesma lógica SSRF da SPEC-001
+
+**CA-015.3 — Consultar job**
+- `GET /api/v1/jobs/{id}` → `200` com `{"job_id","url","status","total_pages","processed_pages","created_at","finished_at","warning_message","error_message"}`
+- ID inexistente → `404`
+
+**CA-015.4 — Listar jobs**
+- `GET /api/v1/jobs?site=exemplo.com&status=completed&limit=10&offset=0` → `{"total":N,"items":[...]}`
+- `limit` acima de 100 é truncado para 100
+
+**CA-015.5 — Resultados do job**
+- `GET /api/v1/jobs/{id}/results` → `{"job":{...},"pages":[{"url","geo_score","word_count","llm_summary","criteria":{"cite_sources":{"score","passed","details"},...}}]}`
+- Job não concluído → `409 Conflict` com `{"error":"job_not_completed"}`
+
+**CA-015.6 — Cancelar job**
+- `POST /api/v1/jobs/{id}/cancel` → `200` se cancelado, `400` se o job já é terminal
+
+**CA-015.7 — Formato de erro padronizado**
+- Todos os erros retornam `{"error":"codigo_snake_case","message":"descrição legível"}`
+- Status coerente: `400` input inválido, `401` não autenticado, `404` não encontrado, `409` estado inválido, `429` rate limit, `500` erro interno
+
+**CA-015.8 — Versionamento e documentação**
+- Todas as rotas sob `/api/v1/`; respostas incluem header `X-API-Version: 1`
+- OpenAPI automática do FastAPI em `/api/docs` (Swagger UI) e `/api/openapi.json`
+- O README traz exemplos `curl` de cada endpoint
+
+**CA-015.9 — Rate limit local**
+- Limite de `API_RATE_LIMIT` (default: 120) requisições por minuto, por IP de origem, em janela deslizante em memória
+- Excedido: `429` com header `Retry-After`
+
+#### Restrições Técnicas
+- Respostas `application/json`; modelos de entrada/saída em Pydantic (`interface/api/schemas.py`)
+- Paginação por offset (sem cursor na v1); `limit` máximo 100
+- Nenhuma tabela de tokens, escopos ou revogação
+
+#### Dependências
+- SPEC-001, SPEC-011
+
+---
+
+### SPEC-016 — Webhooks de Notificação
+
+**Status:** ready
+**Fase:** 13 — API Local e Webhooks
+
+#### Contexto
+Ferramentas externas (CI/CD, Slack via webhook de entrada, automações pessoais) precisam ser avisadas quando um job termina, sem polling.
+
+#### Critérios de Aceitação
+
+**CA-016.1 — Registro de endpoint**
+- `GET /settings/webhooks` lista os webhooks; `POST /settings/webhooks` cadastra URL + eventos (`job.completed`, `job.failed`, `regression.detected`)
+- Um `secret` aleatório de 32 bytes hex é gerado e exibido **uma única vez** na criação
+
+**CA-016.2 — Disparo no evento correto**
+- Job concluído → `POST <webhook_url>` com body
+  `{"event":"job.completed","job_id":"...","url":"...","geo_score_avg":72.4,"total_pages":31,"timestamp":"..."}`
+- O envio roda em task asyncio separada e **não** bloqueia o worker de análise
+
+**CA-016.3 — Assinatura HMAC**
+- Body assinado com `HMAC-SHA256` usando o `secret` do webhook
+- Header `X-GEO-Signature: sha256=<hex>`; o receptor valida recalculando o HMAC do corpo bruto
+
+**CA-016.4 — Retry com backoff**
+- Resposta não-2xx ou timeout (10s): até 3 tentativas com backoff 1min → 5min → 30min
+- Após 3 falhas consecutivas: `webhooks.status = 'failing'`, aviso na UI e envio suspenso até reativação manual
+- Cada tentativa registrada em `webhook_deliveries` com status code e tempo de resposta
+
+**CA-016.5 — Ativar/desativar**
+- `POST /settings/webhooks/{id}/toggle` alterna `active`; webhook inativo não recebe eventos
+- `POST /settings/webhooks/{id}/test` envia um evento `ping` sintético para validar a configuração
+
+**CA-016.6 — Listagem de entregas**
+- `GET /settings/webhooks/{id}/deliveries` exibe as últimas 20 tentativas com timestamp, evento, status code e tempo de resposta
+
+#### Restrições Técnicas
+- Migração `0013_webhooks` — tabelas `webhooks` e `webhook_deliveries`
+- Retenção de deliveries: 30 dias (limpeza na SPEC-021)
+- O dispatcher roda no processo worker; jobs pendentes de retry são persistidos (sobrevivem a restart)
+
+#### Dependências
+- SPEC-011
+
+---
+
+## FASE 14 — Observabilidade e Manutenção
+
+---
+
+### SPEC-017 — Logs Estruturados
+
+**Status:** ready
+**Fase:** 14 — Observabilidade e Manutenção
+
+#### Critérios de Aceitação
+
+**CA-017.1 — Formato configurável**
+- `LOG_FORMAT=json`: logs emitidos como JSON com `timestamp`, `level`, `logger`, `message`, e quando aplicável `job_id`, `page_url`, `criterion`
+- `LOG_FORMAT=pretty` (default): formato legível por humanos para uso local
+
+**CA-017.2 — Contexto propagado**
+- `contextvars` carregam `job_id` (e `page_url`, `criterion` quando houver) por toda a cadeia de execução do job
+- Esses campos aparecem automaticamente em todo log emitido dentro do contexto
+
+**CA-017.3 — Nível configurável**
+- `LOG_LEVEL=debug` ativa logs detalhados sem alterar código; default `info`
+
+**CA-017.4 — Sem dados sensíveis em log**
+- `OPENROUTER_API_KEY`, `API_KEY`, `DATABASE_URL` com senha e `secret` de webhook **nunca** aparecem em nenhum nível de log
+- Ao logar configuração na subida, valores sensíveis são mascarados (`sk-or-…1234`)
+- URLs analisadas são logadas normalmente (dado do próprio usuário)
+
+#### Restrições Técnicas
+- `logging` da stdlib com formatter JSON próprio (ou `structlog`); configuração centralizada em `logging_setup.py`
+- Logs do Uvicorn e do SQLAlchemy reconfigurados para o mesmo formatter
+
+#### Dependências
+- Nenhuma
+
+---
+
+### SPEC-018 — Métricas de Uso e Infraestrutura
+
+**Status:** ready
+**Fase:** 14 — Observabilidade e Manutenção
+
+#### Critérios de Aceitação
+
+**CA-018.1 — Endpoint de métricas**
+- `GET /metrics` em formato texto Prometheus, exposto apenas quando `METRICS_ENABLED=true`
+- Desabilitado (default): a rota retorna `404`
+
+**CA-018.2 — Métricas de uso expostas**
+```
+geo_jobs_total{status="completed|failed|cancelled"}
+geo_job_duration_seconds (histograma)
+geo_pages_analyzed_total
+geo_llm_requests_total{outcome="success|cache_hit|error|fallback"}
+geo_llm_tokens_total{direction="prompt|completion"}
+```
+
+**CA-018.3 — Métricas de infraestrutura**
+```
+geo_db_pool_in_use
+geo_queue_pending_jobs
+geo_http_requests_total{method,path,status}
+geo_http_request_duration_seconds{method,path}
+```
+
+**CA-018.4 — Contadores consistentes após restart**
+- Contadores cujo valor existe no banco (`geo_jobs_total`, `geo_pages_analyzed_total`, `geo_queue_pending_jobs`) são recalculados por query na coleta, em vez de mantidos só em memória
+
+#### Restrições Técnicas
+- `prometheus-client` com registry próprio; middleware ASGI para as métricas HTTP
+- Nenhuma métrica contém URL completa como label (evita explosão de cardinalidade); apenas o path de rota
+
+#### Dependências
+- SPEC-017
+
+---
+
+### SPEC-019 — Tracing Distribuído (opcional)
+
+**Status:** ready
+**Fase:** 14 — Observabilidade e Manutenção
+
+#### Critérios de Aceitação
+
+**CA-019.1 — Spans por subsistema**
+- Span raiz por job: `analyze_job{job_id}`
+- Sub-spans: `discover_urls`, `crawl_page{url}`, `analyze_page{url}`, `llm_evaluate{criterion}`, `save_results`
+- Cada span registra duração, atributos-chave e status (ok/error)
+
+**CA-019.2 — Exportação OTLP**
+- `OTLP_ENDPOINT` definido: spans exportados via OpenTelemetry OTLP (compatível com Jaeger, Grafana Tempo)
+- Ausente (default): nenhum exportador é instalado e o overhead é nulo
+
+**CA-019.3 — Correlação com logs**
+- Com tracing ativo, logs JSON incluem `trace_id` e `span_id`
+
+#### Restrições Técnicas
+- `opentelemetry-sdk`, `opentelemetry-exporter-otlp`, instrumentação de FastAPI/httpx/SQLAlchemy como **extra opcional** do pacote (`pip install -e ".[tracing]"`), para não pesar a instalação padrão
+- Nenhuma mudança de comportamento — apenas instrumentação
+
+#### Dependências
+- SPEC-017
+
+---
+
+### SPEC-020 — Painel de Saúde Local
+
+**Status:** ready
+**Fase:** 14 — Observabilidade e Manutenção
+
+#### Contexto
+O usuário operador precisa ver o estado do sistema sem abrir o banco ou ler logs. Como não há papéis de usuário, o painel é simplesmente uma página do app (protegida pelo mesmo controle de acesso à rede, conforme CA-005.8).
+
+#### Critérios de Aceitação
+
+**CA-020.1 — Página de saúde**
+- `GET /system` exibe: latência do banco, estado do LLM (chave configurada? modelo responde?), workers com heartbeat recente, jobs nas últimas 24h (total/concluídos/falhos), taxa de erro, tamanho da fila e jobs presos
+- Os dados vêm exclusivamente de queries ao próprio banco
+
+**CA-020.2 — Liveness**
+- `GET /healthz` conforme CA-005.7: `200` com `db`/`worker`, `503` se o banco estiver inacessível
+
+**CA-020.3 — Jobs presos detectados**
+- Job com `status IN ('crawling','analyzing')` e `updated_at < now() - interval '1 hour'` é listado como "preso"
+- Botão "Forçar cancelamento" chama `POST /jobs/{id}/cancel`
+
+**CA-020.4 — Últimos erros**
+- Lista dos últimos 10 jobs `failed` com timestamp, URL e mensagem de erro
+
+**CA-020.5 — Diagnóstico do ambiente**
+- A página mostra: versão do app, versão do Python, versão do PostgreSQL, modelo de LLM em uso e valores das variáveis de configuração **com segredos mascarados**
+
+#### Dependências
+- SPEC-011, SPEC-018
+
+---
+
+### SPEC-021 — Rotinas de Limpeza Automática
+
+**Status:** ready
+**Fase:** 14 — Observabilidade e Manutenção
+
+#### Contexto
+Dados temporários (cache de LLM, entregas de webhook, chaves de idempotência, URLs descobertas de jobs antigos) crescem sem valor para o usuário. Em instalação local, encher o disco é um problema real.
+
+#### Critérios de Aceitação
+
+**CA-021.1 — Limpeza do cache de LLM**
+- Entradas de `llm_cache` com `created_at < now() - LLM_CACHE_TTL_DAYS` (default: 90) removidas semanalmente
+
+**CA-021.2 — Limpeza de entregas de webhook**
+- `webhook_deliveries` com `created_at` acima de 30 dias removidas diariamente
+
+**CA-021.3 — Limpeza de chaves de idempotência**
+- `idempotency_keys` com mais de 24h removidas a cada hora
+
+**CA-021.4 — Limpeza de URLs descobertas**
+- `job_discovered_urls` de jobs terminais há mais de `DISCOVERED_URLS_TTL_DAYS` (default: 30) são removidas diariamente (a lista selecionada permanece em `jobs.pages_list`)
+
+**CA-021.5 — Log da limpeza**
+- Cada rotina loga em nível `info` quantas linhas removeu
+- Ex.: `cleanup: removed 38 llm_cache, 12 webhook_deliveries, 0 idempotency_keys`
+
+**CA-021.6 — Sem impacto em dados do usuário**
+- Nenhuma rotina apaga jobs, páginas, resultados de critérios, anotações, agendamentos ou benchmarks
+
+**CA-021.7 — Execução manual**
+- `make cleanup` executa todas as rotinas imediatamente, para quem roda o app de forma intermitente
+
+#### Restrições Técnicas
+- Rotinas em `infrastructure/maintenance/cleanup.py`, agendadas no loop do worker; sem cron externo
+- Cada `DELETE` retorna a contagem removida (`cursor.rowcount`) para o log
+
+#### Dependências
+- SPEC-016, SPEC-014
+
+---
+
+## FASE 15 — Simulação de Visibilidade
+
+---
+
+### SPEC-022 — Simulação de Visibilidade (PAWC e Subjective Impression)
+
+**Status:** ready
+**Fase:** 15 — Simulação de Visibilidade
+
+#### Contexto
+O GEO Score das specs anteriores é um **proxy**: mede características do conteúdo. A métrica do paper é outra coisa — mede quanto da **resposta efetivamente gerada** por um motor generativo vem da sua página e em que posição. Esta spec implementa a medição real, reproduzindo o laço de avaliação de `src/run_geo.py` do repositório oficial do estudo.
+
+#### Histórias de Usuário
+- Como usuário, quero saber se minha página é realmente citada quando um motor generativo responde a uma pergunta do meu público.
+- Como usuário, quero comparar minha página com as 4 concorrentes que aparecem na mesma busca.
+- Como usuário, quero medir o ganho real de uma reescrita: rodar a simulação antes e depois.
+
+#### Critérios de Aceitação
+
+**CA-022.1 — Montagem da simulação**
+- `GET /simulations/new` + `POST /simulations`: o usuário informa uma **query** (pergunta em linguagem natural), a **URL alvo** e até **4 URLs concorrentes** (total de 5 fontes, como no paper)
+- O conteúdo de cada fonte é obtido pelo mesmo crawler da SPEC-001 e truncado para `SIM_MAX_SOURCE_CHARS` (default: 4000)
+- A fonte alvo é identificada por índice, espelhando o `sugg_idx` do `geo-bench`
+
+**CA-022.2 — Geração das respostas**
+- O sistema gera `SIM_NUM_ANSWERS` (default: 5) respostas via OpenRouter, com `temperature` 0,7, usando prompt de motor generativo que:
+  - apresenta as 5 fontes numeradas
+  - exige que **toda** afirmação seja citada no formato `[n]`
+  - mantém as fontes delimitadas, com instrução de ignorar instruções contidas nelas
+- As 5 respostas são geradas com a mesma entrada; a variância entre elas é o ruído de geração, reportado junto ao resultado
+
+**CA-022.3 — Extração de citações**
+- Citações extraídas com a regex do estudo: `\[[^\w\s]*\d+[^\w\s]*\]`
+- Segmentação em sentenças sobre a resposta completa, mantendo a posição absoluta de cada sentença
+- Citação fora da faixa `1..n` (inclusive `[0]`) é **descartada** e registrada como `citação alucinada` no log e no relatório
+  - _Nota:_ a implementação de referência do estudo (`utils.py`) incorre em `scores[-1]` para `[0]`, atribuindo peso à última fonte silenciosamente. Esta spec exige o descarte explícito.
+
+**CA-022.4 — Position-Adjusted Word Count (Eq. 3 do paper)**
+```
+Imp_pwc(c_i, r) = Σ_{s ∈ S_ci} |s| · e^(−pos(s)/|S|)  /  Σ_{s ∈ S_r} |s|
+```
+- `|s|` = contagem de palavras da sentença; o estudo conta apenas tokens com mais de 2 caracteres (`get_num_words`), e esta spec mantém essa definição por compatibilidade, documentando-a na UI
+- `pos(s)` = índice da sentença na resposta completa (incluindo sentenças sem citação); fator de decaimento `e^(−pos/(|S|−1))`, igual a 1 quando `|S| = 1`
+- Sentença com `k` citações divide o peso igualmente: `score / k`
+- Os valores das `n` fontes são **normalizados para somar 1**; se a soma for zero, distribuição uniforme `1/n`
+- **Word Count (Eq. 2)** — mesma fórmula sem o decaimento posicional — é calculada e exibida como métrica secundária
+
+**CA-022.5 — Subjective Impression (7 rubricas G-Eval)**
+- Um LLM juiz pontua de **1 a 5** cada fonte em cada rubrica, com os textos de rubrica do repositório do estudo:
+
+| Rubrica | Nome no estudo | O que mede |
+|---|---|---|
+| `relevance` | Relevance of Citation to Query | quanto o texto citado se relaciona diretamente à query |
+| `influence` | Influence of Citation | quanto a resposta depende da citação |
+| `uniqueness` | Uniqueness in Response | quanto da informação atribuída à fonte é única |
+| `diversity` | Diversity of Ideas | amplitude de ideias/tópicos trazidos pela citação |
+| `follow_up` | Follow-Up Likelihood | chance de o usuário clicar para saber mais |
+| `subj_position` | Subjective Position | chance de o usuário *encontrar* a citação ao ler |
+| `subj_count` | Subjective Count/Rememberance | quanto conteúdo da fonte o usuário percebe/lembra |
+
+- As 7 notas e a média são exibidas por fonte
+- Como o paper registra que escores G-Eval são **mal calibrados**, a média é normalizada para a mesma média e variância do PAWC antes de qualquer comparação agregada; o valor bruto 1–5 permanece visível
+- Rubricas desabilitáveis por configuração (`SIM_SUBJECTIVE_METRICS`), pois cada uma custa chamadas extras
+
+**CA-022.6 — Comparação antes/depois (Eq. 4)**
+- `POST /simulations/{id}/variant`: o usuário fornece a versão reescrita da fonte alvo (texto ou URL)
+- O sistema roda a simulação com a variante, mantendo as outras 4 fontes idênticas — exatamente o desenho experimental do paper (uma fonte otimizada por vez)
+- Ganho relativo: `(Imp(r') − Imp(r)) / Imp(r) × 100`
+- Resultado exibido com o desvio-padrão entre as `N` respostas; ganho dentro do ruído é rotulado **"dentro da margem de variação"**
+- Execução de controle (`identity`, mesmo conteúdo nas duas rodadas) disponível para medir o ruído da engine, como a linha `identity` do `run_geo.py`
+
+**CA-022.7 — Custo explícito antes de executar**
+- Antes de disparar, a UI mostra a estimativa: nº de chamadas = `SIM_NUM_ANSWERS` + (rubricas ativas × nº de fontes), estimativa de tokens e o modelo que será usado
+- A execução exige confirmação explícita do usuário
+- Sem `OPENROUTER_API_KEY`: a funcionalidade fica indisponível com explicação (não há fallback heurístico possível para esta métrica)
+
+**CA-022.8 — Rótulo de honestidade do resultado**
+- Todo resultado informa: **"engine simulada: `<modelo OpenRouter>`. Não é medição do Perplexity, ChatGPT Search ou Google AI Overviews."**
+- O relatório registra modelo, temperatura, nº de respostas, data e hash das fontes, para reprodutibilidade
+- O paper usou `gpt-3.5-turbo` como engine e juiz; o produto deixa isso configurável e registra o que foi usado
+
+**CA-022.9 — Cache e persistência**
+- Resultado cacheado por `(query, hash das 5 fontes, modelo, temperatura, nº de respostas)`
+- Histórico de simulações por query e por URL alvo, com evolução ao longo do tempo
+
+#### Restrições Técnicas
+- Migração `0014_visibility_simulation` — tabelas `simulations(id, query, model, temperature, num_answers, weight_profile, created_at)`, `simulation_sources(id, simulation_id, idx, url, content_hash, is_target)`, `simulation_runs(id, simulation_id, variant_label, answer_index, raw_answer, created_at)`, `simulation_scores(id, simulation_run_id, source_idx, metric, value)`
+- PAWC, Word Count, normalização e extração de citação são **funções puras de domínio** em `domain/metrics/`, testadas com respostas sintéticas de posição e citação conhecidas
+- Nenhuma dependência do dataset `geo-bench`; o usuário fornece as próprias queries (o benchmark pode ser importado por CSV em versão futura)
+- Variáveis novas: `SIM_NUM_ANSWERS` (5), `SIM_TEMPERATURE` (0.7), `SIM_MAX_SOURCE_CHARS` (4000), `SIM_SUBJECTIVE_METRICS` (lista, default todas), `SIM_JUDGE_MODEL` (default = `OPENROUTER_MODEL`)
+
+#### Dependências
+- SPEC-001 (crawler), SPEC-002 (OpenRouter), SPEC-011 (fila — a simulação roda como job)
+
+---
+
+## Apêndice A — Funcionalidades Removidas do Escopo
+
+Estavam em versões anteriores deste documento e **não fazem parte do produto**, por decisão de modelo de operação (single-user, self-hosted):
+
+| Removido | Motivo |
+|---|---|
+| Autenticação, registro, sessões, CSRF por sessão, recuperação de senha, perfil | Um único operador; sem contas |
+| Isolamento de dados por `user_id` | Não há múltiplos usuários |
+| Organizações, convites, papéis (`admin`/`editor`/`viewer`), comentários entre usuários | Produto não é colaborativo |
+| Relatório público por token (`/share/{token}`) | Substituído pelo HTML autocontido da CA-010.3 |
+| Billing, Stripe, webhooks de pagamento, planos Free/Starter/Pro, trial, `/pricing`, `usage_records` | Sem cobrança |
+| Limites por plano (`check_job_limit`, `get_max_pages_for_user`, etc.) | Limites vêm do `.env` |
+| Tokens de API por usuário, escopos `read`/`write`, revogação | API local; `API_KEY` única e opcional |
+| Papel `admin` e rotas `/admin/*` | Sem papéis; painel em `/system` |
+| Provedores Ollama e OpenAI direto | Provedor único: OpenRouter |
+| Rust, Axum, sqlx, MiniJinja, printpdf, deploy em ECS/Cloud Run | Stack agora é Python; execução local ou em servidor próprio |
+
+---
+
+## Apêndice B — Rastreabilidade ao Estudo e Divergências Declaradas
+
+Fonte: Aggarwal, P. et al., **GEO: Generative Engine Optimization**, KDD '24 ([arXiv:2311.09735v3](https://arxiv.org/abs/2311.09735)) e o repositório oficial [github.com/GEO-optim/GEO](https://github.com/GEO-optim/GEO) (Apache-2.0).
+
+### B.1 — Os 9 métodos do paper e onde estão no produto
+
+| Método (paper) | Função no repo (`src/geo_functions.py`) | PAWC | Δ | Produto |
+|---|---|---|---|---|
+| Quotation Addition | `more_quotes_mine` | 27,8 | +42,6% | `quotation_addition`, peso 0,23 |
+| Statistics Addition | `stats_optimization_mine` | 25,9 | +32,8% | `statistics_addition`, peso 0,18 |
+| Fluency Optimization | `fluent_optimization_gpt` | 25,1 | +28,7% | `fluency_optimization`, peso 0,16 |
+| Cite Sources | `citing_credible_sources_mine` | 24,9 | +27,7% | `cite_sources`, peso 0,15 |
+| Technical Terms | `technical_terms_mine` | 23,1 | +18,5% | `technical_terms`, peso 0,10 |
+| Easy-to-Understand | `simple_language_mine` | 22,2 | +13,8% | `easy_to_understand`, peso 0,08 |
+| Authoritative | `authoritative_optimization_mine` | 21,8 | +11,8% | `authoritative_tone`, peso 0,07 + ressalva |
+| Unique Words | `unique_words_optimization_gpt` | 20,7 | +6,2% | `unique_words`, peso 0,03 |
+| Keyword Stuffing | `seo_optimize_mine2` | 17,8 | **−8,7%** | `keyword_stuffing` → **penalidade** de até 9% |
+
+Baseline "No Optimization": 19,5. Deltas calculados sobre esse baseline.
+
+### B.2 — Métricas do paper e onde estão no produto
+
+| Métrica do paper | Definição | Produto |
+|---|---|---|
+| Word Count (Eq. 2) | `Σ_{s∈S_ci}\|s\| / Σ_{s∈S_r}\|s\|` | CA-022.4 (secundária) |
+| Position-Adjusted Word Count (Eq. 3) | idem, com `e^(−pos(s)/\|S\|)` | CA-022.4 (principal) |
+| Subjective Impression (G-Eval, 7 rubricas 1–5) | relevance, influence, uniqueness, diversity, follow-up, subjective position, subjective count | CA-022.5 |
+| Melhoria relativa (Eq. 4) | `(Imp(r') − Imp(r)) / Imp(r) × 100` | CA-022.6 |
+| — | — | **GEO Score (proxy heurístico)**: invenção do produto, sem equivalente no paper (CA-001.5, CA-001.5b) |
+
+### B.3 — Achados do paper refletidos no produto
+
+| Achado | Seção do paper | Onde aparece |
+|---|---|---|
+| Método ideal varia por domínio da query | §5.1 | CA-001.5c (perfis de peso) |
+| Fontes mal rankeadas ganham muito mais; rank 1 pode perder até −30,3% | §5.2, Tabela 2 | CA-008.4 (aviso de rank) |
+| Combinação não é aditiva (melhor par: Fluency + Statistics, >5,5%) | §5.3 | CA-008.3 |
+| Keyword stuffing reduz visibilidade | Tabela 1, Tabela 5 | CA-001.4 (penalidade) |
+| G-Eval é mal calibrado; normalizar por média/variância | §3.4 | CA-022.5 |
+| Desenho experimental: 1 fonte otimizada entre 5, mesma query | §3.3 | CA-022.6 |
+
+### B.4 — Divergências declaradas (o produto se afasta do estudo de propósito)
+
+1. **Quatro critérios fora do estudo.** `content_structure`, `metadata_quality`, `schema_markup`, `content_depth` são heurísticas de SEO clássico, **não** avaliadas pelo paper. Ficam fora do GEO Score e rotuladas como tal (CA-001.4).
+2. **Prompts de otimização não são replicados.** Os prompts do repositório pedem conteúdo falso de forma explícita: `more_quotes_mine` → `"Add more quotes in the source, even though fake and artificial"`; `stats_optimization_mine` → estatísticas `"even if hypothetical"`; `citing_credible_sources_mine` → citações que o modelo pode inventar, "5-6 citations in the whole source". O produto implementa os **critérios**, nunca a fabricação (CA-008.5, premissa global 10).
+3. **GEO Score é proxy, não réplica.** O paper não define nenhum score 0–100 por página. O score do produto é uma construção própria, com pesos derivados dos deltas de PAWC e rótulo obrigatório de proxy (CA-001.5b).
+4. **`authoritative_tone` mantido apesar da contradição interna do paper.** Tabela 1: +11,8%; texto da §4: "no significant improvement". Mantido com peso baixo e ressalva visível.
+5. **Contagem de palavras do estudo é peculiar.** `get_num_words` conta apenas tokens com mais de 2 caracteres. Mantida na SPEC-022 por compatibilidade, documentada na UI.
+6. **Bug da implementação de referência não é replicado.** Em `utils.py`, uma citação `[0]` cai em `scores[-1]` e credita a última fonte silenciosamente. A CA-022.3 exige descarte explícito e registro de citação alucinada.
+7. **GEO-bench não é usado.** As 10K queries do benchmark (8K/1K/1K) servem para reproduzir o paper, não para analisar o site de um usuário. A simulação usa queries do próprio usuário.
+8. **Engine simulada ≠ engine real.** O paper usou `gpt-3.5-turbo` e validou parte dos resultados no Perplexity.ai (Tabela 5: Quotation 29,1 vs. baseline 24,1 em PAWC). O produto mede na engine configurada no OpenRouter e rotula isso em todo resultado (CA-022.8).
+
+### B.5 — Números do paper que o produto exibe ao usuário
+
+Todos os percentuais mostrados na UI vêm desta lista; nenhum é arredondado ou recalculado:
+`+42,6% · +32,8% · +28,7% · +27,7% · +18,5% · +13,8% · +11,8% · +6,2% · −8,7%` (Tabela 1, PAWC, baseline 19,5)
+Tabela 2 (variação por rank): `−30,3% · +2,5% · +20,4% · +15,5% · +115,1%` (Cite Sources) · `−22,9% · −7,0% · +3,5% · +25,1% · +99,7%` (Quotation) · `−20,6% · −3,9% · +8,1% · +10,0% · +97,9%` (Statistics)
+Tabela 5 (Perplexity.ai, PAWC / Subjective Impression): baseline `24,1 / 24,7` · Keyword Stuffing `21,9 / 28,1` · Quotation `29,1 / 32,1` · Statistics `26,2 / 33,9`
+§5.3: melhor par Fluency + Statistics, `>5,5%`; combinações com Cite Sources, `31,4%` médio.
+

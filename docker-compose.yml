@@ -1,0 +1,23 @@
+# Fase 0: apenas o PostgreSQL de desenvolvimento.
+# O servico `app` entra na Fase 5 (T-005.5), junto com o Dockerfile.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: geo-analyzer-db
+    environment:
+      POSTGRES_USER: geo
+      POSTGRES_PASSWORD: geo
+      POSTGRES_DB: geo_analyzer
+    ports:
+      # 5433 no host para nao colidir com um PostgreSQL ja instalado
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U geo -d geo_analyzer"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
