@@ -1,0 +1,81 @@
+"""GEO Score: soma ponderada dos 8 criterios do paper, com penalidade de stuffing.
+
+**O que este score NAO e** (CA-001.5b): ele e um proxy heuristico de
+caracteristicas do conteudo. A metrica do paper (Position-Adjusted Word Count)
+mede a participacao citacional da pagina dentro de uma resposta efetivamente
+gerada por um motor generativo, e exige rodar uma engine sobre queries — o que a
+SPEC-022 implementa separadamente.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from geo_analyzer.domain.criteria.catalog import antipattern_names, scored_names
+from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, weights_for
+from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
+from geo_analyzer.domain.entities.page import Badge
+
+STUFFING_PENALTY_FACTOR = 0.09
+"""Penalidade maxima de 9%, refletindo os -8,7% de PAWC medidos no paper."""
+
+SCORE_TYPE = "heuristic_proxy"
+"""Rotulo exportado junto ao score (CA-001.5b)."""
+
+
+@dataclass(frozen=True, slots=True)
+class GeoScore:
+    """Resultado do calculo, com o caminho todo visivel para a UI e os exports."""
+
+    value: float
+    badge: Badge
+    weighted_sum: float
+    stuffing_severity: float
+    profile: str
+    weights_used: Mapping[CriterionName, float] = field(default_factory=dict)
+
+    @property
+    def score_type(self) -> str:
+        return SCORE_TYPE
+
+    @property
+    def stuffing_penalty_points(self) -> float:
+        """Quantos pontos a penalidade de stuffing removeu."""
+        return self.weighted_sum - self.value
+
+
+def calculate_geo_score(
+    results: Mapping[CriterionName, CriterionResult],
+    profile: str = DEFAULT_PROFILE,
+) -> GeoScore:
+    """Calcula o GEO Score (0-100).
+
+    Criterio ausente conta como zero: a pagina nao demonstrou aquele atributo.
+    Criterios informativos sao ignorados por construcao — eles nao estao em
+    `scored_names()`.
+    """
+    weights = weights_for(profile)
+
+    weighted_sum = 0.0
+    for name in scored_names():
+        result = results.get(name)
+        weighted_sum += weights[name] * (result.score if result else 0.0)
+
+    severity = _stuffing_severity(results)
+    value = weighted_sum * (1.0 - STUFFING_PENALTY_FACTOR * severity)
+
+    return GeoScore(
+        value=value,
+        badge=Badge.from_score(value),
+        weighted_sum=weighted_sum,
+        stuffing_severity=severity,
+        profile=profile,
+        weights_used=weights,
+    )
+
+
+def _stuffing_severity(results: Mapping[CriterionName, CriterionResult]) -> float:
+    """Severidade do anti-padrao; zero quando o criterio nao foi avaliado."""
+    severities = [results[name].severity for name in antipattern_names() if name in results]
+    return max(severities) if severities else 0.0

@@ -18,7 +18,7 @@
 | Fase | Nome | Tasks | Status |
 |---|---|---|---|
 | Fase 0 | Fundação do Projeto (pré-requisito de todas as fases) | **7/7** | `concluída` ✔ |
-| Fase 1 | MVP Funcional | 0/22 | `não iniciada` |
+| Fase 1 | MVP Funcional | 8/22 | `em andamento` |
 | Fase 2 | Análise Semântica via OpenRouter | 0/6 | `não iniciada` |
 | Fase 3 | Resiliência de Crawling e UX de Erros | 0/4 | `não iniciada` |
 | Fase 4 | Resumos de IA e Exportação PDF | 0/5 | `não iniciada` |
@@ -33,7 +33,7 @@
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 0/20 | `não iniciada` |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **7/145** | — |
+| **Total** | — | **15/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -91,41 +91,41 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-001 — Crawler, Heurísticas GEO e Dashboard MVP
 
-- [ ] **T-001.1** Definir entidades de domínio em `domain/entities/`
+- [x] **T-001.1** Definir entidades de domínio em `domain/entities/`
   - `Job` (id, url, status, total_pages, processed_pages, timestamps, warning_message, error_message), `Page`, `CriterionResult`, `PageContent`, enum `JobStatus`
   - `dataclass(frozen=True)` onde couber; zero imports de terceiros
   - _Critério (TDD):_ testes de transição de status (`JobStatus`) passam; `mypy --strict` limpo
 
-- [ ] **T-001.2** Definir portas em `domain/ports/`
+- [x] **T-001.2** Definir portas em `domain/ports/`
   - `JobRepository`, `PageRepository`, `HtmlFetcher`, `SitemapSource`, `Criterion`, `LlmGateway` (`Protocol`)
   - _Critério:_ casos de uso compilam contra as portas sem importar infraestrutura
 
-- [ ] **T-001.3** Implementar validação de URL e SSRF em `domain/url_policy.py`
+- [x] **T-001.3** Implementar validação de URL e SSRF em `domain/url_policy.py`
   - Aceita apenas `http`/`https`; rejeita IPs privados/loopback/link-local após resolução DNS; respeita `allow_private_hosts`
   - _Critério (TDD):_ CA-001.2 — tabela de testes com `127.0.0.1`, `10.0.0.5`, `192.168.1.1`, `169.254.1.1`, `::1`, host público válido, esquema `file://`
 
-- [ ] **T-001.4** Implementar os 8 critérios pontuáveis do estudo em `domain/criteria/`
+- [x] **T-001.4** Implementar os 8 critérios pontuáveis do estudo em `domain/criteria/`
   - `quotation_addition`, `statistics_addition`, `fluency_optimization`, `cite_sources`, `technical_terms`, `easy_to_understand`, `authoritative_tone`, `unique_words`
   - Um módulo por critério implementando a porta `Criterion`; funções puras sobre `PageContent`
   - Cada módulo carrega, como metadado, o Δ PAWC medido no paper (usado na UI e na priorização)
   - _Critério (TDD):_ CA-001.4 — cada critério tem teste com conteúdo que passa e que falha; cobertura 100% do pacote `criteria`
 
-- [ ] **T-001.4b** Implementar o detector de anti-padrão `keyword_stuffing`
+- [x] **T-001.4b** Implementar o detector de anti-padrão `keyword_stuffing`
   - Densidade do termo mais frequente acima do limiar, repetição de n-gramas, blocos de keywords sem função sintática
   - Retorna `severidade ∈ [0,1]`, não um score a maximizar
   - _Critério (TDD):_ CA-001.4 — texto natural → severidade 0; parágrafo com keyword repetida 20× → severidade próxima de 1
 
-- [ ] **T-001.4c** Implementar os 4 critérios informativos de SEO
+- [x] **T-001.4c** Implementar os 4 critérios informativos de SEO
   - `content_structure`, `metadata_quality`, `schema_markup`, `content_depth`
   - Marcados no domínio com a flag `scored = False` e o rótulo "não avaliado pelo estudo GEO"
   - _Critério:_ CA-001.4 — nenhum deles influencia o retorno de `calculate_geo_score()`; teste garante isso alterando-os e verificando score constante
 
-- [ ] **T-001.5** Implementar `calculate_geo_score()` em `domain/criteria/score.py`
+- [x] **T-001.5** Implementar `calculate_geo_score()` em `domain/criteria/score.py`
   - Pesos da CA-001.5 (derivados do Δ PAWC: 0.23/0.18/0.16/0.15/0.10/0.08/0.07/0.03)
   - Penalidade: `geo_score = soma_ponderada × (1 − 0.09 × severidade_stuffing)`
   - _Critério (TDD):_ soma dos pesos = 1.0; todos 0 → 0; todos 100 sem stuffing → 100; todos 100 com severidade 1 → 91; badge correto nas bordas 49/50/79/80
 
-- [ ] **T-001.5b** Implementar perfis de peso em `domain/criteria/profiles.py`
+- [x] **T-001.5b** Implementar perfis de peso em `domain/criteria/profiles.py`
   - Perfis `geral`, `factual`, `opiniao_debate`, `juridico_governo`, `sociedade_historia`; `peso_ajustado = peso_base × 1.3` nos critérios reforçados, renormalizado para 1,0
   - Lido de `WEIGHT_PROFILE` e selecionável por job; persistido em `jobs.weight_profile`
   - _Critério (TDD):_ CA-001.5c — todo perfil soma exatamente 1,0; perfil `factual` eleva `cite_sources` acima de `fluency_optimization`
@@ -134,6 +134,15 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - Texto "proxy heurístico de conteúdo — não é medição de citação real" em toda tela e export que mostra o score; link para a explicação do PAWC
   - Export JSON com `"score_type": "heuristic_proxy"` e `"paper_metric": null`
   - _Critério:_ CA-001.5b — asserção no HTML renderizado e no JSON exportado
+
+> **Fase 1, parte 1 (domínio puro) concluída** — verificado em 2026-12-07:
+> 196 testes passando, `ruff` e `mypy --strict` limpos em 46 arquivos.
+> O domínio importa **apenas stdlib** (`dataclasses`, `datetime`, `enum`, `re`,
+> `ipaddress`, `math`, `unicodedata`, `collections`, `types`, `typing`, `urllib.parse`):
+> zero FastAPI, SQLAlchemy, httpx ou Pydantic — verificado por grep.
+>
+> Pendente nesta spec: T-001.5c (rótulo de proxy na UI e nos exports) depende da
+> camada de interface e sai na parte 3; T-001.6 a T-001.11 são a parte 2 (infraestrutura).
 
 - [ ] **T-001.6** Implementar `SitemapParser` em `infrastructure/http/sitemap.py`
   - Lê `Sitemap:` do `robots.txt`; fallback nos 5 caminhos da CA-001.1; sitemap index recursivo com proteção contra ciclos

@@ -1,0 +1,137 @@
+"""T-001.1 — entidades de dominio e transicoes de status."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+
+from geo_analyzer.domain.entities.job import ALLOWED_TRANSITIONS, Job, JobStatus
+from geo_analyzer.domain.errors import InvalidStatusTransition
+
+NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+
+
+def _job(status: JobStatus = JobStatus.PENDING) -> Job:
+    return Job(id="job-1", url="https://exemplo.com", status=status, created_at=NOW)
+
+
+class TestJobStatus:
+    def test_status_terminais(self) -> None:
+        terminais = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
+        for status in JobStatus:
+            assert status.is_terminal is (status in terminais)
+
+    def test_status_ativos_sao_o_complemento(self) -> None:
+        for status in JobStatus:
+            assert status.is_active is (not status.is_terminal)
+
+    def test_todo_status_tem_transicoes_declaradas(self) -> None:
+        assert set(ALLOWED_TRANSITIONS) == set(JobStatus)
+
+    def test_terminal_nao_transiciona(self) -> None:
+        for status in JobStatus:
+            if status.is_terminal:
+                assert ALLOWED_TRANSITIONS[status] == frozenset()
+
+    def test_fluxo_feliz_completo(self) -> None:
+        """CA-006.1 — pending -> discovering -> selecting -> crawling -> analyzing -> completed."""
+        fluxo = [
+            JobStatus.PENDING,
+            JobStatus.DISCOVERING,
+            JobStatus.SELECTING,
+            JobStatus.CRAWLING,
+            JobStatus.ANALYZING,
+            JobStatus.COMPLETED,
+        ]
+        for origem, destino in zip(fluxo[:-1], fluxo[1:], strict=True):
+            assert origem.can_transition_to(destino), f"{origem} -> {destino}"
+
+    def test_qualquer_status_ativo_pode_ser_cancelado(self) -> None:
+        """CA-013.1 — cancelamento vale para todo status nao terminal."""
+        for status in JobStatus:
+            if status.is_active:
+                assert status.can_transition_to(JobStatus.CANCELLED)
+
+    def test_qualquer_status_ativo_pode_falhar(self) -> None:
+        for status in JobStatus:
+            if status.is_active:
+                assert status.can_transition_to(JobStatus.FAILED)
+
+    def test_limite_de_dominio_entra_antes_do_crawl(self) -> None:
+        """CA-012.1 — job excedente espera em queued_domain_limit."""
+        assert JobStatus.SELECTING.can_transition_to(JobStatus.QUEUED_DOMAIN_LIMIT)
+        assert JobStatus.QUEUED_DOMAIN_LIMIT.can_transition_to(JobStatus.CRAWLING)
+        assert JobStatus.QUEUED_DOMAIN_LIMIT.can_transition_to(JobStatus.PENDING)
+
+    def test_transicoes_invalidas(self) -> None:
+        assert not JobStatus.PENDING.can_transition_to(JobStatus.COMPLETED)
+        assert not JobStatus.PENDING.can_transition_to(JobStatus.ANALYZING)
+        assert not JobStatus.COMPLETED.can_transition_to(JobStatus.CRAWLING)
+        assert not JobStatus.CANCELLED.can_transition_to(JobStatus.PENDING)
+
+    def test_nao_transiciona_para_si_mesmo(self) -> None:
+        for status in JobStatus:
+            assert not status.can_transition_to(status)
+
+
+class TestJobTransicao:
+    def test_transicao_valida_retorna_nova_instancia(self) -> None:
+        job = _job()
+        novo = job.transition_to(JobStatus.DISCOVERING, now=NOW)
+
+        assert novo.status is JobStatus.DISCOVERING
+        assert novo.updated_at == NOW
+        assert job.status is JobStatus.PENDING, "entidade original e imutavel"
+
+    def test_transicao_invalida_levanta_erro_de_dominio(self) -> None:
+        with pytest.raises(InvalidStatusTransition) as exc:
+            _job().transition_to(JobStatus.COMPLETED, now=NOW)
+
+        assert "pending" in str(exc.value)
+        assert "completed" in str(exc.value)
+
+    def test_conclusao_preenche_finished_at(self) -> None:
+        job = _job(JobStatus.ANALYZING).transition_to(JobStatus.COMPLETED, now=NOW)
+        assert job.finished_at == NOW
+
+    def test_falha_registra_mensagem_de_erro(self) -> None:
+        job = _job(JobStatus.CRAWLING).transition_to(
+            JobStatus.FAILED, now=NOW, error_message="boom"
+        )
+        assert job.status is JobStatus.FAILED
+        assert job.error_message == "boom"
+        assert job.finished_at == NOW
+
+    def test_conclusao_com_aviso_nao_e_falha(self) -> None:
+        """CA-003.2 — sitemap invalido conclui com aviso, nao com erro."""
+        job = _job(JobStatus.ANALYZING).transition_to(
+            JobStatus.COMPLETED, now=NOW, warning_message="sitemap invalido"
+        )
+        assert job.status is JobStatus.COMPLETED
+        assert job.warning_message == "sitemap invalido"
+        assert job.error_message is None
+
+    def test_cancelamento_registra_cancelled_at(self) -> None:
+        job = _job(JobStatus.ANALYZING).transition_to(JobStatus.CANCELLED, now=NOW)
+        assert job.cancelled_at == NOW
+        assert job.finished_at == NOW
+
+
+class TestJobProgresso:
+    @pytest.mark.parametrize(
+        ("total", "processadas", "esperado"),
+        [(0, 0, 0), (10, 0, 0), (10, 5, 50), (10, 10, 100), (3, 1, 33)],
+    )
+    def test_percentual(self, total: int, processadas: int, esperado: int) -> None:
+        job = Job(
+            id="j",
+            url="https://exemplo.com",
+            total_pages=total,
+            processed_pages=processadas,
+        )
+        assert job.progress_percent == esperado
+
+    def test_percentual_nao_passa_de_100(self) -> None:
+        job = Job(id="j", url="https://e.com", total_pages=5, processed_pages=9)
+        assert job.progress_percent == 100

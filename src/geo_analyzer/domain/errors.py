@@ -1,0 +1,35 @@
+"""Erros de dominio.
+
+Hierarquia unica para que as camadas externas possam capturar `DomainError` sem
+conhecer o detalhe de cada regra.
+"""
+
+from __future__ import annotations
+
+
+class DomainError(Exception):
+    """Base de todo erro de regra de negocio."""
+
+
+class InvalidStatusTransition(DomainError):
+    """Transicao de status de job que o fluxo nao permite."""
+
+
+class UrlPolicyError(DomainError):
+    """URL rejeitada pela politica de entrada."""
+
+
+class MalformedUrl(UrlPolicyError):
+    """URL sintaticamente invalida ou sem host."""
+
+
+class UnsupportedScheme(UrlPolicyError):
+    """Esquema diferente de http/https."""
+
+
+class BlockedHost(UrlPolicyError):
+    """Host que resolve para endereco privado, loopback ou reservado."""
+
+
+class UnknownWeightProfile(DomainError, ValueError):
+    """Perfil de pesos inexistente."""
