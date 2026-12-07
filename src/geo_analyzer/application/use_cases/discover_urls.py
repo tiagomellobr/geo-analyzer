@@ -139,5 +139,17 @@ def _split_by_host(
 
 
 def _same_site(host: str, site_host: str) -> bool:
-    site = site_host.lower()
-    return bool(host) and (host == site or host.endswith("." + site))
+    """`host` pertence ao site informado?
+
+    `www.` nao define um site: `www.exemplo.com` e `exemplo.com` sao o mesmo dono, e
+    e comum o usuario digitar um enquanto o sitemap lista o outro. Por isso a
+    raiz e o host sem `www.`, e vale ela ou qualquer subdominio dela. O corte e
+    no ponto: `evilexemplo.com` e `exemplo.com.evil.net` continuam fora.
+    """
+    root = _without_www(site_host.lower())
+    host = host.lower()
+    return bool(host) and (host == root or host.endswith("." + root))
+
+
+def _without_www(host: str) -> str:
+    return host[4:] if host.startswith("www.") and host.count(".") >= 2 else host

@@ -81,6 +81,7 @@ Core da aplicação: o usuário informa uma URL, o sistema descobre páginas via
 - A validação ocorre **após resolução DNS** do host informado (previne rebinding trivial), tanto em `POST /analyze` quanto novamente na descoberta de URLs, que é quem vê as URLs do sitemap
 - Host que não resolve é tratado como bloqueado: falha de DNS nunca libera a requisição
 - URLs que o sitemap traz de **outro host** não são baixadas: vão para `skipped` com motivo `off_site`. Sitemap é conteúdo de terceiro e não pode virar vetor de SSRF nem de crawl alheio
+- "Mesmo site" = o host informado sem `www.` e qualquer subdomínio dele: informar `www.exemplo.com` aceita `exemplo.com`, `www.exemplo.com` e `blog.exemplo.com`; o corte é no ponto (`evilexemplo.com` e `exemplo.com.evil.net` ficam fora). Regressão real: um site informado com `www.` e sitemap no domínio sem `www.` marcava todas as URLs como `off_site`
 - `ALLOW_PRIVATE_HOSTS=true` no `.env` desativa a checagem, para quem analisa uma intranet ou um site em desenvolvimento local
 - Esquemas aceitos: apenas `http` e `https`
 

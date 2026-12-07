@@ -344,6 +344,11 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 > 2 linhas em `job_skipped_urls` (no PostgreSQL), seção "URLs ignoradas na descoberta (2)" no
 > dashboard e `skipped_urls` no export JSON.
 >
+> **Correção pós-fase (2026-12-07):** `_same_site` tratava `www.exemplo.com` e `exemplo.com` como
+> sites diferentes, então um sitemap no domínio sem `www.` virava todo `off_site` e o job analisava
+> 1 página. A raiz agora é o host sem `www.`; confirmado contra um site real (165 URLs, 0 ignoradas).
+> 451 testes passando.
+>
 > **Dois defeitos que a Fase 3 encontrou e corrigiu** — ambos faziam o crawler desrespeitar o
 > `robots.txt` justamente no caminho que o site proibiu:
 >

@@ -189,3 +189,41 @@ async def test_duplicatas_sao_removidas_preservando_a_ordem() -> None:
     ).execute(SITE)
 
     assert found.urls == ("https://site.com/a", "https://site.com/b")
+
+
+async def test_www_informado_aceita_sitemap_no_dominio_raiz() -> None:
+    """Regressao: usuario digita www., sitemap lista o dominio sem www.
+
+    Todas as URLs do sitemap viravam `off_site` e o job analisava 1 pagina so.
+    """
+    found = await _use_case(
+        DiscoveredUrls(urls=("https://exemplo.com/pt-br", "https://exemplo.com/lp/demo"))
+    ).execute("https://www.exemplo.com/")
+
+    assert found.urls == ("https://exemplo.com/pt-br", "https://exemplo.com/lp/demo")
+    assert found.skipped == ()
+
+
+async def test_www_informado_aceita_outros_subdominios_do_mesmo_site() -> None:
+    found = await _use_case(
+        DiscoveredUrls(urls=("https://blog.exemplo.com/post", "https://www.exemplo.com/a"))
+    ).execute("https://www.exemplo.com/")
+
+    assert found.urls == ("https://blog.exemplo.com/post", "https://www.exemplo.com/a")
+
+
+async def test_dominio_raiz_informado_aceita_sitemap_com_www() -> None:
+    found = await _use_case(DiscoveredUrls(urls=("https://www.site.com/a",))).execute(SITE)
+
+    assert found.urls == ("https://www.site.com/a",)
+
+
+async def test_dominio_que_so_termina_igual_continua_fora() -> None:
+    """`evilexemplo.com` nao e `exemplo.com`: o corte e no ponto, nao no sufixo."""
+    found = await _use_case(
+        DiscoveredUrls(urls=("https://evilexemplo.com/x", "https://exemplo.com.evil.net/y"))
+    ).execute("https://www.exemplo.com/")
+
+    assert found.urls == ("https://www.exemplo.com/",)
+    assert {reason for _, reason in found.skipped} == {"off_site"}
+    assert len(found.skipped) == 2
