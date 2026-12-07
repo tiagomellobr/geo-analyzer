@@ -261,38 +261,43 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 - [x] **T-002.5** Implementar fallback heurístico
   - Os 4 critérios subjetivos usam LLM quando disponível e a implementação heurística quando não
+  - Avisos de IA são agregados por job, não por página: `_LlmTally` conta páginas afetadas e reúne os critérios em uma linha
   - _Critério:_ CA-002.2 — sem `OPENROUTER_API_KEY`, job conclui `completed` e a UI exibe o aviso
 
 - [x] **T-002.6** Implementar verificação de modelo na subida
   - `GET /api/v1/models` no lifespan quando há chave; log do resultado; app não aborta em falha
+  - Modelo indisponível **desliga a IA** (`llm_disabled_warning` no `AnalysisRunner`): modo heurístico de verdade, como a CA-002.3 exige, em vez de 4 chamadas fadadas ao erro por página
   - _Critério:_ CA-002.3 — chave inválida gera log `warning` e o app sobe
 
-> **Fase 2 — 5 de 6 concluídas** — verificado em 2026-12-07 neste ambiente:
-> 271 testes passando (196 → 271; 75 novos), `ruff` e `mypy --strict` limpos em 55 arquivos,
-> `alembic upgrade head` + `downgrade base` + `upgrade head` + `alembic check` sem drift.
-> Todo o tráfego de LLM dos testes passa por `respx`: nenhum teste toca a rede, nenhum dorme
-> (o `sleep` do gateway é injetado e só registra os atrasos pedidos).
+> **Fase 2 concluída** — verificado em 2026-12-07 neste ambiente, **depois** da Fase 1:
+> 414 testes passando (398 → 414), `ruff` e `mypy --strict` limpos em 72 arquivos,
+> `alembic check` sem drift, cadeia linear com head único (`0002_llm_cache` → `0001_initial`).
+> Todo o tráfego de LLM dos testes passa por `respx`: nenhum teste toca a rede, nenhum dorme.
 >
-> **Decisão de ordenação da migração.** `0002_llm_cache` é a primeira revisão aplicável do
-> projeto, porque a Fase 2 saiu antes de T-001.10 (`0001_initial`). A tabela `llm_cache` não
-> tem FK para `jobs` nem `pages` — a chave é `(url_hash, criterion, model, prompt_hash)` —,
-> então não há dependência real de schema. Quando `0001_initial` for criada, ela deve declarar
-> `down_revision = "0002_llm_cache"` para manter a cadeia linear (head único).
+> **Verificado também contra a API real** (`deepseek/deepseek-v4.1-flash-1017`) e contra um site
+> servido em `127.0.0.1`, de ponta a ponta pela rota `POST /analyze`:
+> job de 3 páginas conclui `completed` 3/3 **sem aviso** em ~19s, com os 4 critérios subjetivos
+> vindos do LLM (12 linhas em `llm_cache`); segundo job no mesmo site conclui em **2s com zero
+> chamadas novas** e scores idênticos; os scores discriminam (artigo 79 🟡, home 19,7 🔴,
+> página com keyword stuffing 2,8 🔴). Injeção de prompt: 3 ataques (ordem direta, turno
+> `system:` forjado, score 999 em XML) não mudaram formato nem faixa.
 >
-> **T-002.5 fechou com a Fase 1.** O fallback é a regra do `EvaluatePageUseCase`: sem chave os
-> 13 critérios usam a heurística; com chave, cada um dos 4 subjetivos que falhe mantém o valor
-> heurístico e gera aviso. O que faltava dependia de camadas então abertas e já existe: o
-> `RunAnalysisUseCase` (T-001.9) agrega o aviso em `jobs.warning_message` e conclui `completed`,
-> e o dashboard (T-001.15) o exibe. O texto exato da CA-002.2 vive em
-> `application/use_cases/evaluate_page.py::AI_DISABLED_WARNING` — a UI não reescreve a string.
-> Verificado em `tests/integration/test_end_to_end.py`, que exige `OPENROUTER_API_KEY` no HTML
-> do dashboard quando a chave não está configurada.
+> **Dois defeitos que só a Fase 1 tornou visíveis, corrigidos aqui.** Enquanto nada consumia o
+> gateway, ambos eram inertes; com job rodando, passaram a ter custo:
 >
-> Entregue além do escopo nominal das tasks, porque a fase não fecha sem:
-> `infrastructure/llm/parsing.py` (o parser tolerante exigido pela CA-002.1 quando o modelo não
-> suporta `response_format`), `infrastructure/llm/factory.py` (monta OpenRouter + cache em um só
-> lugar), `infrastructure/db/models.py` (primeiro DBO do projeto) e a porta
-> `LlmGateway.summarize_page` alargada de `dict` para `Mapping` (`dict` continua aceito).
+> 1. **`model_check` era computado e ignorado.** O gateway ia para o runner de qualquer forma,
+>    então modelo inválido custava 4 chamadas fadadas ao erro por página, e a CA-002.3 pede
+>    "modo heurístico". Agora `available is False` desliga a IA e o aviso explica o modelo, não
+>    a chave — "configure OPENROUTER_API_KEY" seria mentira ali. Medido: job em **1s, zero
+>    chamadas, zero linhas de cache**, contra 12 chamadas condenadas antes.
+>    Falha de rede na verificação (`available is None`) **não** desliga: vale tentar.
+> 2. **Só os avisos da primeira página sobreviviam** (`llm_warnings or evaluation.warnings`).
+>    Se a página 1 ia bem e as 49 seguintes caíam em timeout, o job concluía sem aviso e o
+>    usuário lia score heurístico como se fosse da IA. `_LlmTally` agrega: conta páginas
+>    afetadas e reúne os critérios em uma linha, em vez de 4×N linhas de texto livre.
+>
+> Para isso, `PageEvaluation` ganhou `llm_disabled` e `llm_fallback_criteria`: quem agrega
+> precisa saber **o que** falhou, não só que algo falhou.
 
 ---
 

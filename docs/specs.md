@@ -59,7 +59,7 @@ Cada spec contém:
 
 ### SPEC-001 — Crawler, Heurísticas GEO e Dashboard MVP
 
-**Status:** in-progress
+**Status:** done
 **Fase:** 1 — MVP Funcional
 
 #### Contexto
@@ -199,7 +199,7 @@ geo_score = soma_ponderada × (1 − 0.09 × severidade_stuffing)
 
 ### SPEC-002 — Análise Semântica via LLM (OpenRouter)
 
-**Status:** in-progress
+**Status:** done
 **Fase:** 2 — Análise Semântica via OpenRouter
 
 #### Contexto

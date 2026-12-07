@@ -52,6 +52,16 @@ class PageEvaluation:
 
     warnings: tuple[str, ...] = field(default=())
 
+    llm_disabled: bool = False
+    """IA desligada para o job inteiro (sem chave ou modelo inutilizavel)."""
+
+    llm_fallback_criteria: tuple[CriterionName, ...] = field(default=())
+    """Criterios que tentaram o LLM e cairam na heuristica nesta pagina.
+
+    Quem agrega varias paginas precisa saber *o que* falhou, nao so que algo
+    falhou: um job de 50 paginas nao pode virar 200 avisos de texto livre.
+    """
+
     @property
     def llm_used(self) -> bool:
         return bool(self.llm_criteria)
@@ -66,19 +76,35 @@ class EvaluatePageUseCase:
         *,
         profile: str = DEFAULT_PROFILE,
         llm_criteria: Sequence[CriterionName] = SUBJECTIVE_CRITERIA,
+        disabled_warning: str = AI_DISABLED_WARNING,
     ) -> None:
         self._llm = llm
         self._profile = profile
         self._llm_criteria = tuple(llm_criteria)
+        self._disabled_warning = disabled_warning
+        """Motivo exibido quando nao ha IA. Chave ausente e o caso default
+        (CA-002.2); modelo indisponivel traz o detalhe da verificacao de subida
+        (CA-002.3), porque "configure OPENROUTER_API_KEY" seria mentira ali."""
 
     async def execute(self, content: PageContent, *, profile: str | None = None) -> PageEvaluation:
         results: dict[CriterionName, CriterionResult] = evaluate_all(content)
 
         if self._llm is None or not self._llm.enabled:
-            return self._finish(results, profile=profile, warnings=(AI_DISABLED_WARNING,))
+            return self._finish(
+                results,
+                profile=profile,
+                warnings=(self._disabled_warning,),
+                llm_disabled=True,
+            )
 
         evaluated, warnings = await self._apply_llm(content, results)
-        return self._finish(results, profile=profile, warnings=warnings, llm_criteria=evaluated)
+        return self._finish(
+            results,
+            profile=profile,
+            warnings=warnings,
+            llm_criteria=evaluated,
+            llm_fallback_criteria=tuple(c for c in self._llm_criteria if c not in evaluated),
+        )
 
     # ------------------------------------------------------------- internals
 
@@ -139,12 +165,16 @@ class EvaluatePageUseCase:
         profile: str | None,
         warnings: Sequence[str],
         llm_criteria: Sequence[CriterionName] = (),
+        llm_disabled: bool = False,
+        llm_fallback_criteria: Sequence[CriterionName] = (),
     ) -> PageEvaluation:
         return PageEvaluation(
             results=dict(results),
             score=calculate_geo_score(results, profile or self._profile),
             llm_criteria=tuple(llm_criteria),
             warnings=tuple(warnings),
+            llm_disabled=llm_disabled,
+            llm_fallback_criteria=tuple(llm_fallback_criteria),
         )
 
 

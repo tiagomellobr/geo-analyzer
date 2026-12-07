@@ -55,14 +55,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     http_gateway, llm_gateway = build_llm_gateway(settings, session_factory=session_factory)
     app.state.llm_gateway = llm_gateway
-    app.state.model_check = await _check_model(http_gateway)
+    model_check = await _check_model(http_gateway)
+    app.state.model_check = model_check
 
     jobs = SqlJobRepository(session_factory)
     pages = SqlPageRepository(session_factory)
     app.state.job_repository = jobs
     app.state.page_repository = pages
+    # CA-002.3: modelo inutilizavel significa modo heuristico de verdade. Deixar
+    # o gateway ligado custaria 4 chamadas fadadas ao erro por pagina analisada.
     app.state.analysis_runner = AnalysisRunner(
-        settings=settings, jobs=jobs, pages=pages, llm=llm_gateway
+        settings=settings,
+        jobs=jobs,
+        pages=pages,
+        llm=llm_gateway,
+        llm_disabled_warning=_llm_disabled_warning(model_check),
     )
     app.state.host_resolver = SystemHostResolver()
 
@@ -71,6 +78,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         await http_gateway.aclose()
         await engine.dispose()
+
+
+def _llm_disabled_warning(check: ModelCheck) -> str | None:
+    """Motivo para desligar a IA, ou None quando vale tentar usa-la.
+
+    Chave ausente nao entra aqui: nesse caso o proprio gateway se declara
+    desabilitado e o aviso padrao da CA-002.2 ja e o correto.
+    """
+    if check.checked and check.available is False:
+        return f"Análise de IA desabilitada: {check.detail}"
+    return None
 
 
 async def _check_model(http_gateway: OpenRouterGateway) -> ModelCheck:

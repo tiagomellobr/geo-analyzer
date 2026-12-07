@@ -10,10 +10,14 @@ from __future__ import annotations
 import pytest
 
 from geo_analyzer.application.errors import JobNotFound
-from geo_analyzer.application.use_cases.evaluate_page import EvaluatePageUseCase
+from geo_analyzer.application.use_cases.evaluate_page import (
+    SUBJECTIVE_CRITERIA,
+    EvaluatePageUseCase,
+)
 from geo_analyzer.application.use_cases.run_analysis import RunAnalysisUseCase
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
+from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable
 from geo_analyzer.settings import Settings
 from tests.builders import page_content
 from tests.doubles import (
@@ -63,6 +67,7 @@ def _use_case(
     fetched: dict[str, FetchedPage],
     discovered: DiscoveredUrls | Exception | None = None,
     settings: Settings | None = None,
+    evaluate: EvaluatePageUseCase | None = None,
 ) -> tuple[RunAnalysisUseCase, StubFetcher]:
     fetcher = StubFetcher(fetched)
     config = settings or _settings()
@@ -81,7 +86,7 @@ def _use_case(
         jobs=jobs,
         pages=pages,
         fetcher=fetcher,
-        evaluate=EvaluatePageUseCase(),
+        evaluate=evaluate or EvaluatePageUseCase(),
         settings=config,
         discover=discover,
     )
@@ -354,3 +359,123 @@ async def test_sem_llm_o_job_conclui_com_aviso_de_ia_desabilitada() -> None:
 
     assert job.status is JobStatus.COMPLETED
     assert "OPENROUTER_API_KEY" in (job.warning_message or "")
+
+
+class _FlakyLlm:
+    """LLM que falha nas URLs indicadas e responde nas demais.
+
+    Existe para cobrir o caso que a agregacao por primeira pagina escondia: a
+    pagina 1 vai bem e as seguintes caem.
+    """
+
+    def __init__(self, *, failing_urls: frozenset[str]) -> None:
+        self._failing = failing_urls
+
+    @property
+    def enabled(self) -> bool:
+        return True
+
+    async def evaluate_criterion(
+        self, *, criterion: object, page_url: str, content_excerpt: str
+    ) -> LlmEvaluation:
+        if page_url in self._failing:
+            raise LlmUnavailable("timeout de 30s na chamada ao LLM")
+        return LlmEvaluation(score=88.0, recommendation="mantenha o ritmo")
+
+    async def summarize_page(self, *, page_url: str, title: str | None, scores: object) -> str:
+        return "resumo"
+
+
+async def test_falha_de_ia_em_pagina_posterior_nao_se_perde() -> None:
+    """CA-002.6: a 1a pagina ir bem nao pode apagar o aviso das seguintes."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A), URL_B: _ok(URL_B)},
+        discovered=DiscoveredUrls(urls=(URL_A, URL_B)),
+        evaluate=EvaluatePageUseCase(_FlakyLlm(failing_urls=frozenset({URL_B}))),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.status is JobStatus.COMPLETED
+    aviso = job.warning_message or ""
+    assert "IA indisponivel em 1 pagina(s)" in aviso
+    assert "fluency_optimization" in aviso
+
+
+async def test_avisos_de_ia_viram_uma_linha_so() -> None:
+    """Um job de N paginas nao pode virar 4xN avisos de texto livre."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    urls = (URL_A, URL_B, URL_C)
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={url: _ok(url) for url in urls},
+        discovered=DiscoveredUrls(urls=urls),
+        evaluate=EvaluatePageUseCase(_FlakyLlm(failing_urls=frozenset(urls))),
+    )
+
+    job = await use_case.execute("j1")
+
+    aviso = job.warning_message or ""
+    assert aviso.count("IA indisponivel") == 1
+    assert "em 3 pagina(s)" in aviso
+    # os 4 criterios subjetivos, nomeados uma vez cada
+    for criterion in SUBJECTIVE_CRITERIA:
+        assert aviso.count(criterion.value) == 1
+
+
+async def test_ia_integralmente_disponivel_nao_gera_aviso() -> None:
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A)},
+        discovered=DiscoveredUrls(urls=(URL_A,)),
+        evaluate=EvaluatePageUseCase(_FlakyLlm(failing_urls=frozenset())),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.warning_message is None
+
+
+async def test_aviso_de_ia_desabilitada_aparece_uma_vez_em_varias_paginas() -> None:
+    """CA-002.2: o texto e constante; repeti-lo por pagina seria ruido."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    urls = (URL_A, URL_B, URL_C)
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={url: _ok(url) for url in urls},
+        discovered=DiscoveredUrls(urls=urls),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert (job.warning_message or "").count("OPENROUTER_API_KEY") == 1
+
+
+async def test_motivo_customizado_de_ia_fora_chega_ao_job() -> None:
+    """CA-002.3: modelo indisponivel explica o modelo, nao a chave."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    motivo = "Análise de IA desabilitada: modelo x/y nao esta disponivel"
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A)},
+        discovered=DiscoveredUrls(urls=(URL_A,)),
+        evaluate=EvaluatePageUseCase(None, disabled_warning=motivo),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.warning_message == motivo
+    assert "OPENROUTER_API_KEY" not in (job.warning_message or "")

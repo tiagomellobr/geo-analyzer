@@ -20,11 +20,17 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from geo_analyzer.application.errors import JobNotFound
 from geo_analyzer.application.use_cases.discover_urls import DiscoverUrlsUseCase
-from geo_analyzer.application.use_cases.evaluate_page import EvaluatePageUseCase
+from geo_analyzer.application.use_cases.evaluate_page import (
+    AI_DISABLED_WARNING,
+    EvaluatePageUseCase,
+    PageEvaluation,
+)
+from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
 from geo_analyzer.domain.ports.fetcher import FetchedPage, HtmlFetcher
@@ -37,6 +43,42 @@ ALL_PAGES_FAILED_WARNING = (
     "Nenhuma pagina pudo ser analisada: todas as tentativas de download falharam."
 )
 NO_URLS_WARNING = "Nenhuma URL para analisar."
+
+
+@dataclass(slots=True)
+class _LlmTally:
+    """Acumula, ao longo do job, o que a IA deixou de avaliar.
+
+    Guardar o aviso da primeira pagina nao serve: se a pagina 1 e avaliada pelo
+    LLM e as 49 seguintes caem em timeout, o job concluiria sem aviso nenhum e o
+    usuario leria scores heuristicos como se fossem da IA. Por outro lado, um
+    aviso por pagina e por criterio daria 200 linhas em um job de 50 paginas.
+    Entao: contamos paginas afetadas e reunimos os criterios, uma linha so.
+    """
+
+    disabled_warning: str | None = None
+    pages: int = 0
+    criteria: set[CriterionName] = field(default_factory=set)
+
+    def observe(self, evaluation: PageEvaluation) -> None:
+        if evaluation.llm_disabled:
+            self.disabled_warning = (
+                evaluation.warnings[0] if evaluation.warnings else AI_DISABLED_WARNING
+            )
+            return
+        if evaluation.llm_fallback_criteria:
+            self.pages += 1
+            self.criteria.update(evaluation.llm_fallback_criteria)
+
+    @property
+    def warning(self) -> str | None:
+        """Uma linha, ou nada. IA desligada tem precedencia: explica tudo."""
+        if self.disabled_warning:
+            return self.disabled_warning
+        if not self.pages:
+            return None
+        nomes = ", ".join(sorted(criterion.value for criterion in self.criteria))
+        return f"IA indisponivel em {self.pages} pagina(s): {nomes} avaliado(s) por heuristica."
 
 
 class RunAnalysisUseCase:
@@ -107,30 +149,30 @@ class RunAnalysisUseCase:
         job = await self._advance(job, JobStatus.CRAWLING)
         job = await self._advance(job, JobStatus.ANALYZING)
 
-        analyzed, failed, llm_warnings = await self._process(job, selected)
+        analyzed, failed, tally = await self._process(job, selected)
 
         current = await self._jobs.get(job.id) or job
         if current.status is JobStatus.CANCELLED:
             return current
 
         final_warning = _final_warning(
-            warning, analyzed=analyzed, failed=failed, llm_warnings=llm_warnings
+            warning, analyzed=analyzed, failed=failed, llm_warning=tally.warning
         )
         return await self._jobs.save(
             current.transition_to(JobStatus.COMPLETED, now=_now(), warning_message=final_warning)
         )
 
-    async def _process(self, job: Job, urls: Sequence[str]) -> tuple[int, int, tuple[str, ...]]:
-        """Baixa e avalia cada URL. Devolve (analisadas, falhas, avisos de LLM)."""
+    async def _process(self, job: Job, urls: Sequence[str]) -> tuple[int, int, _LlmTally]:
+        """Baixa e avalia cada URL. Devolve (analisadas, falhas, balanco da IA)."""
         analyzed = 0
         failed = 0
-        llm_warnings: tuple[str, ...] = ()
+        tally = _LlmTally()
 
         for url in urls:
             current = await self._jobs.get(job.id) or job
             if current.status is JobStatus.CANCELLED:
                 logger.info("job %s cancelado: interrompendo em %s", job.id, url)
-                return analyzed, failed, llm_warnings
+                return analyzed, failed, tally
 
             if await self._pages.exists(job.id, url):
                 analyzed += 1
@@ -145,7 +187,7 @@ class RunAnalysisUseCase:
                 evaluation = await self._evaluate.execute(
                     fetched.content, profile=job.weight_profile
                 )
-                llm_warnings = llm_warnings or evaluation.warnings
+                tally.observe(evaluation)
                 await self._pages.add(
                     Page(
                         id=str(uuid.uuid4()),
@@ -163,7 +205,7 @@ class RunAnalysisUseCase:
             current = await self._jobs.get(job.id) or job
             await self._jobs.save(_with_progress(current, processed=analyzed + failed))
 
-        return analyzed, failed, llm_warnings
+        return analyzed, failed, tally
 
     async def _advance(self, job: Job, status: JobStatus) -> Job:
         return await self._jobs.save(job.transition_to(status, now=_now()))
@@ -195,13 +237,14 @@ def _final_warning(
     *,
     analyzed: int,
     failed: int,
-    llm_warnings: Sequence[str],
+    llm_warning: str | None,
 ) -> str | None:
     """Junta os avisos do job, do mais importante para o menos."""
     parts = [discovery_warning] if discovery_warning else []
     if analyzed == 0 and failed:
         parts.append(ALL_PAGES_FAILED_WARNING)
-    parts.extend(llm_warnings)
+    if llm_warning:
+        parts.append(llm_warning)
     return " ".join(parts) if parts else None
 
 

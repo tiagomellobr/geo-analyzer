@@ -167,3 +167,48 @@ async def test_score_do_llm_entra_no_geo_score() -> None:
     com_alto = await EvaluatePageUseCase(alto).execute(content())  # type: ignore[arg-type]
 
     assert com_alto.score.value > com_baixo.score.value
+
+
+async def test_fallback_criteria_nomeia_o_que_caiu() -> None:
+    """Quem agrega paginas precisa do que falhou, nao de texto livre."""
+    falha = CriterionName.AUTHORITATIVE_TONE
+    llm = FakeLlm(failing=frozenset({falha}))
+
+    evaluation = await EvaluatePageUseCase(llm).execute(content())  # type: ignore[arg-type]
+
+    assert evaluation.llm_fallback_criteria == (falha,)
+    assert evaluation.llm_disabled is False
+
+
+async def test_sem_falha_nao_ha_fallback_criteria() -> None:
+    evaluation = await EvaluatePageUseCase(FakeLlm()).execute(content())  # type: ignore[arg-type]
+
+    assert evaluation.llm_fallback_criteria == ()
+
+
+async def test_todos_falhando_listam_os_quatro() -> None:
+    llm = FakeLlm(failing=frozenset(SUBJECTIVE_CRITERIA))
+
+    evaluation = await EvaluatePageUseCase(llm).execute(content())  # type: ignore[arg-type]
+
+    assert sorted(evaluation.llm_fallback_criteria) == sorted(SUBJECTIVE_CRITERIA)
+    assert evaluation.llm_disabled is False  # a IA existe; ela so nao respondeu
+
+
+async def test_ia_ausente_marca_llm_disabled() -> None:
+    evaluation = await EvaluatePageUseCase().execute(content())  # type: ignore[arg-type]
+
+    assert evaluation.llm_disabled is True
+    assert evaluation.llm_fallback_criteria == ()
+
+
+async def test_motivo_customizado_substitui_o_texto_da_chave() -> None:
+    """CA-002.3: modelo indisponivel nao deve pedir para configurar a chave."""
+    motivo = "Análise de IA desabilitada: modelo x/y nao esta disponivel"
+
+    evaluation = await EvaluatePageUseCase(None, disabled_warning=motivo).execute(
+        content()  # type: ignore[arg-type]
+    )
+
+    assert evaluation.warnings == (motivo,)
+    assert evaluation.llm_disabled is True

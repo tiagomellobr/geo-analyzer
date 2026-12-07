@@ -337,7 +337,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-07):** Fases 0, 1 e 2 concluídas; as 12 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-07):** Fases 0, 1 e 2 concluídas (35/145 tasks); as 13 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
 **Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Job executado em `BackgroundTasks` (a fila é a Fase 11)
@@ -345,7 +345,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-001](specs.md#spec-001--crawler-heurísticas-geo-e-dashboard-mvp)
 
 ### Fase 2 — Análise Semântica via OpenRouter
-**Status:** `concluída` — gateway, prompts, cache, retry, verificação de modelo e fallback heurístico; o aviso de IA desabilitada aparece no dashboard da Fase 1
+**Status:** `concluída` ✔ — gateway, prompts, cache, retry, verificação de modelo e fallback heurístico; o aviso de IA desabilitada aparece no dashboard da Fase 1. Verificada contra a API real e de ponta a ponta pela rota `POST /analyze`
 **Nota de schema:** a migração `0002_llm_cache` é a primeira revisão aplicável do projeto, porque esta fase saiu antes da `0001_initial`. A tabela não tem FK para `jobs` nem `pages`, então não houve dependência real; a `0001_initial` declara `down_revision = "0002_llm_cache"`, mantendo head único.
 **Objetivo:** critérios subjetivos avaliados por LLM via OpenRouter, com cache, timeout e fallback heurístico.
 **Specs:** [SPEC-002](specs.md#spec-002--análise-semântica-via-llm-openrouter)
@@ -437,7 +437,7 @@ cp .env.example .env
 docker compose up -d            # migrações rodam no entrypoint
 ```
 
-Sem `OPENROUTER_API_KEY` o app funciona: os critérios subjetivos caem no **fallback heurístico** e os resumos de IA ficam desabilitados.
+Sem `OPENROUTER_API_KEY` o app funciona: os critérios subjetivos caem no **fallback heurístico** e os resumos de IA ficam desabilitados. O mesmo vale quando a chave existe mas o `OPENROUTER_MODEL` não está disponível para ela: a verificação de subida desliga a IA e o job explica o motivo, em vez de tentar — e falhar — uma chamada por critério e por página.
 
 ---
 

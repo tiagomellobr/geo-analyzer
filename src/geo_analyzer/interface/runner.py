@@ -32,11 +32,15 @@ class AnalysisRunner:
         jobs: JobRepository,
         pages: PageRepository,
         llm: LlmGateway | None = None,
+        llm_disabled_warning: str | None = None,
     ) -> None:
         self._settings = settings
         self._jobs = jobs
         self._pages = pages
         self._llm = llm
+        self._llm_disabled_warning = llm_disabled_warning
+        """Motivo da IA estar fora, quando ela esta fora por algo diferente de
+        chave ausente (modelo indisponivel, CA-002.3)."""
 
     async def run(self, job_id: str) -> None:
         """Executa o job inteiro. Nao levanta: o estado final fica no proprio job."""
@@ -47,7 +51,7 @@ class AnalysisRunner:
                 jobs=self._jobs,
                 pages=self._pages,
                 fetcher=fetcher,
-                evaluate=EvaluatePageUseCase(self._llm, profile=self._settings.WEIGHT_PROFILE),
+                evaluate=self._build_evaluate(),
                 settings=self._settings,
                 discover=DiscoverUrlsUseCase(
                     sitemap=sitemap,
@@ -61,3 +65,12 @@ class AnalysisRunner:
         finally:
             await fetcher.aclose()
             await sitemap.aclose()
+
+    def _build_evaluate(self) -> EvaluatePageUseCase:
+        if self._llm_disabled_warning:
+            return EvaluatePageUseCase(
+                None,
+                profile=self._settings.WEIGHT_PROFILE,
+                disabled_warning=self._llm_disabled_warning,
+            )
+        return EvaluatePageUseCase(self._llm, profile=self._settings.WEIGHT_PROFILE)
