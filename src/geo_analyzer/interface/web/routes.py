@@ -159,7 +159,12 @@ async def dashboard(
     """CA-001.7. Contadores e top 5 vem da query, calculados antes do filtro."""
     job = await _require_job(jobs, job_id)
     view = build_dashboard(
-        job, await pages.list_for_job(job_id), badge_filter=filter, sort=sort, page=page
+        job,
+        await pages.list_for_job(job_id),
+        badge_filter=filter,
+        sort=sort,
+        page=page,
+        skipped=await jobs.list_skipped(job_id),
     )
     return templates.TemplateResponse(
         request,

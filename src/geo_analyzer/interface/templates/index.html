@@ -42,7 +42,15 @@
       <div class="min-w-0">
         <a class="font-medium underline" href="/jobs/{{ job.id }}">{{ job.url }}</a>
         <p class="text-xs text-slate-500">
-          {{ job.status.value }} &middot; {{ job.processed_pages }}/{{ job.total_pages }} páginas
+          {# CA-003.2: concluído com aviso não se confunde com falha, nem na lista. #}
+          {% if job.status.value == "failed" %}
+          <span class="font-medium text-rose-700" title="{{ job.error_message or 'A análise falhou.' }}">🔴 {{ job.status.value }}</span>
+          {% elif job.warning_message %}
+          <span class="font-medium text-amber-700" title="{{ job.warning_message }}">⚠️ {{ job.status.value }} com aviso</span>
+          {% else %}
+          {{ job.status.value }}
+          {% endif %}
+          &middot; {{ job.processed_pages }}/{{ job.total_pages }} páginas
           &middot; perfil {{ job.weight_profile }}
         </p>
       </div>

@@ -70,13 +70,14 @@ async def export_job(
 
     found = list(await pages.list_for_job(job_id))
     results = {page.id: await pages.results_for_page(page.id) for page in found}
+    skipped = await jobs.list_skipped(job_id)
 
     if format == "json":
-        body = build_json(job, found, results)
+        body = build_json(job, found, results, skipped)
         media_type = "application/json"
         suffix = "json"
     else:
-        body = build_csv(job, found, results)
+        body = build_csv(job, found, results, skipped)
         media_type = "text/csv; charset=utf-8"
         suffix = "csv"
 

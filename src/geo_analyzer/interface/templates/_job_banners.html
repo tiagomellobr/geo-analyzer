@@ -1,0 +1,21 @@
+{#
+  CA-003.2: aviso e falha nao sao a mesma coisa.
+
+  ⚠️ amarelo = job `completed` que teve um problema contornado (sitemap ausente,
+  URL bloqueada, IA fora). 🔴 vermelho = job `failed`, sem resultado. Os ids
+  `warning`/`error` sao os mesmos que o SSE da tela de progresso atualiza.
+#}
+{% set aviso = job.warning_message or "" %}
+{% set falha = job.error_message or ("A analise falhou." if job.status.value == "failed" else "") %}
+<div id="warning" role="status"
+     class="mt-4 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+     {% if not aviso %}hidden{% endif %}>
+  <span aria-hidden="true">⚠️</span>
+  <span><strong>Aviso:</strong> <span id="warning-text">{{ aviso }}</span></span>
+</div>
+<div id="error" role="alert"
+     class="mt-4 flex items-start gap-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-900"
+     {% if not falha %}hidden{% endif %}>
+  <span aria-hidden="true">🔴</span>
+  <span><strong>Falha:</strong> <span id="error-text">{{ falha }}</span></span>
+</div>

@@ -16,6 +16,7 @@ from geo_analyzer.application.use_cases.evaluate_page import (
 )
 from geo_analyzer.application.use_cases.run_analysis import RunAnalysisUseCase
 from geo_analyzer.domain.entities.job import Job, JobStatus
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
 from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable
 from geo_analyzer.settings import Settings
@@ -224,6 +225,67 @@ async def test_aviso_da_descoberta_fica_no_job() -> None:
     assert job.status is JobStatus.COMPLETED
     # o aviso de IA desabilitada se soma ao de sitemap; o do sitemap vem primeiro
     assert (job.warning_message or "").startswith("Sitemap nao encontrado")
+
+
+async def test_urls_ignoradas_entram_no_aviso_com_o_motivo() -> None:
+    """CA-003.3: o usuario precisa saber que URLs sairam e por que."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A)},
+        discovered=DiscoveredUrls(
+            urls=(URL_A,),
+            skipped=(
+                (URL_B, "robots_disallow"),
+                (URL_C, "robots_disallow"),
+                ("https://outro.com/x", "off_site"),
+            ),
+        ),
+    )
+
+    job = await use_case.execute("j1")
+    aviso = job.warning_message or ""
+
+    assert job.status is JobStatus.COMPLETED
+    assert await jobs.list_skipped("j1") == [
+        SkippedUrl(url=URL_B, reason=SkipReason.ROBOTS_DISALLOW),
+        SkippedUrl(url=URL_C, reason=SkipReason.ROBOTS_DISALLOW),
+        SkippedUrl(url="https://outro.com/x", reason=SkipReason.OFF_SITE),
+    ]
+    assert "3 URL(s) ignorada(s) na descoberta" in aviso
+    assert "robots_disallow (2)" in aviso
+    assert "off_site (1)" in aviso
+
+
+async def test_url_informada_bloqueada_conclui_sem_baixar_nada() -> None:
+    """CA-003.3: descoberta vazia por robots.txt conclui com aviso, nao com falha."""
+    jobs = InMemoryJobRepository()
+    pages = InMemoryPageRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, fetcher = _use_case(
+        jobs=jobs,
+        pages=pages,
+        fetched={},
+        discovered=DiscoveredUrls(
+            urls=(),
+            warning="URL informada bloqueada pelo robots.txt",
+            skipped=((SITE, "robots_disallow"),),
+        ),
+    )
+
+    job = await use_case.execute("j1")
+    aviso = job.warning_message or ""
+
+    assert job.status is JobStatus.COMPLETED
+    assert fetcher.requested == []
+    assert await pages.list_for_job("j1") == []
+    assert await jobs.list_skipped("j1") == [
+        SkippedUrl(url=SITE, reason=SkipReason.ROBOTS_DISALLOW)
+    ]
+    assert "robots.txt" in aviso
+    assert "robots_disallow (1)" in aviso
 
 
 async def test_falha_na_descoberta_reprova_o_job() -> None:
@@ -479,3 +541,32 @@ async def test_motivo_customizado_de_ia_fora_chega_ao_job() -> None:
 
     assert job.warning_message == motivo
     assert "OPENROUTER_API_KEY" not in (job.warning_message or "")
+
+
+async def test_job_reassumido_nao_duplica_ignoradas() -> None:
+    """CA-014.3: rodar a descoberta de novo nao repete a lista."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    descoberta = DiscoveredUrls(urls=(URL_A,), skipped=((URL_B, "robots_disallow"),))
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A)},
+        discovered=descoberta,
+    )
+    await use_case.execute("j1")
+    jobs.jobs["j1"] = Job(id="j1", url=SITE)  # volta a pending, como apos um restart
+
+    await use_case.execute("j1")
+
+    assert len(await jobs.list_skipped("j1")) == 1
+
+
+async def test_urls_informadas_nao_registram_ignoradas() -> None:
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    use_case, _ = _use_case(jobs=jobs, pages=InMemoryPageRepository(), fetched={URL_A: _ok(URL_A)})
+
+    await use_case.execute("j1", urls=[URL_A])
+
+    assert await jobs.list_skipped("j1") == []

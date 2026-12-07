@@ -12,6 +12,7 @@ from geo_analyzer.domain.criteria.score import PROXY_LABEL, SCORE_TYPE
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 
 JOB = Job(
     id="j1",
@@ -88,7 +89,14 @@ def test_csv_traz_o_rotulo_de_proxy() -> None:
 def test_json_segue_o_formato_da_ca_001_9() -> None:
     payload = json.loads(build_json(JOB, PAGINAS, RESULTADOS))
 
-    assert set(payload) == {"job", "pages", "score_type", "paper_metric", "score_disclaimer"}
+    assert set(payload) == {
+        "job",
+        "pages",
+        "score_type",
+        "paper_metric",
+        "score_disclaimer",
+        "skipped_urls",
+    }
     assert payload["job"]["id"] == "j1"
     assert payload["job"]["weight_profile"] == "factual"
     assert payload["pages"][0]["url"] == "https://site.com/a"
@@ -113,3 +121,34 @@ def test_json_preserva_evidencias_e_erro_de_pagina() -> None:
     assert segunda["geo_score"] is None
     assert segunda["fetch_error"] == "HTTP 500"
     assert segunda["criteria"] == {}
+
+
+IGNORADAS = (
+    SkippedUrl(url="https://site.com/privado", reason=SkipReason.ROBOTS_DISALLOW),
+    SkippedUrl(url="https://outro.com/x", reason=SkipReason.OFF_SITE),
+)
+
+
+def test_json_lista_urls_ignoradas_com_motivo() -> None:
+    """CA-003.3: a URL ignorada sai no export com o motivo."""
+    payload = json.loads(build_json(JOB, PAGINAS, RESULTADOS, IGNORADAS))
+
+    assert payload["skipped_urls"] == [
+        {"url": "https://site.com/privado", "reason": "robots_disallow"},
+        {"url": "https://outro.com/x", "reason": "off_site"},
+    ]
+
+
+def test_json_sem_ignoradas_traz_lista_vazia() -> None:
+    assert json.loads(build_json(JOB, PAGINAS, RESULTADOS))["skipped_urls"] == []
+
+
+def test_csv_lista_ignoradas_sem_quebrar_a_tabela() -> None:
+    """Ignoradas vao como comentario: a tabela continua com uma linha por pagina."""
+    conteudo = build_csv(JOB, PAGINAS, RESULTADOS, IGNORADAS)
+
+    assert "# skipped,robots_disallow,https://site.com/privado" in conteudo
+    assert "# skipped,off_site,https://outro.com/x" in conteudo
+    linhas = [linha for linha in conteudo.splitlines() if not linha.startswith("#")]
+    tabela = list(csv.reader(io.StringIO("\n".join(linhas))))
+    assert len(tabela) == 1 + len(PAGINAS)

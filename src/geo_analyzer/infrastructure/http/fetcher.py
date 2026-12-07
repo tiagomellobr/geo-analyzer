@@ -4,6 +4,7 @@ CA-001.3: ate `CRAWL_CONCURRENCY` paginas em paralelo, timeout por pagina,
 falha individual nao aborta o job.
 CA-003.1: retry para 429 (respeitando `Retry-After`, no maximo 30s), uma
 retentativa para 5xx transitorio e uma para erro de conexao.
+CA-003.4: `CRAWL_DELAY_MS` espaca as requisicoes **ao mesmo host**.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -45,12 +47,12 @@ class HttpxHtmlFetcher:
             headers={"User-Agent": settings.CRAWLER_USER_AGENT},
         )
         self._semaphore = asyncio.Semaphore(settings.CRAWL_CONCURRENCY)
+        self._throttle = _HostThrottle(settings.CRAWL_DELAY_MS)
 
     async def fetch(self, url: str) -> FetchedPage:
         """Baixa uma pagina. Nunca levanta: a falha vem no proprio resultado."""
         async with self._semaphore:
-            if self._settings.CRAWL_DELAY_MS:
-                await asyncio.sleep(self._settings.CRAWL_DELAY_MS / 1000)
+            await self._throttle.wait(url)
             return await self._fetch_with_retry(url)
 
     async def fetch_many(self, urls: Sequence[str]) -> Sequence[FetchedPage]:
@@ -122,6 +124,34 @@ class HttpxHtmlFetcher:
             )
 
         return FetchedPage(url=url, content=content, status_code=response.status_code)
+
+
+class _HostThrottle:
+    """Garante `delay_ms` entre duas requisicoes ao mesmo host (CA-003.4).
+
+    Dormir o atraso antes de cada requisicao nao bastaria: com
+    `CRAWL_CONCURRENCY` maior que 1, N corrotinas dormiriam em paralelo e
+    sairiam juntas, sem espacamento nenhum. Por isso o controle e por host e sob
+    lock: cada requisicao reserva o proximo horario livre daquele host.
+    """
+
+    def __init__(self, delay_ms: int) -> None:
+        self._delay = max(delay_ms, 0) / 1000
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._next_at: dict[str, float] = {}
+
+    async def wait(self, url: str) -> None:
+        if not self._delay:
+            return
+        host = (urlsplit(url).netloc or url).lower()
+        lock = self._locks.setdefault(host, asyncio.Lock())
+        async with lock:
+            agora = asyncio.get_running_loop().time()
+            liberado_em = self._next_at.get(host, agora)
+            if liberado_em > agora:
+                await asyncio.sleep(liberado_em - agora)
+                agora = liberado_em
+            self._next_at[host] = agora + self._delay
 
 
 def _retry_after(response: httpx.Response) -> float:

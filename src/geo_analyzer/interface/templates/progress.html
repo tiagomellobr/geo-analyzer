@@ -19,8 +19,7 @@
       <span id="status">{{ job.status.value }}</span> &middot;
       <span id="counts">{{ job.processed_pages }}/{{ job.total_pages }}</span> páginas
     </p>
-    <p id="warning" class="mt-2 text-sm text-amber-700">{{ job.warning_message or "" }}</p>
-    <p id="error" class="mt-2 text-sm text-rose-700">{{ job.error_message or "" }}</p>
+    {% include "_job_banners.html" %}
   </div>
 
   <p class="mt-6 text-sm">
@@ -32,14 +31,24 @@
   // CA-001.6: o navegador reconecta sozinho; o servidor manda retry: 3000.
   const source = new EventSource("/jobs/{{ job.id }}/status");
   const ordem = {{ step_order | tojson }};
+
+  function mostrarBanner(id, texto) {
+    const banner = document.getElementById(id);
+    document.getElementById(id + "-text").textContent = texto || "";
+    banner.hidden = !texto;
+  }
   source.onmessage = (evento) => {
     const dados = JSON.parse(evento.data);
     document.getElementById("status").textContent = dados.status;
     document.getElementById("counts").textContent =
       dados.processed_pages + "/" + dados.total_pages;
     document.getElementById("bar").style.width = dados.progress_percent + "%";
-    document.getElementById("warning").textContent = dados.warning_message || "";
-    document.getElementById("error").textContent = dados.error_message || "";
+    // CA-003.2: o banner aparece so quando ha mensagem, e a cor diz o que houve.
+    mostrarBanner("warning", dados.warning_message);
+    mostrarBanner(
+      "error",
+      dados.error_message || (dados.status === "failed" ? "A analise falhou." : "")
+    );
 
     const atual = ordem.indexOf(dados.status);
     document.querySelectorAll("#stepper li").forEach((li) => {

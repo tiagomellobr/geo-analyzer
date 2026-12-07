@@ -7,17 +7,25 @@ nenhum dos dois gerencie transacao.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, delete, func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.infrastructure.db import mappers
-from geo_analyzer.infrastructure.db.models import CriterionResultRow, JobRow, PageRow
+from geo_analyzer.infrastructure.db.models import (
+    CriterionResultRow,
+    JobRow,
+    JobSkippedUrlRow,
+    PageRow,
+)
 
 
 class SqlJobRepository:
@@ -72,13 +80,45 @@ class SqlJobRepository:
             return [mappers.job_to_entity(row) for row in rows]
 
     async def delete(self, job_id: str) -> bool:
-        """Remove o job; `pages` e `criterion_results` caem por CASCADE."""
+        """Remove o job; `pages`, `criterion_results` e `job_skipped_urls` caem por CASCADE."""
         async with self._session_factory() as session, session.begin():
             result = cast(
                 "CursorResult[Any]",
                 await session.execute(delete(JobRow).where(JobRow.id == job_id)),
             )
             return bool(result.rowcount)
+
+    async def add_skipped(self, job_id: str, skipped: Sequence[SkippedUrl]) -> None:
+        """INSERT ... ON CONFLICT DO NOTHING: job reassumido nao duplica (CA-014.3)."""
+        if not skipped:
+            return
+        values = [
+            {
+                "id": str(uuid.uuid4()),
+                "job_id": job_id,
+                "url": item.url,
+                "reason": item.reason.value,
+                "position": position,
+            }
+            for position, item in enumerate(skipped)
+        ]
+        stmt = (
+            insert(JobSkippedUrlRow)
+            .values(values)
+            .on_conflict_do_nothing(constraint="uq_job_skipped_urls_job_url")
+        )
+        async with self._session_factory() as session, session.begin():
+            await session.execute(stmt)
+
+    async def list_skipped(self, job_id: str) -> Sequence[SkippedUrl]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(JobSkippedUrlRow)
+                .where(JobSkippedUrlRow.job_id == job_id)
+                .order_by(JobSkippedUrlRow.created_at, JobSkippedUrlRow.position)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.skipped_to_entity(row) for row in rows]
 
     async def count_pages(self, job_id: str) -> int:
         async with self._session_factory() as session:

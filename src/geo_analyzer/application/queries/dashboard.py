@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from geo_analyzer.domain.entities.job import Job
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 
 PAGE_SIZE = 25
 TOP_OPPORTUNITIES = 5
@@ -42,6 +43,8 @@ class DashboardView:
     page: int
     page_count: int
     filtered_count: int
+    skipped: tuple[SkippedUrl, ...] = ()
+    """URLs ignoradas na descoberta, com o motivo (CA-003.3)."""
 
     @property
     def is_filtered(self) -> bool:
@@ -55,6 +58,7 @@ def build_dashboard(
     badge_filter: str = DEFAULT_FILTER,
     sort: str = DEFAULT_SORT,
     page: int = 1,
+    skipped: Sequence[SkippedUrl] = (),
 ) -> DashboardView:
     """Monta a view. Filtro e ordenacao desconhecidos caem no default."""
     badge_filter = badge_filter if badge_filter in BADGE_FILTERS else DEFAULT_FILTER
@@ -82,6 +86,7 @@ def build_dashboard(
         page=page,
         page_count=page_count,
         filtered_count=len(selected),
+        skipped=tuple(skipped),
     )
 
 

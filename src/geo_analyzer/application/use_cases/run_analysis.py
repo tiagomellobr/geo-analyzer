@@ -10,6 +10,8 @@ Regras que o fluxo garante:
 - falha de uma pagina nao aborta o job (CA-001.3): a pagina e gravada com
   `fetch_error` e o laco continua;
 - sitemap ausente ou invalido conclui como `completed` com aviso (CA-003.2);
+- URL ignorada na descoberta (robots.txt, outro host) e gravada com o motivo em
+  `job_skipped_urls`, e o aviso do job resume a contagem por motivo (CA-003.3);
 - pagina ja gravada nao e baixada de novo, o que torna o job reassumivel
   (CA-014.3);
 - cancelamento externo interrompe o laco (CA-012.1).
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -33,6 +36,7 @@ from geo_analyzer.application.use_cases.evaluate_page import (
 from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.domain.ports.fetcher import FetchedPage, HtmlFetcher
 from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository
 from geo_analyzer.settings import Settings
@@ -124,12 +128,17 @@ class RunAnalysisUseCase:
         job = await self._advance(job, JobStatus.DISCOVERING)
 
         warning: str | None = None
+        skipped: tuple[tuple[str, str], ...] = ()
         if urls is None:
             if self._discover is None:
                 raise RuntimeError("nenhuma URL informada e nenhuma descoberta configurada")
             found = await self._discover.execute(job.url)
             selected = list(found.urls)
             warning = found.warning
+            skipped = found.skipped
+            await self._jobs.add_skipped(
+                job.id, [SkippedUrl(url=url, reason=SkipReason(reason)) for url, reason in skipped]
+            )
         else:
             selected = list(urls)
 
@@ -143,7 +152,11 @@ class RunAnalysisUseCase:
             job = await self._advance(job, JobStatus.CRAWLING)
             job = await self._advance(job, JobStatus.ANALYZING)
             return await self._jobs.save(
-                job.transition_to(JobStatus.COMPLETED, now=_now(), warning_message=NO_URLS_WARNING)
+                job.transition_to(
+                    JobStatus.COMPLETED,
+                    now=_now(),
+                    warning_message=_join(warning, NO_URLS_WARNING, _skipped_warning(skipped)),
+                )
             )
 
         job = await self._advance(job, JobStatus.CRAWLING)
@@ -156,7 +169,11 @@ class RunAnalysisUseCase:
             return current
 
         final_warning = _final_warning(
-            warning, analyzed=analyzed, failed=failed, llm_warning=tally.warning
+            warning,
+            analyzed=analyzed,
+            failed=failed,
+            llm_warning=tally.warning,
+            skipped=skipped,
         )
         return await self._jobs.save(
             current.transition_to(JobStatus.COMPLETED, now=_now(), warning_message=final_warning)
@@ -238,14 +255,34 @@ def _final_warning(
     analyzed: int,
     failed: int,
     llm_warning: str | None,
+    skipped: tuple[tuple[str, str], ...] = (),
 ) -> str | None:
     """Junta os avisos do job, do mais importante para o menos."""
-    parts = [discovery_warning] if discovery_warning else []
-    if analyzed == 0 and failed:
-        parts.append(ALL_PAGES_FAILED_WARNING)
-    if llm_warning:
-        parts.append(llm_warning)
-    return " ".join(parts) if parts else None
+    return _join(
+        discovery_warning,
+        ALL_PAGES_FAILED_WARNING if analyzed == 0 and failed else None,
+        _skipped_warning(skipped),
+        llm_warning,
+    )
+
+
+def _skipped_warning(skipped: tuple[tuple[str, str], ...]) -> str | None:
+    """Uma linha com quantas URLs ficaram de fora e por que (CA-003.3).
+
+    Uma linha por URL daria um aviso ilegivel em sitemap grande, e perder o
+    motivo deixaria o usuario sem saber se o robots.txt barrou ou se o sitemap
+    aponta para outro dominio. Entao: total + contagem por motivo.
+    """
+    if not skipped:
+        return None
+    por_motivo = Counter(reason for _, reason in skipped)
+    detalhe = ", ".join(f"{motivo} ({total})" for motivo, total in sorted(por_motivo.items()))
+    return f"{len(skipped)} URL(s) ignorada(s) na descoberta: {detalhe}."
+
+
+def _join(*parts: str | None) -> str | None:
+    presentes = [part for part in parts if part]
+    return " ".join(presentes) if presentes else None
 
 
 def _now() -> datetime:

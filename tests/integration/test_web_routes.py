@@ -21,6 +21,7 @@ from geo_analyzer.domain.criteria.score import PROXY_LABEL
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.interface.deps import (
     get_host_resolver,
     get_job_repository,
@@ -32,6 +33,17 @@ from geo_analyzer.settings import Settings
 from tests.doubles import InMemoryJobRepository, InMemoryPageRepository, StubResolver
 
 SITE = "https://site.com/"
+
+
+def _banner(corpo: str, nome: str) -> str:
+    """Recorta a `<div id="nome">` do parcial de banners (CA-003.2)."""
+    inicio = corpo.index(f'id="{nome}"')
+    return corpo[inicio : corpo.index("</div>", inicio)]
+
+
+def _escondido(banner: str) -> bool:
+    """O atributo `hidden` do proprio div — nao o `aria-hidden` do emoji."""
+    return "hidden>" in banner.split(">", 1)[0] + ">"
 
 
 class SpyRunner:
@@ -235,6 +247,147 @@ async def test_dashboard_com_filtro_mantem_contadores(
     assert 'id="total-pages" class="text-lg font-semibold">2' in sem_filtro
     assert 'id="total-pages" class="text-lg font-semibold">2' in com_filtro
     assert "Pagina A" not in com_filtro  # amarela, fora do filtro verde
+
+
+async def test_dashboard_distingue_aviso_de_falha(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-003.2: completed com aviso e amarelo; failed e vermelho."""
+    await _seed(jobs, pages)
+    job = await jobs.get("j1")
+    assert job is not None
+    await jobs.save(dataclasses.replace(job, warning_message="Sitemap nao encontrado"))
+
+    corpo = (await web.get("/jobs/j1")).text
+    aviso = _banner(corpo, "warning")
+    falha = _banner(corpo, "error")
+
+    assert "⚠️" in aviso
+    assert "Sitemap nao encontrado" in aviso
+    assert "amber" in aviso
+    assert not _escondido(aviso)
+    assert _escondido(falha)  # nada de banner vermelho em job concluido
+
+
+async def test_dashboard_de_job_falho_mostra_banner_vermelho(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages, status=JobStatus.FAILED)
+    job = await jobs.get("j1")
+    assert job is not None
+    await jobs.save(dataclasses.replace(job, error_message="DNS fora do ar"))
+
+    corpo = (await web.get("/jobs/j1")).text
+    falha = _banner(corpo, "error")
+
+    assert "🔴" in falha
+    assert "DNS fora do ar" in falha
+    assert "rose" in falha
+    assert not _escondido(falha)
+    assert _escondido(_banner(corpo, "warning"))
+
+
+async def test_job_falho_sem_mensagem_ainda_mostra_banner(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """Falhar em silencio seria pior do que falhar: sempre ha texto vermelho."""
+    await _seed(jobs, pages, status=JobStatus.FAILED)
+
+    falha = _banner((await web.get("/jobs/j1")).text, "error")
+
+    assert not _escondido(falha)
+    assert "A analise falhou." in falha
+
+
+async def test_progress_esconde_banners_sem_mensagem(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages, status=JobStatus.CRAWLING)
+
+    corpo = (await web.get("/jobs/j1/progress")).text
+
+    assert _escondido(_banner(corpo, "warning"))
+    assert _escondido(_banner(corpo, "error"))
+
+
+async def test_progress_mostra_aviso_em_amarelo(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-003.2: a distincao vale tambem na tela de progresso."""
+    await _seed(jobs, pages, status=JobStatus.CRAWLING)
+    job = await jobs.get("j1")
+    assert job is not None
+    await jobs.save(dataclasses.replace(job, warning_message="robots_disallow (1)"))
+
+    aviso = _banner((await web.get("/jobs/j1/progress")).text, "warning")
+
+    assert "⚠️" in aviso
+    assert "robots_disallow (1)" in aviso
+    assert not _escondido(aviso)
+
+
+async def test_home_marca_aviso_e_falha_na_lista(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    await jobs.add(
+        Job(
+            id="j1",
+            url=SITE,
+            status=JobStatus.COMPLETED,
+            warning_message="Sitemap nao encontrado",
+        )
+    )
+    await jobs.add(Job(id="j2", url=SITE, status=JobStatus.FAILED, error_message="DNS fora do ar"))
+
+    corpo = (await web.get("/")).text
+
+    assert "⚠️ completed com aviso" in corpo
+    assert "🔴 failed" in corpo
+
+
+async def test_dashboard_lista_urls_ignoradas_com_motivo(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-003.3: a URL ignorada aparece listada, com o motivo legivel e o codigo."""
+    await _seed(jobs, pages)
+    await jobs.add_skipped(
+        "j1",
+        [
+            SkippedUrl(url=f"{SITE}privado", reason=SkipReason.ROBOTS_DISALLOW),
+            SkippedUrl(url="https://outro.com/x", reason=SkipReason.OFF_SITE),
+        ],
+    )
+
+    corpo = (await web.get("/jobs/j1")).text
+    inicio = corpo.index('id="skipped-urls"')
+    secao = corpo[inicio : corpo.index("</section>", inicio)]
+
+    assert "URLs ignoradas na descoberta (2)" in secao
+    assert f"{SITE}privado" in secao
+    assert 'data-reason="robots_disallow"' in secao
+    assert "bloqueada pelo robots.txt" in secao
+    assert 'data-reason="off_site"' in secao
+
+
+async def test_dashboard_sem_ignoradas_nao_mostra_a_secao(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages)
+
+    assert 'id="skipped-urls"' not in (await web.get("/jobs/j1")).text
+
+
+async def test_export_json_traz_as_ignoradas(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages)
+    await jobs.add_skipped(
+        "j1", [SkippedUrl(url=f"{SITE}privado", reason=SkipReason.ROBOTS_DISALLOW)]
+    )
+
+    payload = (await web.get("/jobs/j1/export?format=json")).json()
+
+    assert payload["skipped_urls"] == [{"url": f"{SITE}privado", "reason": "robots_disallow"}]
 
 
 async def test_dashboard_de_job_inexistente_da_404(web: AsyncClient) -> None:

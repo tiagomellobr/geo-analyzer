@@ -337,7 +337,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-07):** Fases 0, 1 e 2 concluídas (35/145 tasks); as 13 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-07):** Fases 0, 1, 2 e 3 concluídas (39/145 tasks); as 12 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
 **Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Job executado em `BackgroundTasks` (a fila é a Fase 11)
@@ -351,7 +351,9 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-002](specs.md#spec-002--análise-semântica-via-llm-openrouter)
 
 ### Fase 3 — Resiliência de Crawling e UX de Erros
-**Status:** `não iniciada`
+**Status:** `concluída` ✔ — retry por código HTTP, sitemap inválido como aviso, banners ⚠️/🔴 em progresso e dashboard, URLs ignoradas persistidas e listadas com motivo (dashboard + export), `robots.txt` respeitado também no fallback de 1 página e `CRAWL_DELAY_MS` por host. Verificada contra servidores HTTP reais em `127.0.0.1` pela rota `POST /analyze`
+**Nota de precedência:** `Disallow` vence o fallback "analisa pelo menos a URL informada". Era o inverso: sem sitemap, a descoberta devolvia a URL informada sem olhar o `robots.txt` e o crawler baixava o caminho proibido. Analisar uma página a menos é melhor que desrespeitar o site
+**Nota de schema:** a migração `0015_skipped_urls` (tabela `job_skipped_urls`) leva o próximo número livre porque `0003`–`0014` já estão reservados para as Fases 4 a 15. Ela encadeia depois de `0001_initial`; as reservadas, quando criadas, apontam para o head da vez
 **Objetivo:** retry por código HTTP, sitemap inválido como aviso (não erro), distinção visual entre aviso e falha.
 **Specs:** [SPEC-003](specs.md#spec-003--resiliência-de-crawling-e-ux-de-erros)
 

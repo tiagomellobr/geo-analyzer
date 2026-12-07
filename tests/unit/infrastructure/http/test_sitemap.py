@@ -10,7 +10,12 @@ import httpx
 import pytest
 import respx
 
-from geo_analyzer.infrastructure.http.sitemap import NO_SITEMAP_WARNING, SitemapDiscovery
+from geo_analyzer.infrastructure.http.sitemap import (
+    NO_SITEMAP_WARNING,
+    SITE_BLOCKED_WARNING,
+    SITEMAP_ALL_BLOCKED_WARNING,
+    SitemapDiscovery,
+)
 from geo_analyzer.settings import Settings
 
 
@@ -203,7 +208,8 @@ async def test_robots_ignorado_quando_desligado() -> None:
 
 
 @respx.mock
-async def test_tudo_bloqueado_avisa_e_nao_falha(crawl_settings: Settings) -> None:
+async def test_tudo_bloqueado_nao_baixa_nem_a_url_informada(crawl_settings: Settings) -> None:
+    """CA-003.3: `Disallow: /` cobre tambem a URL informada — nada e baixado."""
     respx.get("https://site.com/robots.txt").mock(
         return_value=httpx.Response(200, text="User-agent: *\nDisallow: /\n")
     )
@@ -213,10 +219,70 @@ async def test_tudo_bloqueado_avisa_e_nao_falha(crawl_settings: Settings) -> Non
 
     found = await _discovery(crawl_settings).discover("https://site.com/inicio")
 
+    assert found.urls == ()
+    assert found.warning == SITE_BLOCKED_WARNING
+    assert found.skipped == (
+        ("https://site.com/a", "robots_disallow"),
+        ("https://site.com/inicio", "robots_disallow"),
+    )
+
+
+@respx.mock
+async def test_sitemap_bloqueado_mas_url_informada_liberada(crawl_settings: Settings) -> None:
+    """So o caminho do sitemap esta proibido: a URL informada ainda vale."""
+    respx.get("https://site.com/robots.txt").mock(
+        return_value=httpx.Response(200, text="User-agent: *\nDisallow: /privado\n")
+    )
+    respx.get("https://site.com/sitemap.xml").mock(
+        return_value=httpx.Response(200, text=_xml("https://site.com/privado/x"))
+    )
+
+    found = await _discovery(crawl_settings).discover("https://site.com/inicio")
+
     assert found.urls == ("https://site.com/inicio",)
-    assert found.warning is not None
-    assert "robots.txt" in found.warning
-    assert found.skipped == (("https://site.com/a", "robots_disallow"),)
+    assert found.warning == SITEMAP_ALL_BLOCKED_WARNING
+    assert found.skipped == (("https://site.com/privado/x", "robots_disallow"),)
+
+
+@respx.mock
+async def test_sem_sitemap_e_url_informada_bloqueada_nao_faz_requisicao(
+    crawl_settings: Settings,
+) -> None:
+    """CA-003.3: sem sitemap e com `Disallow`, a URL vai para `skipped`."""
+    respx.get("https://site.com/robots.txt").mock(
+        return_value=httpx.Response(200, text="User-agent: *\nDisallow: /privado\n")
+    )
+    respx.get(url__regex=r"https://site\.com/.*sitemap.*").mock(return_value=httpx.Response(404))
+    pagina = respx.get("https://site.com/privado/segredo").mock(
+        return_value=httpx.Response(200, text="<html></html>")
+    )
+
+    found = await _discovery(crawl_settings).discover("https://site.com/privado/segredo")
+
+    assert found.urls == ()
+    assert found.warning == SITE_BLOCKED_WARNING
+    assert found.skipped == (("https://site.com/privado/segredo", "robots_disallow"),)
+    assert pagina.call_count == 0
+
+
+@respx.mock
+async def test_url_informada_bloqueada_e_liberada_por_configuracao() -> None:
+    """CA-003.4: `RESPECT_ROBOTS_TXT=false` analisa o proprio site mesmo assim."""
+    settings = Settings(
+        DATABASE_URL="postgresql+asyncpg://geo:geo@127.0.0.1:5433/geo_test",
+        RESPECT_ROBOTS_TXT=False,
+        _env_file=None,  # type: ignore[call-arg]
+    )
+    respx.get("https://site.com/robots.txt").mock(
+        return_value=httpx.Response(200, text="User-agent: *\nDisallow: /\n")
+    )
+    respx.get(url__regex=r"https://site\.com/.*sitemap.*").mock(return_value=httpx.Response(404))
+
+    found = await _discovery(settings).discover("https://site.com/privado")
+
+    assert found.urls == ("https://site.com/privado",)
+    assert found.warning == NO_SITEMAP_WARNING
+    assert found.skipped == ()
 
 
 @respx.mock

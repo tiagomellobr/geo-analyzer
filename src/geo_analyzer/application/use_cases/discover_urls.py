@@ -6,7 +6,10 @@ nao cabem na infraestrutura ficam aqui:
 - a validacao de SSRF roda **depois** da resolucao DNS (CA-001.2), e e o
   dominio puro (`url_policy`) que decide;
 - o sitemap e conteudo de terceiro: URL de outro host vai para `skipped` com o
-  motivo `off_site`, nunca para a fila de download.
+  motivo `off_site`, nunca para a fila de download;
+- quem decide o fallback para a URL informada e a fonte de descoberta, que leu o
+  `robots.txt`: aqui so se filtra por host. Reinjetar a URL informada quando a
+  fonte devolveu vazio ressuscitaria um caminho bloqueado (CA-003.3).
 """
 
 from __future__ import annotations
@@ -15,12 +18,17 @@ import logging
 from urllib.parse import urlsplit
 
 from geo_analyzer.domain import url_policy
-from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, HostResolver, SitemapSource
+from geo_analyzer.domain.ports.fetcher import (
+    OFF_SITE_REASON,
+    ROBOTS_DISALLOW_REASON,
+    DiscoveredUrls,
+    HostResolver,
+    SitemapSource,
+)
 from geo_analyzer.settings import Settings
 
 logger = logging.getLogger(__name__)
 
-OFF_SITE_REASON = "off_site"
 EMPTY_SITEMAP_WARNING = (
     "Nenhuma URL utilizavel foi descoberta: a analise cobre apenas a URL informada."
 )
@@ -57,7 +65,25 @@ class DiscoverUrlsUseCase:
         found = await self._sitemap.discover(validated.normalized)
         kept, off_site = _split_by_host(found.urls, site_host=validated.host)
 
+        if not found.urls:
+            # A fonte ja aplicou o robots.txt e decidiu nao sobrar nada.
+            return DiscoveredUrls(
+                urls=(),
+                sitemap_url=found.sitemap_url,
+                warning=found.warning or EMPTY_SITEMAP_WARNING,
+                skipped=found.skipped + off_site,
+            )
+
         if not kept:
+            # Tudo o que o sitemap trouxe era de outro host; a URL informada
+            # ainda vale, a menos que o robots.txt a tenha bloqueado.
+            if _blocked(found.skipped, validated.normalized):
+                return DiscoveredUrls(
+                    urls=(),
+                    sitemap_url=found.sitemap_url,
+                    warning=found.warning or EMPTY_SITEMAP_WARNING,
+                    skipped=found.skipped + off_site,
+                )
             return DiscoveredUrls(
                 urls=(validated.normalized,),
                 sitemap_url=found.sitemap_url,
@@ -71,6 +97,15 @@ class DiscoverUrlsUseCase:
             warning=found.warning,
             skipped=found.skipped + off_site,
         )
+
+
+def _blocked(skipped: tuple[tuple[str, str], ...], url: str) -> bool:
+    """A URL informada esta entre as barradas pelo `robots.txt`?"""
+    alvo = url.rstrip("/")
+    return any(
+        candidate.rstrip("/") == alvo and reason == ROBOTS_DISALLOW_REASON
+        for candidate, reason in skipped
+    )
 
 
 def _split_by_host(

@@ -17,8 +17,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.infrastructure.db.engine import create_session_factory
-from geo_analyzer.infrastructure.db.models import CriterionResultRow, JobRow, PageRow
+from geo_analyzer.infrastructure.db.models import (
+    CriterionResultRow,
+    JobRow,
+    JobSkippedUrlRow,
+    PageRow,
+)
 from geo_analyzer.infrastructure.db.repositories import SqlJobRepository, SqlPageRepository
 
 pytestmark = pytest.mark.db
@@ -33,7 +39,12 @@ async def session_factory(
 ) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     """Garante as tabelas e remove os jobs do teste no fim (CASCADE leva o resto)."""
     async with db_engine.begin() as conn:
-        for table in (JobRow.__table__, PageRow.__table__, CriterionResultRow.__table__):
+        for table in (
+            JobRow.__table__,
+            PageRow.__table__,
+            CriterionResultRow.__table__,
+            JobSkippedUrlRow.__table__,
+        ):
             await conn.run_sync(table.create, checkfirst=True)
 
     factory = create_session_factory(db_engine)
@@ -253,3 +264,72 @@ async def test_results_for_page_sem_resultados(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     assert await SqlPageRepository(session_factory).results_for_page("nao-existe") == {}
+
+
+# ------------------------------------------------------------ ignoradas
+
+
+async def test_ignoradas_round_trip_na_ordem(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-003.3: URL e motivo voltam do banco na ordem de descoberta."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("sk1"))
+    ignoradas = [
+        SkippedUrl(url=f"{SITE}z-privado", reason=SkipReason.ROBOTS_DISALLOW),
+        SkippedUrl(url="https://outro.exemplo/a", reason=SkipReason.OFF_SITE),
+        SkippedUrl(url=f"{SITE}a-privado", reason=SkipReason.ROBOTS_DISALLOW),
+    ]
+
+    await jobs.add_skipped("sk1", ignoradas)
+
+    assert list(await jobs.list_skipped("sk1")) == ignoradas
+
+
+async def test_ignoradas_nao_duplicam_quando_o_job_e_reassumido(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-014.3: ON CONFLICT DO NOTHING em (job_id, url)."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("sk2"))
+    item = SkippedUrl(url=f"{SITE}privado", reason=SkipReason.ROBOTS_DISALLOW)
+
+    await jobs.add_skipped("sk2", [item])
+    await jobs.add_skipped("sk2", [item])
+
+    assert list(await jobs.list_skipped("sk2")) == [item]
+
+
+async def test_ignoradas_vazias_nao_tocam_o_banco(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("sk3"))
+
+    await jobs.add_skipped("sk3", [])
+
+    assert list(await jobs.list_skipped("sk3")) == []
+
+
+async def test_excluir_job_leva_as_ignoradas_em_cascata(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("sk4"))
+    await jobs.add_skipped(
+        "sk4", [SkippedUrl(url=f"{SITE}privado", reason=SkipReason.ROBOTS_DISALLOW)]
+    )
+
+    assert await jobs.delete("sk4")
+
+    async with session_factory() as session:
+        restantes = (
+            (
+                await session.execute(
+                    select(JobSkippedUrlRow).where(JobSkippedUrlRow.job_id == "sk4")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert restantes == []

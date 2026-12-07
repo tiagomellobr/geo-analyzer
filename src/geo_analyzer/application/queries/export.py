@@ -24,6 +24,7 @@ from geo_analyzer.domain.criteria.score import PROXY_LABEL, SCORE_TYPE
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job
 from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 
 ResultsByPage = Mapping[str, Mapping[CriterionName, CriterionResult]]
 
@@ -35,8 +36,18 @@ def criterion_columns() -> tuple[CriterionName, ...]:
     return (*scored_names(), *antipattern_names(), *informative_names())
 
 
-def build_csv(job: Job, pages: Sequence[Page], results: ResultsByPage) -> str:
-    """CSV com cabecalho e uma linha por pagina."""
+def build_csv(
+    job: Job,
+    pages: Sequence[Page],
+    results: ResultsByPage,
+    skipped: Sequence[SkippedUrl] = (),
+) -> str:
+    """CSV com cabecalho e uma linha por pagina.
+
+    URLs ignoradas (CA-003.3) vao como comentarios `# skipped,<motivo>,<url>` no
+    fim: a tabela segue com uma linha por pagina e um leitor de CSV que pula
+    comentarios continua lendo so as paginas.
+    """
     buffer = io.StringIO()
     buffer.write(f"# GEO Analyzer — {job.url} — GEO Score: {PROXY_LABEL}\n")
 
@@ -60,11 +71,21 @@ def build_csv(job: Job, pages: Sequence[Page], results: ResultsByPage) -> str:
                 ),
             ]
         )
+    for item in skipped:
+        buffer.write(f"# skipped,{item.reason.value},{item.url}\n")
     return buffer.getvalue()
 
 
-def build_json(job: Job, pages: Sequence[Page], results: ResultsByPage) -> str:
-    """JSON `{job, pages: [{url, geo_score, criteria}]}` + declaracao de proxy."""
+def build_json(
+    job: Job,
+    pages: Sequence[Page],
+    results: ResultsByPage,
+    skipped: Sequence[SkippedUrl] = (),
+) -> str:
+    """JSON `{job, pages: [...], skipped_urls: [...]}` + declaracao de proxy.
+
+    `skipped_urls` lista as URLs ignoradas na descoberta com o motivo (CA-003.3).
+    """
     payload = {
         "score_type": SCORE_TYPE,
         "paper_metric": None,
@@ -101,5 +122,6 @@ def build_json(job: Job, pages: Sequence[Page], results: ResultsByPage) -> str:
             }
             for page in pages
         ],
+        "skipped_urls": [{"url": item.url, "reason": item.reason.value} for item in skipped],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)

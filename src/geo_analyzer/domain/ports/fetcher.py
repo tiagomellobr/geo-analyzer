@@ -7,6 +7,10 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from geo_analyzer.domain.entities.page import PageContent
+from geo_analyzer.domain.entities.skipped_url import SkipReason
+
+ROBOTS_DISALLOW_REASON = SkipReason.ROBOTS_DISALLOW
+OFF_SITE_REASON = SkipReason.OFF_SITE
 
 
 @dataclass(frozen=True, slots=True)

@@ -137,11 +137,50 @@ async def test_aviso_de_sitemap_ausente_e_repassado() -> None:
     assert found.warning == "Sitemap nao encontrado"
 
 
-async def test_sitemap_sem_url_alguma_cai_para_a_url_informada() -> None:
+async def test_descoberta_vazia_nao_ressuscita_a_url_informada() -> None:
+    """CA-003.3: a fonte leu o robots.txt; vazio aqui significa vazio de proposito.
+
+    Reinjetar a URL informada faria o crawler baixar exatamente o caminho que o
+    `robots.txt` barrou — o fallback e decidido por quem leu o robots, nao aqui.
+    """
+    found = await _use_case(
+        DiscoveredUrls(
+            urls=(),
+            warning="URL informada bloqueada pelo robots.txt",
+            skipped=((SITE, "robots_disallow"),),
+        )
+    ).execute(SITE)
+
+    assert found.urls == ()
+    assert found.warning == "URL informada bloqueada pelo robots.txt"
+    assert found.skipped == ((SITE, "robots_disallow"),)
+
+
+async def test_descoberta_vazia_sem_motivo_ainda_avisa() -> None:
     found = await _use_case(DiscoveredUrls(urls=())).execute(SITE)
 
-    assert found.urls == (SITE,)
+    assert found.urls == ()
     assert found.warning is not None
+
+
+async def test_so_urls_de_fora_cai_para_a_url_informada() -> None:
+    """Nada do proprio site no sitemap: a URL informada ainda e analisavel."""
+    found = await _use_case(DiscoveredUrls(urls=("https://outro.com/x",))).execute(SITE)
+
+    assert found.urls == (SITE,)
+    assert found.skipped == (("https://outro.com/x", "off_site"),)
+
+
+async def test_so_urls_de_fora_mas_url_informada_bloqueada_nao_analisa_nada() -> None:
+    found = await _use_case(
+        DiscoveredUrls(
+            urls=("https://outro.com/x",),
+            skipped=((SITE, "robots_disallow"),),
+        )
+    ).execute(SITE)
+
+    assert found.urls == ()
+    assert ((SITE, "robots_disallow")) in found.skipped
 
 
 async def test_duplicatas_sao_removidas_preservando_a_ordem() -> None:

@@ -18,7 +18,7 @@ from urllib.robotparser import RobotFileParser
 import httpx
 from lxml import etree
 
-from geo_analyzer.domain.ports.fetcher import DiscoveredUrls
+from geo_analyzer.domain.ports.fetcher import ROBOTS_DISALLOW_REASON, DiscoveredUrls
 from geo_analyzer.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,14 @@ SITEMAP_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 NO_SITEMAP_WARNING = (
     "Sitemap nao encontrado ou invalido: a analise cobre apenas a URL informada. "
     "Publique um sitemap.xml para analisar o site inteiro."
+)
+SITEMAP_ALL_BLOCKED_WARNING = (
+    "Todas as URLs do sitemap estao bloqueadas pelo robots.txt. "
+    "Use RESPECT_ROBOTS_TXT=false para analisar o proprio site."
+)
+SITE_BLOCKED_WARNING = (
+    "A URL informada esta bloqueada pelo robots.txt: nenhuma pagina foi analisada. "
+    "Use RESPECT_ROBOTS_TXT=false para analisar o proprio site."
 )
 
 
@@ -76,18 +84,16 @@ class SitemapDiscovery:
                 break
 
         if not urls:
-            return DiscoveredUrls(urls=(site_url,), warning=NO_SITEMAP_WARNING)
+            return self._fallback(robots, site_url, warning=NO_SITEMAP_WARNING)
 
         allowed, skipped = self._apply_robots(robots, urls)
         if not allowed:
+            fallback = self._fallback(robots, site_url, warning=SITEMAP_ALL_BLOCKED_WARNING)
             return DiscoveredUrls(
-                urls=(site_url,),
+                urls=fallback.urls,
                 sitemap_url=used_sitemap,
-                warning=(
-                    "Todas as URLs do sitemap estao bloqueadas pelo robots.txt. "
-                    "Use RESPECT_ROBOTS_TXT=false para analisar o proprio site."
-                ),
-                skipped=skipped,
+                warning=fallback.warning,
+                skipped=skipped + fallback.skipped,
             )
 
         return DiscoveredUrls(urls=tuple(allowed), sitemap_url=used_sitemap, skipped=skipped)
@@ -97,6 +103,27 @@ class SitemapDiscovery:
             await self._client.aclose()
 
     # ------------------------------------------------------------- internals
+
+    def _fallback(self, robots: RobotFileParser, site_url: str, *, warning: str) -> DiscoveredUrls:
+        """Sem sitemap utilizavel, sobra a URL informada — se o robots permitir.
+
+        Cair na URL informada sem consultar o `robots.txt` baixaria exatamente a
+        pagina que o site pediu para nao baixar (CA-003.3). Quando ela esta
+        bloqueada, a descoberta volta vazia e o motivo vai em `skipped`: o job
+        conclui com aviso, sem nenhuma requisicao ao caminho proibido.
+        """
+        if self._can_fetch(robots, site_url):
+            return DiscoveredUrls(urls=(site_url,), warning=warning)
+        return DiscoveredUrls(
+            urls=(),
+            warning=SITE_BLOCKED_WARNING,
+            skipped=((site_url, ROBOTS_DISALLOW_REASON),),
+        )
+
+    def _can_fetch(self, robots: RobotFileParser, url: str) -> bool:
+        if not self._settings.RESPECT_ROBOTS_TXT:
+            return True
+        return robots.can_fetch(self._settings.CRAWLER_USER_AGENT, url)
 
     async def _load_robots(self, origin: str) -> RobotFileParser:
         parser = RobotFileParser()
@@ -154,12 +181,11 @@ class SitemapDiscovery:
 
         allowed: list[str] = []
         skipped: list[tuple[str, str]] = []
-        agent = self._settings.CRAWLER_USER_AGENT
         for url in urls:
-            if robots.can_fetch(agent, url):
+            if self._can_fetch(robots, url):
                 allowed.append(url)
             else:
-                skipped.append((url, "robots_disallow"))
+                skipped.append((url, ROBOTS_DISALLOW_REASON))
         return allowed, tuple(skipped)
 
 

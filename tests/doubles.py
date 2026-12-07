@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
 
 
@@ -22,6 +23,7 @@ class InMemoryJobRepository:
         self.jobs: dict[str, Job] = {}
         self.status_history: list[JobStatus] = []
         self.saves = 0
+        self.skipped: dict[str, list[SkippedUrl]] = {}
 
     async def add(self, job: Job) -> Job:
         self.jobs[job.id] = job
@@ -58,7 +60,19 @@ class InMemoryJobRepository:
         return found[offset : offset + limit]
 
     async def delete(self, job_id: str) -> bool:
+        self.skipped.pop(job_id, None)
         return self.jobs.pop(job_id, None) is not None
+
+    async def add_skipped(self, job_id: str, skipped: Sequence[SkippedUrl]) -> None:
+        current = self.skipped.setdefault(job_id, [])
+        known = {item.url for item in current}
+        for item in skipped:
+            if item.url not in known:
+                known.add(item.url)
+                current.append(item)
+
+    async def list_skipped(self, job_id: str) -> Sequence[SkippedUrl]:
+        return list(self.skipped.get(job_id, []))
 
 
 class InMemoryPageRepository:

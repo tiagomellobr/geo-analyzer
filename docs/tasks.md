@@ -20,7 +20,7 @@
 | Fase 0 | Fundação do Projeto (pré-requisito de todas as fases) | **7/7** | `concluída` ✔ |
 | Fase 1 | MVP Funcional | **22/22** | `concluída` ✔ |
 | Fase 2 | Análise Semântica via OpenRouter | **6/6** | `concluída` ✔ |
-| Fase 3 | Resiliência de Crawling e UX de Erros | 0/4 | `não iniciada` |
+| Fase 3 | Resiliência de Crawling e UX de Erros | **4/4** | `concluída` ✔ |
 | Fase 4 | Resumos de IA e Exportação PDF | 0/5 | `não iniciada` |
 | Fase 5 | Instalação e Execução Local | 0/8 | `não iniciada` |
 | Fase 6 | Seleção de Páginas | 0/7 | `não iniciada` |
@@ -33,7 +33,7 @@
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 0/20 | `não iniciada` |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **35/145** | — |
+| **Total** | — | **39/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -305,21 +305,56 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-003 — Resiliência de Crawling e UX de Erros
 
-- [ ] **T-003.1** Implementar retry no fetcher
-  - 429 com `Retry-After` (máx 30s, 2 tentativas); 5xx transitório 1 retentativa após 2s; erro de conexão 1 retentativa
+- [x] **T-003.1** Implementar retry no fetcher
+  - 429 com `Retry-After` (máx 30s, 2 retentativas = até 3 requisições); 5xx transitório 1 retentativa após 2s; erro de conexão 1 retentativa
+  - Antecipado na Fase 1 junto com o `HttpxHtmlFetcher`; a Fase 3 o manteve e acrescentou os testes de `CRAWL_DELAY_MS`
   - _Critério (TDD com respx):_ CA-003.1 para cada cenário
 
-- [ ] **T-003.2** Tratar sitemap ausente/inválido como aviso
+- [x] **T-003.2** Tratar sitemap ausente/inválido como aviso
   - Preenche `jobs.warning_message`; status final `completed`; fallback analisando a URL informada
+  - Aviso de descoberta não é mais sobrescrito quando nada sobra para analisar: `_join` empilha descoberta + "nenhuma URL" + ignoradas + IA, na ordem de importância
   - _Critério:_ CA-003.2 e CA-003.3 verificados; job com XML corrompido não fica `failed`
 
-- [ ] **T-003.3** Diferenciar aviso de erro nos templates
-  - Banner ⚠️ amarelo para `completed` com aviso; 🔴 vermelho para `failed`; aplicado em `progress.html` e no dashboard
+- [x] **T-003.3** Diferenciar aviso de erro nos templates
+  - Parcial `_job_banners.html`: ⚠️ amarelo (`role="status"`) para aviso, 🔴 vermelho (`role="alert"`) para falha, com `hidden` quando não há mensagem; usado por `progress.html` e `dashboard.html`, e o SSE só troca texto e visibilidade
+  - `failed` sem `error_message` ainda mostra banner vermelho ("A analise falhou."): falhar em silêncio é pior que falhar
+  - A lista de análises recentes em `index.html` também marca ⚠️ / 🔴
   - _Critério:_ CA-003.2 verificado por asserção no HTML renderizado
 
-- [ ] **T-003.4** Implementar respeito a `robots.txt` e `CRAWL_DELAY_MS`
+- [x] **T-003.4** Implementar respeito a `robots.txt` e `CRAWL_DELAY_MS`
   - Parser de `robots.txt` (`urllib.robotparser` ou próprio); URLs bloqueadas vão para `skipped_urls` com motivo; `RESPECT_ROBOTS_TXT=false` desativa
+  - `CRAWL_DELAY_MS` virou `_HostThrottle`: intervalo mínimo por host, sob lock (o `sleep` por requisição não espaça nada com concorrência > 1)
+  - Motivos de skip (`robots_disallow`, `off_site`) passaram a constantes do domínio em `domain/ports/fetcher.py`
+  - Migração `0015_skipped_urls` → `job_skipped_urls`; entidade `SkippedUrl` + `SkipReason`; `JobRepository.add_skipped` (idempotente, `ON CONFLICT DO NOTHING`) e `list_skipped`
+  - URLs ignoradas no dashboard (seção com motivo legível) e no export (JSON `skipped_urls`, CSV em comentários `# skipped,...`); o `warning_message` resume a contagem por motivo
   - _Critério:_ CA-003.4 — URL com `Disallow` é ignorada e listada com motivo `robots_disallow`
+
+> **Fase 3 concluída** — verificada em 2026-12-07: 447 testes passando (414 → 447),
+> `ruff` e `mypy --strict` limpos em 73 arquivos, `alembic check` sem drift, head único
+> `0015_skipped_urls` (upgrade → downgrade → upgrade testado). Os testes de `job_skipped_urls`
+> rodam contra o PostgreSQL real (round-trip, ordem, idempotência, CASCADE). Nenhum teste toca a rede nem dorme
+> (`respx` + `asyncio.sleep` dublado, que também torna a espera pedida verificável).
+>
+> **Verificado também contra servidores HTTP reais em `127.0.0.1`, pela rota `POST /analyze`:**
+> sitemap com XML corrompido → job `completed` com banner ⚠️ e 1 página (a URL informada);
+> `Disallow: /privado` + URL informada bloqueada → `completed`, **zero requisições** ao caminho
+> proibido (conferido no log do servidor) e aviso `robots_disallow (1)`; 429 com `Retry-After: 1`
+> na primeira visita → retentativa ~1,0s depois, página analisada; com `CRAWL_DELAY_MS=200`,
+> requisições ao mesmo host espaçadas em 200ms; sitemap com 1 URL bloqueada e 1 de outro domínio →
+> 2 linhas em `job_skipped_urls` (no PostgreSQL), seção "URLs ignoradas na descoberta (2)" no
+> dashboard e `skipped_urls` no export JSON.
+>
+> **Dois defeitos que a Fase 3 encontrou e corrigiu** — ambos faziam o crawler desrespeitar o
+> `robots.txt` justamente no caminho que o site proibiu:
+>
+> 1. **O fallback "pelo menos 1 página" ignorava o `robots.txt`.** Sem sitemap utilizável, a
+>    descoberta devolvia a URL informada sem consultar o parser, então `Disallow: /privado` +
+>    `POST /analyze` em `/privado/x` baixava exatamente a página barrada. Agora o `Disallow`
+>    vence o fallback: descoberta vazia, aviso explícito e nenhuma requisição.
+> 2. **O caso de uso ressuscitava a URL bloqueada.** `DiscoverUrlsUseCase` reinjetava a URL
+>    informada sempre que sobrava zero URL, desfazendo a decisão de quem tinha lido o
+>    `robots.txt`. A regra agora é clara: a fonte decide o fallback, o caso de uso só filtra por
+>    host — e ele só reinjeta quando o sitemap trouxe apenas URLs de **outro** host.
 
 ---
 

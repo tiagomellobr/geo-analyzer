@@ -10,7 +10,13 @@ from __future__ import annotations
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
-from geo_analyzer.infrastructure.db.models import CriterionResultRow, JobRow, PageRow
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
+from geo_analyzer.infrastructure.db.models import (
+    CriterionResultRow,
+    JobRow,
+    JobSkippedUrlRow,
+    PageRow,
+)
 
 
 def job_to_entity(row: JobRow) -> Job:
@@ -100,3 +106,7 @@ def criterion_to_row(page_id: str, result: CriterionResult) -> CriterionResultRo
         details=result.details,
         evidence=list(result.evidence),
     )
+
+
+def skipped_to_entity(row: JobSkippedUrlRow) -> SkippedUrl:
+    return SkippedUrl(url=row.url, reason=SkipReason(row.reason))

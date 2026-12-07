@@ -79,6 +79,25 @@ class PageRow(Base):
     )
 
 
+class JobSkippedUrlRow(Base):
+    """URL descoberta e nao baixada, com o motivo (CA-003.3)."""
+
+    __tablename__ = "job_skipped_urls"
+    __table_args__ = (UniqueConstraint("job_id", "url", name="uq_job_skipped_urls_job_url"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(String(32), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    """Ordem de descoberta: `created_at` empata dentro de um mesmo INSERT."""
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class CriterionResultRow(Base):
     """Resultado de um criterio em uma pagina."""
 

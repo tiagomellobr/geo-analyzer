@@ -1,7 +1,10 @@
-"""Fase 1 end-to-end: POST /analyze -> crawl -> critérios -> dashboard.
+"""End-to-end: POST /analyze -> crawl -> critérios -> dashboard.
 
 Rede mockada com respx; repositorios em memoria. E o unico teste que exercita o
-caminho completo do MVP, incluindo o `AnalysisRunner` real (background task).
+caminho completo, incluindo o `AnalysisRunner` real (background task).
+
+Cobre a Fase 1 (fluxo do MVP) e a Fase 3 (sitemap invalido, 429 e robots.txt
+concluindo o job como `completed` com aviso, nunca `failed`).
 """
 
 from __future__ import annotations
@@ -171,6 +174,115 @@ async def test_fluxo_completo_do_mvp(
     export = await e2e.get(f"/jobs/{job_id}/export?format=json")
     assert export.status_code == 200
     assert len(export.json()["pages"]) == 3
+
+
+@respx.mock
+async def test_sitemap_invalido_robots_e_429_concluem_com_aviso(
+    e2e: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CA-003.1 a CA-003.4 juntos, pelo caminho real da rota.
+
+    O site serve XML corrompido, bloqueia `/privado` no robots.txt e devolve 429
+    antes do 200 na pagina publica. Nada disso e falha: o job conclui com aviso.
+    """
+    from geo_analyzer.infrastructure.http import fetcher as fetcher_module
+    from geo_analyzer.infrastructure.http import resolver as resolver_module
+
+    monkeypatch.setattr(
+        resolver_module.SystemHostResolver, "resolve", lambda self, host: _resolved()
+    )
+
+    async def sem_espera(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(fetcher_module.asyncio, "sleep", sem_espera)
+
+    respx.get("https://site-teste.exemplo/robots.txt").mock(
+        return_value=httpx.Response(
+            200,
+            text=(
+                "User-agent: *\nDisallow: /privado\nSitemap: https://site-teste.exemplo/mapa.xml\n"
+            ),
+        )
+    )
+    respx.get("https://site-teste.exemplo/mapa.xml").mock(
+        return_value=httpx.Response(200, text="<urlset><url><loc>sem fechar")
+    )
+    respx.get(url__regex=r"https://site-teste\.exemplo/.*sitemap.*").mock(
+        return_value=httpx.Response(404)
+    )
+    publica = respx.get("https://site-teste.exemplo/").mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "1"}),
+            httpx.Response(200, html=PAGINA_BOA),
+        ]
+    )
+
+    criar = await e2e.post("/analyze", data={"url": "https://site-teste.exemplo"})
+    assert criar.status_code == 303
+
+    job_id = next(iter(jobs.jobs))
+    job = jobs.jobs[job_id]
+    aviso = job.warning_message or ""
+
+    assert job.status is JobStatus.COMPLETED  # CA-003.2: aviso, nao falha
+    assert publica.call_count == 2  # CA-003.1: 429 teve retentativa
+    assert "Sitemap nao encontrado ou invalido" in aviso  # CA-003.2
+    assert len(await pages.list_for_job(job_id)) == 1  # CA-003.3: a URL informada
+
+    painel = (await e2e.get(f"/jobs/{job_id}")).text
+    assert "⚠️" in painel
+    assert "Sitemap nao encontrado ou invalido" in painel
+
+
+@respx.mock
+async def test_url_informada_bloqueada_pelo_robots_nao_e_baixada(
+    e2e: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CA-003.3: `Disallow` no caminho informado e aviso, e nenhuma requisicao."""
+    from geo_analyzer.infrastructure.http import resolver as resolver_module
+
+    monkeypatch.setattr(
+        resolver_module.SystemHostResolver, "resolve", lambda self, host: _resolved()
+    )
+
+    respx.get("https://site-teste.exemplo/robots.txt").mock(
+        return_value=httpx.Response(200, text="User-agent: *\nDisallow: /privado\n")
+    )
+    respx.get(url__regex=r"https://site-teste\.exemplo/.*sitemap.*").mock(
+        return_value=httpx.Response(404)
+    )
+    proibida = respx.get("https://site-teste.exemplo/privado").mock(
+        return_value=httpx.Response(200, html=PAGINA_BOA)
+    )
+
+    criar = await e2e.post("/analyze", data={"url": "https://site-teste.exemplo/privado"})
+    assert criar.status_code == 303
+
+    job_id = next(iter(jobs.jobs))
+    job = jobs.jobs[job_id]
+    aviso = job.warning_message or ""
+
+    assert job.status is JobStatus.COMPLETED
+    assert proibida.call_count == 0
+    assert await pages.list_for_job(job_id) == []
+    assert "robots.txt" in aviso
+    assert "robots_disallow (1)" in aviso
+
+    # CA-003.3: listada em skipped_urls, na tela e no export
+    painel = (await e2e.get(f"/jobs/{job_id}")).text
+    assert 'id="skipped-urls"' in painel
+    assert "https://site-teste.exemplo/privado" in painel
+    export = (await e2e.get(f"/jobs/{job_id}/export?format=json")).json()
+    assert export["skipped_urls"] == [
+        {"url": "https://site-teste.exemplo/privado", "reason": "robots_disallow"}
+    ]
 
 
 async def _resolved() -> tuple[str, ...]:

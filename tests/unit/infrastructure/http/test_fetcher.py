@@ -182,6 +182,53 @@ async def test_fetch_many_isola_falha_de_uma_pagina(crawl_settings: Settings) ->
 
 
 @respx.mock
+async def test_crawl_delay_espaca_requisicoes_ao_mesmo_host(waits: list[float]) -> None:
+    """CA-003.4: a primeira sai na hora; as seguintes esperam o atraso."""
+    settings = Settings(
+        DATABASE_URL="postgresql+asyncpg://geo:geo@127.0.0.1:5433/geo_test",
+        CRAWL_CONCURRENCY=3,
+        CRAWL_DELAY_MS=500,
+        _env_file=None,  # type: ignore[call-arg]
+    )
+    respx.get(url__regex=r"https://site\.com/p\d").mock(return_value=httpx.Response(200, html=HTML))
+
+    await _fetcher(settings).fetch_many(
+        ["https://site.com/p1", "https://site.com/p2", "https://site.com/p3"]
+    )
+
+    # o relogio do loop corre de verdade (so o sleep e dublado), por isso a folga
+    assert len(waits) == 2
+    assert waits[0] == pytest.approx(0.5, abs=0.05)
+    assert waits[1] == pytest.approx(1.0, abs=0.05)
+
+
+@respx.mock
+async def test_crawl_delay_nao_espaca_hosts_diferentes(waits: list[float]) -> None:
+    settings = Settings(
+        DATABASE_URL="postgresql+asyncpg://geo:geo@127.0.0.1:5433/geo_test",
+        CRAWL_CONCURRENCY=3,
+        CRAWL_DELAY_MS=500,
+        _env_file=None,  # type: ignore[call-arg]
+    )
+    respx.get(url__regex=r"https://(a|b)\.site\.com/p").mock(
+        return_value=httpx.Response(200, html=HTML)
+    )
+
+    await _fetcher(settings).fetch_many(["https://a.site.com/p", "https://b.site.com/p"])
+
+    assert waits == []
+
+
+@respx.mock
+async def test_sem_crawl_delay_ninguem_espera(crawl_settings: Settings, waits: list[float]) -> None:
+    respx.get(url__regex=r"https://site\.com/p\d").mock(return_value=httpx.Response(200, html=HTML))
+
+    await _fetcher(crawl_settings).fetch_many(["https://site.com/p1", "https://site.com/p2"])
+
+    assert waits == []
+
+
+@respx.mock
 async def test_concorrencia_nao_passa_do_limite(crawl_settings: Settings) -> None:
     """CA-001.3: no maximo `CRAWL_CONCURRENCY` requisicoes em voo."""
     em_voo = 0

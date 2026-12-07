@@ -11,6 +11,7 @@ import pytest
 from geo_analyzer.application.queries.dashboard import PAGE_SIZE, build_dashboard
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 
 JOB = Job(id="j1", url="https://site.com/", status=JobStatus.COMPLETED, total_pages=6)
 
@@ -142,3 +143,18 @@ def test_job_sem_pagina_alguma() -> None:
     assert view.average_score is None
     assert view.top_opportunities == ()
     assert view.page_count == 1
+
+
+def test_ignoradas_chegam_a_view_e_nao_contam_como_pagina() -> None:
+    """CA-003.3: URL ignorada aparece com o motivo, fora dos contadores."""
+    ignorada = SkippedUrl(url="https://site.com/privado", reason=SkipReason.ROBOTS_DISALLOW)
+
+    view = build_dashboard(JOB, PAGINAS, skipped=[ignorada])
+
+    assert view.skipped == (ignorada,)
+    assert view.total_pages == len(PAGINAS)
+
+
+def test_rotulo_de_motivo_e_legivel() -> None:
+    assert SkipReason.ROBOTS_DISALLOW.label == "bloqueada pelo robots.txt"
+    assert SkipReason.OFF_SITE.label == "fora do domínio analisado"

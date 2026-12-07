@@ -263,7 +263,7 @@ Critérios subjetivos (`fluency_optimization`, `authoritative_tone`, `technical_
 
 ### SPEC-003 — Resiliência de Crawling e UX de Erros
 
-**Status:** ready
+**Status:** done
 **Fase:** 3 — Resiliência de Crawling e UX de Erros
 
 #### Contexto
@@ -272,7 +272,7 @@ Sites reais respondem com rate limit, erros transitórios e sitemaps malformados
 #### Critérios de Aceitação
 
 **CA-003.1 — Retry automático por código HTTP**
-- HTTP 429: respeita o header `Retry-After` (máximo 30s); até 2 tentativas
+- HTTP 429: respeita o header `Retry-After` (máximo 30s); até 2 retentativas (no máximo 3 requisições à mesma URL)
 - Erros 5xx transitórios: 1 retentativa após 2s
 - Erros de conexão/timeout: 1 retentativa
 
@@ -284,10 +284,18 @@ Sites reais respondem com rate limit, erros transitórios e sitemaps malformados
 **CA-003.3 — Fallback sem sitemap**
 - Sem sitemap utilizável, o sistema analisa pelo menos a URL informada (1 página) e registra o aviso
 - `robots.txt` com `Disallow` para o caminho informado: a página é ignorada e listada em `skipped_urls` com motivo `robots_disallow`
+- **Precedência:** o `Disallow` vence o fallback. Com a URL informada bloqueada, a descoberta volta vazia e o job conclui `completed` sem nenhuma requisição ao caminho proibido — analisar "pelo menos 1 página" nunca significa baixar o que o site proibiu
+- `skipped_urls` é persistida em `job_skipped_urls(job_id, url, reason, position)`, uma linha por URL, com motivo `robots_disallow` ou `off_site`. Aparece no dashboard (seção "URLs ignoradas na descoberta", com motivo legível) e no export: JSON em `skipped_urls: [{url, reason}]`, CSV como comentários `# skipped,<motivo>,<url>` no fim do arquivo, para não quebrar a tabela de uma linha por página
+- `jobs.warning_message` também resume a contagem por motivo (`"N URL(s) ignorada(s) na descoberta: off_site (1), robots_disallow (2)."`), para o banner ⚠️ avisar sem que o usuário precise rolar a página
+- Idempotente por `(job_id, url)`: um job reassumido refaz a descoberta sem duplicar a lista (CA-014.3)
 
 **CA-003.4 — Respeito ao robots.txt**
 - O crawler lê e respeita `robots.txt` por padrão; `RESPECT_ROBOTS_TXT=false` permite desativar (uso em site próprio)
 - `CRAWL_DELAY_MS` (default: 0) insere pausa entre requisições ao mesmo host
+- O espaçamento é **por host e sob lock** (`_HostThrottle`), não um `sleep` antes de cada requisição: com `CRAWL_CONCURRENCY > 1`, N corrotinas dormiriam em paralelo e sairiam juntas. A garantia é de intervalo mínimo entre requisições ao mesmo host; hosts distintos não esperam um pelo outro
+
+#### Restrições Técnicas
+- Migração `0015_skipped_urls`: tabela `job_skipped_urls(id, job_id FK jobs ON DELETE CASCADE, url, reason, position, created_at)` + `UNIQUE(job_id, url)`. Leva o próximo número livre porque `0003`–`0014` já estão reservados para as Fases 4 a 15; encadeia depois de `0001_initial`
 
 #### Dependências
 - SPEC-001
