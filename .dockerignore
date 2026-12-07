@@ -1,0 +1,22 @@
+# Segredos nunca entram na imagem: o compose injeta o .env em tempo de execucao.
+.env
+.env.*
+!.env.example
+
+# Ambiente e caches locais
+.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+pdf-cache/
+.pgdata/
+*.log
+
+# Nada disso e necessario para rodar
+.git/
+.github/
+tests/
+docs/

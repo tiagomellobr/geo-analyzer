@@ -8,6 +8,7 @@ teste verifique a orquestracao e nao so o resultado final.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import UTC, datetime
 
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
@@ -73,6 +74,49 @@ class InMemoryJobRepository:
 
     async def list_skipped(self, job_id: str) -> Sequence[SkippedUrl]:
         return list(self.skipped.get(job_id, []))
+
+    async def claim_next_pending(self) -> Job | None:
+        """Mais antigo primeiro (ordem de insercao quando `created_at` falta)."""
+        pending = [job for job in self.jobs.values() if job.status is JobStatus.PENDING]
+        if not pending:
+            return None
+        oldest = min(pending, key=lambda job: job.created_at or datetime.min.replace(tzinfo=UTC))
+        claimed = oldest.claimed(now=datetime.now(UTC))
+        return await self.save(claimed)
+
+    async def return_to_queue(self, job_id: str) -> bool:
+        job = self.jobs.get(job_id)
+        if job is None or job.status.is_terminal:
+            return False
+        await self.save(job.returned_to_queue(now=datetime.now(UTC)))
+        return True
+
+
+class InMemoryWorkerHeartbeats:
+    """`WorkerHeartbeats` com relogio controlado pelo teste."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.seen: dict[str, float] = {}
+        self.beats: list[str] = []
+
+    async def beat(self, worker_id: str) -> None:
+        self.seen[worker_id] = self.now
+        self.beats.append(worker_id)
+
+    async def remove(self, worker_id: str) -> None:
+        self.seen.pop(worker_id, None)
+
+    async def seconds_since_last_beat(self) -> float | None:
+        if not self.seen:
+            return None
+        return self.now - max(self.seen.values())
+
+    async def prune(self, *, older_than_secs: float) -> int:
+        dead = [w for w, at in self.seen.items() if self.now - at > older_than_secs]
+        for worker_id in dead:
+            del self.seen[worker_id]
+        return len(dead)
 
 
 class InMemoryPageRepository:

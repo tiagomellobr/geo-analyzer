@@ -54,6 +54,46 @@ class JobRepository(Protocol):
         """URLs ignoradas do job, na ordem em que foram descobertas."""
         ...
 
+    async def claim_next_pending(self) -> Job | None:
+        """Assume o job `pending` mais antigo, ou devolve None com a fila vazia.
+
+        Atomico: o job sai de `pending` (`Job.claimed`) na mesma operacao que o
+        seleciona, de modo que dois workers nunca assumem o mesmo job.
+        """
+        ...
+
+    async def return_to_queue(self, job_id: str) -> bool:
+        """Devolve um job em andamento para `pending` (`Job.returned_to_queue`).
+
+        False se o job nao existe ou ja terminou: job concluido nao volta.
+        """
+        ...
+
+
+class WorkerHeartbeats(Protocol):
+    """Sinais de vida dos workers (CA-005.3, CA-005.7).
+
+    A idade do ultimo sinal e medida pela mesma fonte que gravou o sinal (o
+    relogio do banco), para que relogios divergentes entre web e worker nao
+    produzam falso "stale".
+    """
+
+    async def beat(self, worker_id: str) -> None:
+        """Registra que o worker esta vivo agora."""
+        ...
+
+    async def remove(self, worker_id: str) -> None:
+        """Retira o worker encerrado de forma limpa."""
+        ...
+
+    async def seconds_since_last_beat(self) -> float | None:
+        """Segundos desde o sinal mais recente de qualquer worker; None se nenhum."""
+        ...
+
+    async def prune(self, *, older_than_secs: float) -> int:
+        """Apaga registros de workers mortos ha mais de `older_than_secs`."""
+        ...
+
 
 class PageRepository(Protocol):
     """Paginas analisadas e os resultados por criterio."""

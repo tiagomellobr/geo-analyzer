@@ -16,10 +16,11 @@ from datetime import UTC, datetime
 from typing import Annotated
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, BackgroundTasks, Form, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from geo_analyzer.application.queries.dashboard import build_dashboard
+from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
 from geo_analyzer.domain.criteria.catalog import (
     PAPER_DELTA_SUM,
     antipattern_names,
@@ -29,17 +30,41 @@ from geo_analyzer.domain.criteria.catalog import (
 from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, available_profiles
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.errors import UrlPolicyError
+from geo_analyzer.interface.deadline import within
 from geo_analyzer.interface.deps import (
     HostResolverDep,
     JobRepositoryDep,
     PageRepositoryDep,
     PdfCacheDep,
-    RunnerDep,
+    QueueNotifierDep,
     SettingsDep,
+    WorkerHeartbeatsDep,
 )
 from geo_analyzer.interface.templating import build_templates
 
-router = APIRouter(include_in_schema=False)
+WORKER_PROBE_TIMEOUT_SECS = 2.0
+
+
+async def flag_missing_worker(
+    request: Request, settings: SettingsDep, heartbeats: WorkerHeartbeatsDep
+) -> None:
+    """CA-005.3: sem worker embutido e sem heartbeat nos ultimos 60s, a UI avisa.
+
+    O resultado vai em `request.state.worker_missing`, lido pelo `base.html`.
+    Falha ao consultar nao vira aviso: banco fora e outro problema, com outra
+    mensagem (`/healthz`), e a pagina nao pode cair por causa do banner.
+    """
+    request.state.worker_missing = False
+    if settings.RUN_EMBEDDED_WORKER or heartbeats is None:
+        return
+    try:
+        age = await within(heartbeats.seconds_since_last_beat(), seconds=WORKER_PROBE_TIMEOUT_SECS)
+    except Exception:  # noqa: BLE001
+        return
+    request.state.worker_missing = classify_worker(age) is not WorkerHealth.OK
+
+
+router = APIRouter(include_in_schema=False, dependencies=[Depends(flag_missing_worker)])
 templates = build_templates()
 
 RECENT_JOBS = 20
@@ -93,15 +118,14 @@ async def about_score(request: Request) -> HTMLResponse:
 @router.post("/analyze", response_model=None)
 async def analyze(
     request: Request,
-    background: BackgroundTasks,
     jobs: JobRepositoryDep,
-    runner: RunnerDep,
+    queue: QueueNotifierDep,
     settings: SettingsDep,
     resolver: HostResolverDep,
     url: Annotated[str, Form()],
     weight_profile: Annotated[str, Form()] = DEFAULT_PROFILE,
 ) -> HTMLResponse | RedirectResponse:
-    """Cria o job e dispara a analise em background.
+    """Cria o job como `pending` e volta; quem o processa e o worker (CA-005.3).
 
     A checagem de SSRF da CA-001.2 acontece **aqui**, apos resolver o DNS: host
     privado, loopback, link-local ou que nao resolve devolve 400 e nenhum job e
@@ -134,7 +158,8 @@ async def analyze(
             created_at=datetime.now(UTC),
         )
     )
-    background.add_task(runner.run, job.id)
+    if queue is not None:
+        queue.notify()
     return RedirectResponse(f"/jobs/{job.id}/progress", status_code=303)
 
 

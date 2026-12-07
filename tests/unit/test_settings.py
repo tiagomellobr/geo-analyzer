@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
-from geo_analyzer.settings import Settings
+from geo_analyzer.settings import ConfigError, Settings, load_settings, mask_url_password
 
 VALID_URL = "postgresql+asyncpg://geo:geo@127.0.0.1:5433/geo_analyzer"
 
@@ -102,3 +104,89 @@ class TestSegredos:
         s = _settings(DATABASE_URL=VALID_URL, OPENROUTER_API_KEY="sk-or-supersecreto")
         assert "supersecreto" not in repr(s)
         assert "supersecreto" not in str(s.OPENROUTER_API_KEY)
+
+
+class TestCargaNaSubida:
+    """CA-005.5 — configuracao invalida aborta nomeando a variavel."""
+
+    def test_sem_database_url_aborta_com_mensagem_legivel(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.chdir(tmp_path)  # sem .env no diretorio
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+
+        with pytest.raises(ConfigError) as exc:
+            load_settings()
+
+        mensagem = str(exc.value)
+        assert "DATABASE_URL: variavel obrigatoria ausente" in mensagem
+        assert ".env.example" in mensagem
+        assert "Traceback" not in mensagem
+
+    def test_valor_invalido_nomeia_a_variavel_sem_repetir_o_valor(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("DATABASE_URL", "postgresql://geo:senha-secreta@db/geo")
+        monkeypatch.setenv("APP_PORT", "oitenta")
+
+        with pytest.raises(ConfigError) as exc:
+            load_settings()
+
+        mensagem = str(exc.value)
+        assert "DATABASE_URL: valor invalido" in mensagem
+        assert "APP_PORT: valor invalido" in mensagem
+        assert "senha-secreta" not in mensagem
+        assert "oitenta" not in mensagem
+
+    def test_config_error_encerra_o_processo_com_codigo_1(self) -> None:
+        """`SystemExit` com mensagem: o interpretador imprime e sai com 1."""
+        erro = ConfigError("x")
+        assert isinstance(erro, SystemExit)
+        assert not isinstance(erro, Exception)
+
+
+class TestMascaramento:
+    """T-005.7 — segredos nunca aparecem no log de configuracao."""
+
+    def test_segredos_definidos_viram_asteriscos(self) -> None:
+        s = _settings(
+            DATABASE_URL="postgresql+asyncpg://geo:senha-do-banco@db:5432/geo",
+            OPENROUTER_API_KEY="sk-or-chave-real",
+            API_KEY="chave-da-api",
+        )
+
+        exibido = s.masked()
+        texto = " ".join(exibido.values())
+
+        assert exibido["OPENROUTER_API_KEY"] == "***"
+        assert exibido["API_KEY"] == "***"
+        assert exibido["DATABASE_URL"] == "postgresql+asyncpg://geo:***@db:5432/geo"
+        for segredo in ("senha-do-banco", "sk-or-chave-real", "chave-da-api"):
+            assert segredo not in texto
+
+    def test_segredo_vazio_continua_vazio(self) -> None:
+        exibido = _settings(DATABASE_URL=VALID_URL).masked()
+        assert exibido["OPENROUTER_API_KEY"] == ""
+        assert exibido["API_KEY"] == ""
+
+    def test_toda_variavel_aparece(self) -> None:
+        assert set(_settings(DATABASE_URL=VALID_URL).masked()) == set(Settings.model_fields)
+
+    def test_url_sem_senha_fica_igual(self) -> None:
+        url = "postgresql+asyncpg://geo@db/geo"
+        assert mask_url_password(url) == url
+
+
+class TestExposicao:
+    @pytest.mark.parametrize(
+        ("host", "api_key", "exposto"),
+        [
+            ("0.0.0.0", "", True),
+            ("0.0.0.0", "chave", False),
+            ("127.0.0.1", "", False),
+        ],
+    )
+    def test_exposto_sem_api_key(self, host: str, api_key: str, exposto: bool) -> None:
+        s = _settings(DATABASE_URL=VALID_URL, APP_HOST=host, API_KEY=api_key)
+        assert s.exposed_without_api_key is exposto

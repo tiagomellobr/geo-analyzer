@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.page import Heading, Link, PageContent
+from geo_analyzer.settings import Settings
 
 
 def page_content(
@@ -73,3 +74,11 @@ def all_scored_at(score: float) -> dict[CriterionName, CriterionResult]:
         details="sem stuffing",
     )
     return built
+
+
+def settings_with(base: Settings, **overrides: object) -> Settings:
+    """Copia de `base` com `overrides` **validados** (`model_copy` nao valida:
+    uma string em campo `SecretStr` passaria crua)."""
+    values = {name: getattr(base, name) for name in type(base).model_fields}
+    values.update(overrides)
+    return Settings(_env_file=None, **values)  # type: ignore[call-arg, arg-type]

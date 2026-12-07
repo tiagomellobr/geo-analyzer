@@ -1,12 +1,21 @@
-# Fase 0: apenas o PostgreSQL de desenvolvimento.
-# O servico `app` entra na Fase 5 (T-005.5), junto com o Dockerfile.
+# GEO Analyzer — app + PostgreSQL (CA-005.4).
+#
+#   cp .env.example .env
+#   docker compose up -d          # app em http://127.0.0.1:8000
+#
+# So o PostgreSQL (desenvolvimento nativo, `make db-up`):
+#   docker compose up -d postgres  # porta 5433 no host
+#
+# As duas portas sao publicadas apenas em 127.0.0.1. Para expor em um servidor,
+# leia "Expondo em um servidor" no README antes de mudar isso.
+
 services:
   postgres:
     image: postgres:16-alpine
     container_name: geo-analyzer-db
     environment:
       POSTGRES_USER: geo
-      POSTGRES_PASSWORD: geo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-geo}
       POSTGRES_DB: geo_analyzer
     ports:
       # 5433 no host para nao colidir com um PostgreSQL ja instalado
@@ -18,6 +27,38 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    restart: unless-stopped
+
+  app:
+    build: .
+    image: geo-analyzer:local
+    container_name: geo-analyzer-app
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Dentro da rede do compose o banco e o servico `postgres`, porta 5432:
+      # o DATABASE_URL do .env (127.0.0.1:5433, para uso nativo) nao vale aqui.
+      DATABASE_URL: postgresql+asyncpg://geo:${POSTGRES_PASSWORD:-geo}@postgres:5432/geo_analyzer
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8000"
+      PDF_CACHE_DIR: /tmp/geo-analyzer-pdf
+    ports:
+      - "127.0.0.1:${APP_PUBLISH_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
 
 volumes:
   pgdata:

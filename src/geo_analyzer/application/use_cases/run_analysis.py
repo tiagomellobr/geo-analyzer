@@ -6,7 +6,8 @@ por portas: nao conhece httpx, SQLAlchemy nem OpenRouter.
 Regras que o fluxo garante:
 
 - o job caminha `pending -> discovering -> selecting -> crawling -> analyzing ->
-  completed`, com o status gravado em cada etapa para o SSE ler (CA-001.6);
+  completed`, com o status gravado em cada etapa para o SSE ler (CA-001.6); o
+  job assumido pelo worker ja chega em `discovering`;
 - falha de uma pagina nao aborta o job (CA-001.3): a pagina e gravada com
   `fetch_error` e o laco continua;
 - sitemap ausente ou invalido conclui como `completed` com aviso (CA-003.2);
@@ -144,7 +145,9 @@ class RunAnalysisUseCase:
     # ------------------------------------------------------------- internals
 
     async def _run(self, job: Job, urls: Sequence[str] | None) -> Job:
-        job = await self._advance(job, JobStatus.DISCOVERING)
+        # O worker assume o job da fila ja em `discovering` (`Job.claimed`).
+        if job.status is not JobStatus.DISCOVERING:
+            job = await self._advance(job, JobStatus.DISCOVERING)
 
         warning: str | None = None
         skipped: tuple[tuple[str, str], ...] = ()

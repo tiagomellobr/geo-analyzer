@@ -113,3 +113,22 @@ class Job:
             changes["warning_message"] = warning_message
 
         return replace(self, **changes)  # type: ignore[arg-type]
+
+    def claimed(self, *, now: datetime | None = None) -> Job:
+        """Job assumido por um worker: sai da fila (`pending -> discovering`) e
+        conta mais uma tentativa."""
+        return replace(
+            self.transition_to(JobStatus.DISCOVERING, now=now), attempts=self.attempts + 1
+        )
+
+    def returned_to_queue(self, *, now: datetime | None = None) -> Job:
+        """Devolve o job em andamento para `pending`.
+
+        Usado quando o worker e encerrado no meio do processamento: o job volta
+        para a fila e o proximo worker o retoma, sem baixar de novo as paginas
+        ja gravadas (CA-014.3). Nao e uma transicao do ciclo de vida normal, por
+        isso nao esta em `ALLOWED_TRANSITIONS`. Job terminado nao volta.
+        """
+        if self.status.is_terminal:
+            raise InvalidStatusTransition(f"job {self.status.value} nao pode voltar para a fila")
+        return replace(self, status=JobStatus.PENDING, updated_at=now)

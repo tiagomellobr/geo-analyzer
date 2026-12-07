@@ -1,7 +1,8 @@
 """End-to-end: POST /analyze -> crawl -> critérios -> dashboard.
 
 Rede mockada com respx; repositorios em memoria. E o unico teste que exercita o
-caminho completo, incluindo o `AnalysisRunner` real (background task).
+caminho completo, incluindo o `AnalysisRunner` real, executado pelo `Worker` que consome a fila
+(a rota so enfileira, CA-005.3).
 
 Cobre a Fase 1 (fluxo do MVP) e a Fase 3 (sitemap invalido, 429 e robots.txt
 concluindo o job como `completed` com aviso, nunca `failed`).
@@ -23,12 +24,13 @@ from geo_analyzer.interface.deps import (
     get_host_resolver,
     get_job_repository,
     get_page_repository,
-    get_runner,
+    get_queue_notifier,
 )
 from geo_analyzer.interface.runner import AnalysisRunner
 from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
-from tests.doubles import InMemoryJobRepository, InMemoryPageRepository
+from geo_analyzer.worker import Worker
+from tests.doubles import InMemoryJobRepository, InMemoryPageRepository, InMemoryWorkerHeartbeats
 
 SITEMAP = """<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -81,15 +83,26 @@ def settings() -> Settings:
 
 
 @pytest.fixture
-def e2e_app(
+def worker(
     jobs: InMemoryJobRepository, pages: InMemoryPageRepository, settings: Settings
+) -> Worker:
+    """Worker real sobre os repositorios em memoria; o teste o aciona."""
+    runner = AnalysisRunner(settings=settings, jobs=jobs, pages=pages, llm=None)
+    return Worker(jobs=jobs, runner=runner, heartbeats=InMemoryWorkerHeartbeats(), concurrency=1)
+
+
+@pytest.fixture
+def e2e_app(
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    settings: Settings,
+    worker: Worker,
 ) -> FastAPI:
     """App com o runner real e os repositorios em memoria."""
     app = create_app(settings)
-    runner = AnalysisRunner(settings=settings, jobs=jobs, pages=pages, llm=None)
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
-    app.dependency_overrides[get_runner] = lambda: runner
+    app.dependency_overrides[get_queue_notifier] = lambda: worker
     # sem lifespan, o state nao tem resolver: usa a classe real, cujo `resolve` o
     # teste monkeypatcha para nao fazer DNS
     app.dependency_overrides[get_host_resolver] = SystemHostResolver
@@ -122,6 +135,7 @@ def _mock_site() -> None:
 @respx.mock
 async def test_fluxo_completo_do_mvp(
     e2e: AsyncClient,
+    worker: Worker,
     jobs: InMemoryJobRepository,
     pages: InMemoryPageRepository,
     monkeypatch: pytest.MonkeyPatch,
@@ -136,9 +150,9 @@ async def test_fluxo_completo_do_mvp(
     )
     _mock_site()
 
-    # POST /analyze: o BackgroundTasks roda antes do ASGITransport devolver a resposta
     criar = await e2e.post("/analyze", data={"url": "https://site-teste.exemplo"})
     assert criar.status_code == 303
+    assert await worker.process_next() is True
 
     job_id = next(iter(jobs.jobs))
     job = jobs.jobs[job_id]
@@ -179,6 +193,7 @@ async def test_fluxo_completo_do_mvp(
 @respx.mock
 async def test_sitemap_invalido_robots_e_429_concluem_com_aviso(
     e2e: AsyncClient,
+    worker: Worker,
     jobs: InMemoryJobRepository,
     pages: InMemoryPageRepository,
     monkeypatch: pytest.MonkeyPatch,
@@ -223,6 +238,7 @@ async def test_sitemap_invalido_robots_e_429_concluem_com_aviso(
 
     criar = await e2e.post("/analyze", data={"url": "https://site-teste.exemplo"})
     assert criar.status_code == 303
+    assert await worker.process_next() is True
 
     job_id = next(iter(jobs.jobs))
     job = jobs.jobs[job_id]
@@ -241,6 +257,7 @@ async def test_sitemap_invalido_robots_e_429_concluem_com_aviso(
 @respx.mock
 async def test_url_informada_bloqueada_pelo_robots_nao_e_baixada(
     e2e: AsyncClient,
+    worker: Worker,
     jobs: InMemoryJobRepository,
     pages: InMemoryPageRepository,
     monkeypatch: pytest.MonkeyPatch,
@@ -264,6 +281,7 @@ async def test_url_informada_bloqueada_pelo_robots_nao_e_baixada(
 
     criar = await e2e.post("/analyze", data={"url": "https://site-teste.exemplo/privado"})
     assert criar.status_code == 303
+    assert await worker.process_next() is True
 
     job_id = next(iter(jobs.jobs))
     job = jobs.jobs[job_id]

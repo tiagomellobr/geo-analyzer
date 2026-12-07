@@ -1,0 +1,140 @@
+"""Montagem dos recursos de longa duracao, comum ao processo web e ao worker.
+
+O processo web (lifespan do FastAPI) e o worker separado (`make worker`) sobem
+exatamente as mesmas pecas: engine do banco, repositorios, gateway de LLM com a
+verificacao de modelo (CA-002.3) e o `AnalysisRunner`. Montar em um lugar so
+garante que um job processado pelo worker embutido e pelo separado e
+processado do mesmo jeito.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from geo_analyzer.domain.ports.llm import LlmGateway
+from geo_analyzer.infrastructure.db.engine import create_engine, create_session_factory
+from geo_analyzer.infrastructure.db.repositories import (
+    SqlJobRepository,
+    SqlPageRepository,
+    SqlWorkerHeartbeats,
+)
+from geo_analyzer.infrastructure.llm.availability import ModelCheck, check_model
+from geo_analyzer.infrastructure.llm.factory import build_llm_gateway
+from geo_analyzer.infrastructure.llm.openrouter import OpenRouterGateway
+from geo_analyzer.interface.runner import AnalysisRunner
+from geo_analyzer.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+MODEL_CHECK_TIMEOUT_SECS = 10.0
+
+EXPOSED_WITHOUT_API_KEY_WARNING = (
+    "App exposto em todas as interfaces sem API_KEY — "
+    "proteja o acesso por reverse proxy ou firewall"
+)
+"""Texto literal da CA-005.8."""
+
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+
+
+@dataclass(slots=True)
+class Runtime:
+    """Tudo o que um processo precisa para atender requisicoes e rodar jobs."""
+
+    settings: Settings
+    engine: AsyncEngine
+    session_factory: async_sessionmaker[AsyncSession]
+    jobs: SqlJobRepository
+    pages: SqlPageRepository
+    heartbeats: SqlWorkerHeartbeats
+    llm_gateway: LlmGateway
+    model_check: ModelCheck
+    runner: AnalysisRunner
+
+
+@asynccontextmanager
+async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
+    """Abre engine e gateway de LLM; fecha os dois na saida."""
+    engine = create_engine(settings)
+    session_factory = create_session_factory(engine)
+    http_gateway, llm_gateway = build_llm_gateway(settings, session_factory=session_factory)
+    try:
+        model_check = await check_model_on_boot(http_gateway)
+        jobs = SqlJobRepository(session_factory)
+        pages = SqlPageRepository(session_factory)
+        # CA-002.3: modelo inutilizavel significa modo heuristico de verdade.
+        # Deixar o gateway ligado custaria 4 chamadas fadadas ao erro por pagina.
+        runner = AnalysisRunner(
+            settings=settings,
+            jobs=jobs,
+            pages=pages,
+            llm=llm_gateway,
+            llm_disabled_warning=llm_disabled_warning(model_check),
+        )
+        yield Runtime(
+            settings=settings,
+            engine=engine,
+            session_factory=session_factory,
+            jobs=jobs,
+            pages=pages,
+            heartbeats=SqlWorkerHeartbeats(session_factory),
+            llm_gateway=llm_gateway,
+            model_check=model_check,
+            runner=runner,
+        )
+    finally:
+        await http_gateway.aclose()
+        await engine.dispose()
+
+
+def llm_disabled_warning(check: ModelCheck) -> str | None:
+    """Motivo para desligar a IA, ou None quando vale tentar usa-la.
+
+    Chave ausente nao entra aqui: nesse caso o proprio gateway se declara
+    desabilitado e o aviso padrao da CA-002.2 ja e o correto.
+    """
+    if check.checked and check.available is False:
+        return f"Análise de IA desabilitada: {check.detail}"
+    return None
+
+
+async def check_model_on_boot(http_gateway: OpenRouterGateway) -> ModelCheck:
+    """Verificacao do modelo na subida (CA-002.3). Nunca aborta o boot."""
+    try:
+        return await asyncio.wait_for(check_model(http_gateway), timeout=MODEL_CHECK_TIMEOUT_SECS)
+    except Exception as exc:  # noqa: BLE001 - boot nao falha por verificacao de modelo
+        detail = f"verificacao do modelo nao concluiu: {exc.__class__.__name__}"
+        logger.warning("%s; o app segue no ar em modo heuristico se as chamadas falharem", detail)
+        return ModelCheck(model=http_gateway.model, checked=True, available=None, detail=detail)
+
+
+def configure_logging(settings: Settings) -> None:
+    """Log em texto no stderr, no nivel de `LOG_LEVEL`.
+
+    So configura se ninguem configurou antes (uvicorn com `--log-config`,
+    pytest): `basicConfig` nao mexe em logger raiz que ja tem handler.
+    """
+    logging.basicConfig(level=settings.LOG_LEVEL.upper(), format=LOG_FORMAT)
+
+
+def log_config(settings: Settings, *, process: str) -> None:
+    """Configuracao efetiva na subida, com segredos mascarados (T-005.7)."""
+    shown = " ".join(f"{name}={value}" for name, value in settings.masked().items())
+    logger.info("%s: configuracao %s", process, shown)
+
+
+def warn_if_exposed(settings: Settings) -> bool:
+    """CA-005.8: bind em todas as interfaces sem `API_KEY` gera `warning` na subida.
+
+    So o processo web chama: e ele que abre a porta.
+    """
+    if not settings.exposed_without_api_key:
+        return False
+    logger.warning(EXPOSED_WITHOUT_API_KEY_WARNING)
+    return True

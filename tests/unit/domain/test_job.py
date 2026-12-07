@@ -135,3 +135,39 @@ class TestJobProgresso:
     def test_percentual_nao_passa_de_100(self) -> None:
         job = Job(id="j", url="https://e.com", total_pages=5, processed_pages=9)
         assert job.progress_percent == 100
+
+
+class TestFila:
+    """T-005.8 — o worker assume e devolve jobs da fila."""
+
+    def test_assumir_sai_de_pending_e_conta_tentativa(self) -> None:
+        assumido = _job().claimed(now=NOW)
+
+        assert assumido.status is JobStatus.DISCOVERING
+        assert assumido.attempts == 1
+        assert assumido.updated_at == NOW
+
+    def test_so_job_pending_pode_ser_assumido(self) -> None:
+        with pytest.raises(InvalidStatusTransition):
+            _job(JobStatus.CRAWLING).claimed(now=NOW)
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            JobStatus.DISCOVERING,
+            JobStatus.SELECTING,
+            JobStatus.CRAWLING,
+            JobStatus.ANALYZING,
+            JobStatus.QUEUED_DOMAIN_LIMIT,
+        ],
+    )
+    def test_job_em_andamento_volta_para_a_fila(self, status: JobStatus) -> None:
+        devolvido = _job(status).returned_to_queue(now=NOW)
+
+        assert devolvido.status is JobStatus.PENDING
+        assert devolvido.updated_at == NOW
+
+    @pytest.mark.parametrize("status", [JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED])
+    def test_job_terminado_nao_volta(self, status: JobStatus) -> None:
+        with pytest.raises(InvalidStatusTransition):
+            _job(status).returned_to_queue(now=NOW)

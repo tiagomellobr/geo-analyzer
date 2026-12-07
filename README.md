@@ -2,35 +2,400 @@
 
 Analisador de conteúdo para **Generative Engine Optimization (GEO)**, baseado no paper
 [_GEO: Generative Engine Optimization_](https://arxiv.org/abs/2311.09735) (Aggarwal et al., KDD '24).
+Você informa um site; o app descobre as páginas pelo sitemap, baixa cada uma, avalia os critérios
+do estudo e mostra um GEO Score por página, com exportação em CSV, JSON e PDF.
 
 Aplicação **self-hosted e single-user**: roda na sua máquina ou no seu servidor.
 Sem login, sem contas, sem planos — você instala e roda tudo.
 
-> **Estado:** em desenvolvimento, Fase 0 (fundação) concluída.
-> Plano: [`docs/plan.md`](docs/plan.md) · Especificações: [`docs/specs.md`](docs/specs.md) · Tarefas: [`docs/tasks.md`](docs/tasks.md)
->
-> Este README é a versão mínima para instalar e rodar. A documentação completa de
-> instalação é a tarefa T-005.2 (Fase 5).
+> Plano: [`docs/plan.md`](docs/plan.md) · Especificações: [`docs/specs.md`](docs/specs.md) ·
+> Tarefas: [`docs/tasks.md`](docs/tasks.md)
+
+**Sumário:** [Pré-requisitos](#pré-requisitos) · [Instalação com Docker](#instalação-com-docker) ·
+[Instalação nativa](#instalação-nativa) · [Configuração](#configuração) ·
+[Rodando em um servidor](#rodando-em-um-servidor) · [Expondo em um servidor](#expondo-em-um-servidor) ·
+[Usando pela linha de comando](#usando-pela-linha-de-comando-curl) · [Health check](#health-check) ·
+[Backup e restauração](#backup-e-restauração) · [Atualizando](#atualizando) ·
+[Problemas comuns](#problemas-comuns) · [Desenvolvimento](#desenvolvimento)
+
+---
 
 ## Pré-requisitos
 
-- **Python 3.12+** — ou [uv](https://docs.astral.sh/uv/), que baixa a versão certa sozinho
-- **PostgreSQL 16** — ou Docker, para subir o banco com um comando
+Escolha **um** dos dois caminhos.
 
-## Instalação
+**Caminho Docker** (o mais simples): só **Docker** e **Docker Compose** (v2.24 ou mais novo,
+o `docker compose` que vem com o Docker atual). Python e PostgreSQL rodam dentro dos containers.
+
+**Caminho nativo:**
+
+| Ferramenta | Versão | Observação |
+|---|---|---|
+| Python | 3.12 ou mais novo | Ou o [uv](https://docs.astral.sh/uv/), que baixa o Python 3.12 sozinho |
+| PostgreSQL | 16 | Local, num servidor seu, ou em container (`make db-up` sobe um com Docker) |
+| git | qualquer | Para baixar o código |
+| make | qualquer | Já vem no Linux e no macOS (Xcode Command Line Tools) |
+| Docker | opcional | Só se quiser o PostgreSQL em container |
+
+Para usar a análise por IA você precisa de uma chave do [OpenRouter](https://openrouter.ai/keys).
+Ela é **opcional**: sem chave o app funciona inteiro, com os critérios subjetivos avaliados por
+heurística e sem os resumos de IA.
+
+---
+
+## Instalação com Docker
 
 ```bash
-cp .env.example .env     # edite DATABASE_URL se não usar o banco do compose
-make install             # cria .venv e instala as dependências
-make db-up               # sobe o PostgreSQL via Docker (porta 5433)
-make migrate             # aplica as migrações
-make dev                 # http://127.0.0.1:8000
+git clone <url-do-repositorio> geo-analyzer
+cd geo-analyzer
+cp .env.example .env          # opcional: coloque OPENROUTER_API_KEY aqui
+docker compose up -d
 ```
+
+Pronto: abra <http://127.0.0.1:8000>.
+
+O que acontece:
+
+- sobem dois serviços, `app` e `postgres`; os dados ficam no volume `pgdata` e sobrevivem a
+  `docker compose down` e a reinícios;
+- o `app` espera o banco, aplica as migrações (`alembic upgrade head`) e só então inicia o servidor;
+- o worker roda **dentro** do `app` (`RUN_EMBEDDED_WORKER=true`), então não há um terceiro serviço;
+- as duas portas ficam presas a `127.0.0.1` no host: nada fica acessível pela rede.
+
+Comandos do dia a dia:
+
+```bash
+docker compose ps                  # estado; o app aparece "healthy" quando /healthz responde 200
+docker compose logs -f app         # logs do app
+docker compose down                # para tudo (os dados ficam no volume)
+docker compose up -d --build       # recompila a imagem depois de atualizar o código
+```
+
+Dentro do compose o `DATABASE_URL` do `.env` é ignorado: o app sempre fala com o serviço `postgres`.
+Para trocar a senha do banco, defina `POSTGRES_PASSWORD` no `.env` **antes** do primeiro
+`docker compose up` (o PostgreSQL só lê essa variável ao criar o volume). Para publicar o app em
+outra porta do host, defina `APP_PUBLISH_PORT` (ex.: `APP_PUBLISH_PORT=8080`).
+
+> O log do app mostra, na subida, o aviso *"App exposto em todas as interfaces sem API_KEY"*.
+> Ele é verdadeiro **dentro** do container (o servidor escuta em `0.0.0.0` para o Docker
+> conseguir encaminhar a porta), mas o compose só publica a porta em `127.0.0.1` do host.
+> Antes de mudar isso, leia [Expondo em um servidor](#expondo-em-um-servidor).
+
+---
+
+## Instalação nativa
+
+```bash
+git clone <url-do-repositorio> geo-analyzer
+cd geo-analyzer
+cp .env.example .env     # 1. configuração
+make install             # 2. cria .venv e instala as dependências
+make db-up               # 3. (opcional) PostgreSQL 16 via Docker, na porta 5433
+make migrate             # 4. cria as tabelas
+make dev                 # 5. http://127.0.0.1:8000
+```
+
+Passo a passo:
+
+1. **`.env`** — o único valor obrigatório é `DATABASE_URL`. O do exemplo já aponta para o banco
+   que o `make db-up` sobe. Se você usa um PostgreSQL seu, crie o banco e ajuste a linha:
+
+   ```bash
+   createdb geo_analyzer   # ou: psql -c "CREATE DATABASE geo_analyzer"
+   ```
+
+   ```dotenv
+   DATABASE_URL=postgresql+asyncpg://USUARIO:SENHA@localhost:5432/geo_analyzer
+   ```
+
+   O prefixo `postgresql+asyncpg://` é obrigatório.
+
+2. **`make install`** — com o `uv` instalado, ele baixa o Python 3.12 se precisar. Sem o `uv`, usa
+   o `python3` do sistema e para com uma mensagem clara se ele for mais velho que 3.12.
+
+3. **`make db-up`** — só se você não tem PostgreSQL. Sobe o serviço `postgres` do
+   `docker-compose.yml` em `127.0.0.1:5433` (porta diferente da padrão para não colidir com um
+   PostgreSQL já instalado). `make db-down` para; os dados ficam no volume.
+
+4. **`make migrate`** — primeiro confere se `DATABASE_URL` existe e se o banco responde; se não,
+   diz o que está errado (sem mostrar a senha) e para. Depois aplica as migrações. É seguro rodar
+   de novo a qualquer momento.
+
+5. **`make dev`** — servidor com recarga automática em `127.0.0.1:8000`, com o worker embutido:
+   uma análise criada na interface é processada no mesmo processo, sem nada extra para rodar.
 
 `make help` lista todos os alvos.
 
-Sem `OPENROUTER_API_KEY` no `.env` o app funciona: os critérios subjetivos usam
-fallback heurístico e os recursos de IA ficam desabilitados.
+---
+
+## Configuração
+
+Toda a configuração vem do `.env` (ou de variáveis de ambiente, que têm precedência). O
+[`.env.example`](.env.example) lista **todas** as variáveis, cada uma com comentário e valor
+padrão; a tabela completa está na CA-005.6 de [`docs/specs.md`](docs/specs.md). As que você mais
+deve querer mexer:
+
+| Variável | Padrão | Para quê |
+|---|---|---|
+| `DATABASE_URL` | — (obrigatória) | Conexão com o PostgreSQL |
+| `OPENROUTER_API_KEY` | vazia | Liga a análise por IA. Vazia = modo heurístico |
+| `OPENROUTER_MODEL` | `google/gemini-2.0-flash-001` | Modelo usado. Conferido na subida; se não existir para a sua chave, a IA é desligada com aviso |
+| `MAX_PAGES_PER_JOB` | `100` | Páginas analisadas por site |
+| `WEIGHT_PROFILE` | `geral` | Perfil de pesos padrão do score |
+| `RUN_EMBEDDED_WORKER` | `true` | `true`: o servidor web também processa análises. `false`: rode `make worker` |
+| `WORKER_CONCURRENCY` | `2` | Análises simultâneas por processo worker |
+| `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | Endereço do `make run` |
+| `API_KEY` | vazia | Chave exigida pela API `/api/v1` (Fase 13) |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warning` ou `error` |
+
+Variável ausente ou com valor inválido impede a subida, com uma mensagem que nomeia a variável:
+
+```text
+Configuracao invalida. Corrija o .env (modelo: .env.example) ou o ambiente:
+  - APP_PORT: valor invalido (Input should be a valid integer, unable to parse string as an integer)
+```
+
+Na subida, o app registra no log a configuração efetiva, com as chaves e a senha do banco trocadas
+por `***`.
+
+O app só grava em dois lugares: o banco e o diretório `PDF_CACHE_DIR` (cache de 10 minutos dos PDFs
+exportados; por padrão um subdiretório `geo-analyzer-pdf` do temporário do sistema).
+
+---
+
+## Rodando em um servidor
+
+Em servidor, use `make run` (sem recarga automática, endereço de `APP_HOST`/`APP_PORT`) em vez de
+`make dev`. Há duas formas de processar as análises:
+
+**Um processo só** (padrão, `RUN_EMBEDDED_WORKER=true`): `make run` atende a interface e processa
+as análises.
+
+**Processos separados** (`RUN_EMBEDDED_WORKER=false`): o servidor web só registra as análises na
+fila, e um ou mais workers as processam. Útil para reiniciar a interface sem interromper análises,
+ou para ter mais workers.
+
+```bash
+make run       # terminal 1: servidor web
+make worker    # terminal 2: worker (rode quantos quiser; cada análise vai para um só)
+```
+
+Sem nenhum worker vivo — nenhum sinal de vida nos últimos 60 segundos — a interface mostra o aviso
+**"Nenhum worker ativo: rode `make worker`"** e as análises esperam na fila. O worker para de forma
+limpa com `Ctrl+C` ou `SIGTERM`: termina o que está perto de acabar e devolve para a fila o que não
+terminou em 5 segundos, para o próximo worker retomar sem baixar de novo as páginas já analisadas.
+
+Exemplo com systemd (ajuste usuário e caminho):
+
+```ini
+# /etc/systemd/system/geo-analyzer.service
+[Unit]
+Description=GEO Analyzer (web)
+After=network.target postgresql.service
+
+[Service]
+User=geo
+WorkingDirectory=/opt/geo-analyzer
+ExecStart=/usr/bin/make run
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Com `RUN_EMBEDDED_WORKER=false`, crie um segundo serviço igual com `ExecStart=/usr/bin/make worker`.
+No Docker, o mesmo efeito vem de um serviço extra com `command: ["worker"]` e
+`RUN_EMBEDDED_WORKER=false` no serviço `app`.
+
+---
+
+## Expondo em um servidor
+
+> ⚠️ **O GEO Analyzer não tem autenticação.** Não há login: qualquer pessoa que alcance a porta do
+> app vê todas as análises, cria novas (que fazem o seu servidor baixar sites e gastam a sua chave
+> do OpenRouter) e apaga o que quiser.
+
+Por isso o padrão é escutar só em `127.0.0.1`, e o Docker Compose só publica as portas em
+`127.0.0.1`. Se o app precisa ser acessado de outra máquina, **coloque uma proteção na frente**,
+escolhendo pelo menos uma:
+
+- **VPN** (WireGuard, Tailscale): o app continua em `127.0.0.1` ou no IP da VPN, invisível para a internet;
+- **reverse proxy com Basic Auth** (nginx, Caddy) com HTTPS — exemplos abaixo;
+- **firewall** liberando a porta apenas para os seus IPs (ex.: `ufw allow from 203.0.113.10 to any port 8000`).
+
+Defina também `API_KEY` no `.env`. Ela protege a API `/api/v1` (Fase 13), mas **não** a
+interface web: sem uma das proteções acima, a interface continua aberta.
+
+Se o app subir com `APP_HOST=0.0.0.0` e `API_KEY` vazia, ele registra na subida:
+
+```text
+WARNING geo_analyzer.bootstrap: App exposto em todas as interfaces sem API_KEY — proteja o acesso por reverse proxy ou firewall
+```
+
+**nginx com Basic Auth** — o app continua em `127.0.0.1:8000`, só o nginx fica exposto:
+
+```bash
+sudo htpasswd -c /etc/nginx/geo-analyzer.htpasswd voce   # pacote apache2-utils
+```
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name geo.seudominio.com;
+    # ssl_certificate / ssl_certificate_key: use o certbot
+
+    auth_basic           "GEO Analyzer";
+    auth_basic_user_file /etc/nginx/geo-analyzer.htpasswd;
+
+    location / {
+        proxy_pass         http://127.0.0.1:8000;
+        proxy_set_header   Host $host;
+        proxy_set_header   X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        # progresso ao vivo (Server-Sent Events): sem buffer e sem timeout curto
+        proxy_buffering    off;
+        proxy_read_timeout 1h;
+    }
+}
+```
+
+**Caddy** (HTTPS automático):
+
+```bash
+caddy hash-password   # gera o hash da senha
+```
+
+```caddyfile
+geo.seudominio.com {
+    basic_auth {
+        voce <hash-gerado-acima>
+    }
+    reverse_proxy 127.0.0.1:8000 {
+        flush_interval -1
+    }
+}
+```
+
+Deixe o `/healthz` acessível ao seu monitoramento pela rede interna ou pela VPN; ele não exibe
+dado de análise nenhum.
+
+---
+
+## Usando pela linha de comando (curl)
+
+A API REST `/api/v1` chega na Fase 13. Até lá, as mesmas rotas da interface servem para scripts:
+
+```bash
+APP=http://127.0.0.1:8000
+
+# cria uma análise; a resposta é um redirect para /jobs/<id>/progress
+JOB=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST \
+        --data-urlencode 'url=https://exemplo.com' \
+        --data-urlencode 'weight_profile=geral' \
+        "$APP/analyze" | cut -d/ -f5)
+echo "$JOB"
+
+# acompanha o progresso (Server-Sent Events); o stream fecha quando a análise termina
+curl -N "$APP/jobs/$JOB/status"
+
+# baixa o resultado
+curl -o resultado.json "$APP/jobs/$JOB/export?format=json"
+curl -o resultado.csv  "$APP/jobs/$JOB/export?format=csv"
+curl -o relatorio.pdf  "$APP/jobs/$JOB/export?format=pdf&detail=true"
+
+# apaga a análise (páginas e resultados vão junto)
+curl -X POST "$APP/jobs/$JOB/delete"
+```
+
+---
+
+## Health check
+
+```bash
+curl http://127.0.0.1:8000/healthz
+```
+
+```json
+{"status":"ok","version":"0.1.0","db":"ok","worker":"ok"}
+```
+
+| Campo | Valores |
+|---|---|
+| HTTP | `200` com o banco respondendo; `503` com o banco inacessível ou sem resposta em 2 s |
+| `db` | `ok` ou `error` |
+| `worker` | `ok` (sinal de vida nos últimos 60 s), `stale` (havia worker, mas ele parou de responder), `absent` (nenhum worker rodando), `unknown` (banco fora, não dá para saber) |
+
+A rota é pública e não depende da IA. É ela que o `healthcheck` do Docker Compose consulta.
+
+---
+
+## Backup e restauração
+
+Todos os dados estão no PostgreSQL. Faça backup com `pg_dump` no formato custom (`-Fc`) e restaure
+com `pg_restore`.
+
+**Instalação nativa** (com as ferramentas cliente do PostgreSQL 16 instaladas):
+
+```bash
+# backup
+pg_dump --format=custom --file=geo-analyzer-$(date +%F).dump \
+        "postgresql://USUARIO:SENHA@localhost:5432/geo_analyzer"
+
+# restauração (substitui o conteúdo atual do banco)
+pg_restore --clean --if-exists --no-owner \
+           --dbname="postgresql://USUARIO:SENHA@localhost:5432/geo_analyzer" \
+           geo-analyzer-2026-12-07.dump
+```
+
+Atenção: `pg_dump` e `pg_restore` usam `postgresql://`, **sem** o `+asyncpg` do `DATABASE_URL`.
+
+**Docker Compose / `make db-up`** (as ferramentas já estão no container do banco):
+
+```bash
+# backup
+docker compose exec -T postgres pg_dump -U geo -d geo_analyzer --format=custom \
+    > geo-analyzer-$(date +%F).dump
+
+# restauração
+docker compose exec -T postgres pg_restore -U geo -d geo_analyzer --clean --if-exists --no-owner \
+    < geo-analyzer-2026-12-07.dump
+```
+
+Depois de restaurar um backup de uma versão anterior do app, rode `make migrate` (ou reinicie o
+container `app`, que migra sozinho).
+
+**Recomeçar do zero:** `make reset-db` apaga **todos** os dados e recria as tabelas. Ele mostra o
+banco que vai apagar e só continua se você digitar `apagar`.
+
+**Limpeza:** `make cleanup` remove agora o cache de IA mais velho que `LLM_CACHE_TTL_DAYS` e os PDFs
+expirados do cache. Não toca em análises, páginas nem resultados.
+
+---
+
+## Atualizando
+
+```bash
+git pull
+make install && make migrate     # nativo; depois reinicie o make dev / make run / make worker
+docker compose up -d --build     # Docker; as migrações rodam na subida
+```
+
+---
+
+## Problemas comuns
+
+| Sintoma | Causa provável e solução |
+|---|---|
+| `ERRO: banco inacessivel em ...` no `make migrate` | PostgreSQL parado ou `DATABASE_URL` errada. `make db-up` sobe o do compose; confira host, porta (5433 no do compose), usuário e senha |
+| `Configuracao invalida ... DATABASE_URL` | Falta o `.env` (`cp .env.example .env`) ou o prefixo não é `postgresql+asyncpg://` |
+| `ERRO: Python 3.12+ e obrigatorio` | Instale o Python 3.12 ou o [uv](https://docs.astral.sh/uv/) e rode `make install` de novo |
+| `ERRO: ambiente nao instalado` | Rode `make install` antes dos outros alvos |
+| Porta 5433 ou 8000 já em uso | Pare o outro serviço, ou troque a porta no `docker-compose.yml` / `APP_PUBLISH_PORT` / `APP_PORT` |
+| Análise parada em "na fila" e aviso "Nenhum worker ativo" | `RUN_EMBEDDED_WORKER=false` sem worker: rode `make worker` (ou volte para `true`) |
+| Aviso "Análise de IA desabilitada" na análise | Chave inválida ou `OPENROUTER_MODEL` indisponível para ela; o motivo está no aviso e no log da subida |
+| `/healthz` responde `503` | O app não alcança o banco: veja `docker compose ps` ou o PostgreSQL local |
+
+---
 
 ## Desenvolvimento
 
@@ -41,14 +406,10 @@ make typecheck   # mypy strict
 make check       # os três
 ```
 
-Testes de domínio e de caso de uso não tocam rede nem banco. Os que precisam de
-PostgreSQL levam a marca `@pytest.mark.db` e são pulados quando o banco não está no ar.
-
-## Expondo em um servidor
-
-O app **não tem autenticação**. Se for publicá-lo fora da sua máquina, coloque-o atrás
-de um reverse proxy com Basic Auth, VPN ou firewall, e defina `API_KEY` no `.env`
-para proteger a API. Detalhes: CA-005.8 em [`docs/specs.md`](docs/specs.md).
+Testes de domínio e de caso de uso não tocam rede nem banco. Os que precisam de PostgreSQL levam a
+marca `@pytest.mark.db`, usam o banco `geo_analyzer_test` (crie com
+`docker compose exec postgres createdb -U geo geo_analyzer_test`, ou aponte `TEST_DATABASE_URL`)
+e são pulados quando o banco não está no ar.
 
 ## Licença
 

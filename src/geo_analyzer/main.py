@@ -1,10 +1,7 @@
 """Entrypoint web do GEO Analyzer.
 
-Monta o app, os recursos de longa duracao (engine do banco e gateway de LLM) e
-as rotas da Fase 1. O /healthz completo (versao, worker) e a Fase 5 (T-005.6).
-
-Na Fase 1 o job roda no proprio processo, via `BackgroundTasks`: a fila com
-worker dedicado e a Fase 11 (SPEC-011).
+Monta o app, os recursos de longa duracao (`bootstrap.open_runtime`) e, com
+`RUN_EMBEDDED_WORKER=true`, o worker embutido como task asyncio (CA-005.3).
 """
 
 from __future__ import annotations
@@ -20,22 +17,20 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
-from geo_analyzer.infrastructure.db.engine import create_engine, create_session_factory
-from geo_analyzer.infrastructure.db.repositories import SqlJobRepository, SqlPageRepository
+from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
+from geo_analyzer.bootstrap import configure_logging, log_config, open_runtime, warn_if_exposed
+from geo_analyzer.domain.ports.repositories import WorkerHeartbeats
 from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
-from geo_analyzer.infrastructure.llm.availability import ModelCheck, check_model
-from geo_analyzer.infrastructure.llm.factory import build_llm_gateway
-from geo_analyzer.infrastructure.llm.openrouter import OpenRouterGateway
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.api import routes as api_routes
-from geo_analyzer.interface.runner import AnalysisRunner
+from geo_analyzer.interface.deadline import within
 from geo_analyzer.interface.web import routes as web_routes
 from geo_analyzer.settings import Settings, get_settings
+from geo_analyzer.worker import Worker
 
 logger = logging.getLogger(__name__)
 
 DB_PING_TIMEOUT_SECS = 2.0
-MODEL_CHECK_TIMEOUT_SECS = 10.0
 
 
 def _app_version() -> str:
@@ -49,57 +44,42 @@ def _app_version() -> str:
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Sobe recursos de longa duracao e os derruba no shutdown."""
     settings: Settings = app.state.settings
-    engine = create_engine(settings)
-    app.state.engine = engine
-    session_factory = create_session_factory(engine)
-    app.state.session_factory = session_factory
+    configure_logging(settings)
+    log_config(settings, process="web")
+    warn_if_exposed(settings)
 
-    http_gateway, llm_gateway = build_llm_gateway(settings, session_factory=session_factory)
-    app.state.llm_gateway = llm_gateway
-    model_check = await _check_model(http_gateway)
-    app.state.model_check = model_check
+    async with open_runtime(settings) as runtime:
+        app.state.engine = runtime.engine
+        app.state.session_factory = runtime.session_factory
+        app.state.llm_gateway = runtime.llm_gateway
+        app.state.model_check = runtime.model_check
+        app.state.job_repository = runtime.jobs
+        app.state.page_repository = runtime.pages
+        app.state.worker_heartbeats = runtime.heartbeats
+        app.state.analysis_runner = runtime.runner
+        app.state.host_resolver = SystemHostResolver()
 
-    jobs = SqlJobRepository(session_factory)
-    pages = SqlPageRepository(session_factory)
-    app.state.job_repository = jobs
-    app.state.page_repository = pages
-    # CA-002.3: modelo inutilizavel significa modo heuristico de verdade. Deixar
-    # o gateway ligado custaria 4 chamadas fadadas ao erro por pagina analisada.
-    app.state.analysis_runner = AnalysisRunner(
-        settings=settings,
-        jobs=jobs,
-        pages=pages,
-        llm=llm_gateway,
-        llm_disabled_warning=_llm_disabled_warning(model_check),
-    )
-    app.state.host_resolver = SystemHostResolver()
+        worker_task: asyncio.Task[None] | None = None
+        if settings.RUN_EMBEDDED_WORKER:
+            worker = Worker(
+                jobs=runtime.jobs,
+                runner=runtime.runner,
+                heartbeats=runtime.heartbeats,
+                concurrency=settings.WORKER_CONCURRENCY,
+            )
+            app.state.worker = worker
+            await worker.announce()
+            worker_task = asyncio.create_task(worker.run(), name="embedded-worker")
+        else:
+            logger.info("RUN_EMBEDDED_WORKER=false: jobs ficam na fila ate um 'make worker' rodar")
 
-    try:
-        yield
-    finally:
-        await http_gateway.aclose()
-        await engine.dispose()
-
-
-def _llm_disabled_warning(check: ModelCheck) -> str | None:
-    """Motivo para desligar a IA, ou None quando vale tentar usa-la.
-
-    Chave ausente nao entra aqui: nesse caso o proprio gateway se declara
-    desabilitado e o aviso padrao da CA-002.2 ja e o correto.
-    """
-    if check.checked and check.available is False:
-        return f"Análise de IA desabilitada: {check.detail}"
-    return None
-
-
-async def _check_model(http_gateway: OpenRouterGateway) -> ModelCheck:
-    """Verificacao do modelo na subida (CA-002.3). Nunca aborta o boot."""
-    try:
-        return await asyncio.wait_for(check_model(http_gateway), timeout=MODEL_CHECK_TIMEOUT_SECS)
-    except Exception as exc:  # noqa: BLE001 - boot nao falha por verificacao de modelo
-        detail = f"verificacao do modelo nao concluiu: {exc.__class__.__name__}"
-        logger.warning("%s; o app segue no ar em modo heuristico se as chamadas falharem", detail)
-        return ModelCheck(model=http_gateway.model, checked=True, available=None, detail=detail)
+        try:
+            yield
+        finally:
+            if worker_task is not None:
+                app.state.worker.stop()
+                await asyncio.gather(worker_task, return_exceptions=True)
+                app.state.worker = None
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -117,21 +97,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Fora do lifespan de proposito: nao abre recurso nenhum, so aponta para o
     # diretorio, e assim as rotas de export funcionam tambem nos testes sem lifespan.
     app.state.pdf_cache = PdfCache.from_settings(settings)
+    app.state.worker = None
+    app.state.worker_heartbeats = None
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> JSONResponse:
-        """Liveness. 503 se o banco estiver inacessivel (CA-005.7)."""
+        """Liveness (CA-005.7): 200 com o estado do worker; 503 sem banco.
+
+        Publica e sem LLM. Banco e heartbeat dividem o mesmo prazo de 2s.
+        """
         payload: dict[str, Any] = {
             "status": "ok",
             "version": _app_version(),
             "db": "ok",
+            "worker": WorkerHealth.UNKNOWN.value,
         }
         try:
-            await asyncio.wait_for(_ping_db(app), timeout=DB_PING_TIMEOUT_SECS)
+            health = await within(_probe(app), seconds=DB_PING_TIMEOUT_SECS)
         except Exception:
             payload["status"] = "error"
             payload["db"] = "error"
             return JSONResponse(payload, status_code=503)
+        payload["worker"] = health.value
         return JSONResponse(payload, status_code=200)
 
     app.include_router(api_routes.router)
@@ -140,10 +127,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
-async def _ping_db(app: FastAPI) -> None:
+async def _probe(app: FastAPI) -> WorkerHealth:
+    """`SELECT 1` no banco e idade do heartbeat mais recente."""
     factory = app.state.session_factory
     async with factory() as session:
         await session.execute(text("SELECT 1"))
+    heartbeats: WorkerHeartbeats = app.state.worker_heartbeats
+    return classify_worker(await heartbeats.seconds_since_last_beat())
 
 
 app = create_app()

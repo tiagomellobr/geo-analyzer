@@ -130,14 +130,27 @@ class PdfCache:
             return False
         return True
 
-    def _prune(self, *, keep: Path) -> None:
+    def prune_expired(self) -> int:
+        """Remove os PDFs vencidos agora (`make cleanup`). Devolve quantos saíram."""
+        try:
+            if not self._usable_dir():
+                return 0
+            return self._prune(keep=None)
+        except OSError as exc:
+            logger.warning("limpeza do cache de PDF falhou (%s)", exc)
+            return 0
+
+    def _prune(self, *, keep: Path | None) -> int:
         """Remove PDFs deste cache que ja venceram, nunca o recem-gravado."""
         now = self._clock()
+        removed = 0
         for path in self._dir.glob(f"{_PREFIX}*.pdf"):
             if path == keep:
                 continue
             try:
                 if now - path.stat().st_mtime >= self._ttl:
                     path.unlink(missing_ok=True)
+                    removed += 1
             except OSError:
                 continue
+        return removed

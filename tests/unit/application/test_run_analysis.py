@@ -650,3 +650,30 @@ async def test_falha_no_resumo_vira_aviso_agregado() -> None:
     assert (job.warning_message or "").count("Resumo de IA indisponivel em 2 pagina(s).") == 1
     resumos = {page.url: page.llm_summary for page in pages.pages.values()}
     assert resumos == {URL_A: f"resumo de {URL_A}", URL_B: None, URL_C: None}
+
+
+async def test_job_assumido_pelo_worker_comeca_em_discovering() -> None:
+    """T-005.8: o worker entrega o job ja em `discovering` (`Job.claimed`)."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE))
+    assumido = await jobs.claim_next_pending()
+    assert assumido is not None
+    use_case, _ = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A)},
+        discovered=DiscoveredUrls(urls=(URL_A,)),
+    )
+
+    final = await use_case.execute("j1")
+
+    assert final.status is JobStatus.COMPLETED
+    assert final.attempts == 1
+    assert jobs.status_history == [
+        JobStatus.PENDING,
+        JobStatus.DISCOVERING,
+        JobStatus.SELECTING,
+        JobStatus.CRAWLING,
+        JobStatus.ANALYZING,
+        JobStatus.COMPLETED,
+    ]

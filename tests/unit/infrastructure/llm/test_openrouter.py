@@ -35,6 +35,7 @@ def make_settings(**overrides: Any) -> Settings:
         "LLM_TIMEOUT_SECS": 7,
         "LLM_CONCURRENCY": 2,
         "LLM_MAX_CONTENT_CHARS": 500,
+        "RUN_EMBEDDED_WORKER": False,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg]

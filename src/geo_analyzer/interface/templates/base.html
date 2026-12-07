@@ -15,6 +15,17 @@
     </div>
   </nav>
 
+  {% if request.state.worker_missing %}
+  {# CA-005.3: RUN_EMBEDDED_WORKER=false e nenhum heartbeat nos ultimos 60s #}
+  <div id="worker-missing" role="alert" class="border-b border-rose-300 bg-rose-50">
+    <p class="mx-auto max-w-6xl px-4 py-2 text-sm text-rose-900">
+      <span aria-hidden="true">🔴</span>
+      <strong>Nenhum worker ativo: rode <code>make worker</code>.</strong>
+      Com <code>RUN_EMBEDDED_WORKER=false</code> o servidor web não processa análises; elas ficam na fila até um worker rodar.
+    </p>
+  </div>
+  {% endif %}
+
   <main class="mx-auto max-w-6xl px-4 py-8">
     {% block content %}{% endblock %}
   </main>

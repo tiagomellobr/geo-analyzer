@@ -31,10 +31,11 @@ from geo_analyzer.interface.deps import (
     get_job_repository,
     get_page_repository,
     get_pdf_cache,
-    get_runner,
+    get_queue_notifier,
 )
 from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
+from tests.builders import settings_with
 from tests.doubles import InMemoryJobRepository, InMemoryPageRepository, StubResolver
 
 SITE = "https://site.com/"
@@ -51,14 +52,14 @@ def _escondido(banner: str) -> bool:
     return "hidden>" in banner.split(">", 1)[0] + ">"
 
 
-class SpyRunner:
-    """Registra os jobs disparados, sem rodar nada."""
+class SpyQueue:
+    """Worker embutido de mentira: conta quantas vezes foi acordado."""
 
     def __init__(self) -> None:
-        self.started: list[str] = []
+        self.notified = 0
 
-    async def run(self, job_id: str) -> None:
-        self.started.append(job_id)
+    def notify(self) -> None:
+        self.notified += 1
 
 
 @pytest.fixture
@@ -72,8 +73,8 @@ def pages() -> InMemoryPageRepository:
 
 
 @pytest.fixture
-def runner() -> SpyRunner:
-    return SpyRunner()
+def queue() -> SpyQueue:
+    return SpyQueue()
 
 
 @pytest.fixture
@@ -86,7 +87,7 @@ def pdf_cache(tmp_path: Path) -> PdfCache:
 def web_app(
     jobs: InMemoryJobRepository,
     pages: InMemoryPageRepository,
-    runner: SpyRunner,
+    queue: SpyQueue,
     pdf_cache: PdfCache,
 ) -> FastAPI:
     """App com as portas trocadas por dublês: nenhuma rota toca o banco."""
@@ -98,7 +99,7 @@ def web_app(
     )
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
-    app.dependency_overrides[get_runner] = lambda: runner
+    app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     # resolver dublado por padrao: nenhum teste faz DNS de verdade
     app.dependency_overrides[get_host_resolver] = lambda: StubResolver()
@@ -172,7 +173,7 @@ async def test_home_lista_recentes_e_nao_fala_de_conta(
 
 
 async def test_analyze_cria_job_e_redireciona(
-    web: AsyncClient, jobs: InMemoryJobRepository, runner: SpyRunner
+    web: AsyncClient, jobs: InMemoryJobRepository, queue: SpyQueue
 ) -> None:
     response = await web.post(
         "/analyze", data={"url": "https://exemplo.com", "weight_profile": "factual"}
@@ -184,17 +185,17 @@ async def test_analyze_cria_job_e_redireciona(
     assert criado.url == "https://exemplo.com/"
     assert criado.weight_profile == "factual"
     assert criado.status is JobStatus.PENDING
-    assert runner.started == [criado.id]
+    assert queue.notified == 1
 
 
 async def test_analyze_rejeita_esquema_invalido(
-    web: AsyncClient, jobs: InMemoryJobRepository, runner: SpyRunner
+    web: AsyncClient, jobs: InMemoryJobRepository, queue: SpyQueue
 ) -> None:
     response = await web.post("/analyze", data={"url": "ftp://exemplo.com"})
 
     assert response.status_code == 400
     assert jobs.jobs == {}
-    assert runner.started == []
+    assert queue.notified == 0
 
 
 async def test_analyze_rejeita_url_sem_host(web: AsyncClient, jobs: InMemoryJobRepository) -> None:
@@ -731,7 +732,7 @@ async def test_sobre_o_score_explica_a_diferenca(web: AsyncClient) -> None:
 
 
 async def test_analyze_rejeita_host_privado_com_400(
-    web_app: FastAPI, web: AsyncClient, jobs: InMemoryJobRepository, runner: SpyRunner
+    web_app: FastAPI, web: AsyncClient, jobs: InMemoryJobRepository, queue: SpyQueue
 ) -> None:
     """CA-001.2: host que resolve para IP privado e barrado com 400, antes de criar job."""
     from geo_analyzer.interface.deps import get_host_resolver
@@ -744,7 +745,7 @@ async def test_analyze_rejeita_host_privado_com_400(
 
     assert response.status_code == 400
     assert jobs.jobs == {}
-    assert runner.started == []
+    assert queue.notified == 0
 
 
 async def test_analyze_rejeita_loopback_e_link_local(
@@ -781,7 +782,7 @@ async def test_analyze_de_host_que_nao_resolve_da_400(
 
 
 async def test_allow_private_hosts_libera_a_intranet_no_analyze(
-    jobs: InMemoryJobRepository, pages: InMemoryPageRepository, runner: SpyRunner
+    jobs: InMemoryJobRepository, pages: InMemoryPageRepository, queue: SpyQueue
 ) -> None:
     """ALLOW_PRIVATE_HOSTS=true e a unica valvula de escape (CA-001.2)."""
     from geo_analyzer.interface.deps import get_host_resolver
@@ -795,7 +796,7 @@ async def test_allow_private_hosts_libera_a_intranet_no_analyze(
     )
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
-    app.dependency_overrides[get_runner] = lambda: runner
+    app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     app.dependency_overrides[get_host_resolver] = lambda: StubResolver(
         {"interno.exemplo": ("10.0.0.5",)}
@@ -865,3 +866,58 @@ async def test_sse_entrega_a_sequencia_de_eventos_ate_completed(
         "completed",
     ]
     assert corpo.count("retry: 3000") == len(status_recebidos)
+
+
+# ------------------------------------------------------- worker ausente
+
+
+class _Heartbeats:
+    def __init__(self, idade: float | None) -> None:
+        self.idade = idade
+
+    async def seconds_since_last_beat(self) -> float | None:
+        return self.idade
+
+
+class _HeartbeatsQuebrado:
+    async def seconds_since_last_beat(self) -> float | None:
+        raise ConnectionError("banco fora")
+
+
+def _app_worker(web_app: FastAPI, *, embutido: bool, heartbeats: object) -> FastAPI:
+    from geo_analyzer.interface.deps import get_settings, get_worker_heartbeats
+
+    base = web_app.state.settings
+    web_app.dependency_overrides[get_settings] = lambda: settings_with(
+        base, RUN_EMBEDDED_WORKER=embutido
+    )
+    web_app.dependency_overrides[get_worker_heartbeats] = lambda: heartbeats
+    return web_app
+
+
+@pytest.mark.parametrize(
+    ("embutido", "heartbeats", "aviso"),
+    [
+        (False, _Heartbeats(None), True),  # nenhum worker
+        (False, _Heartbeats(61.0), True),  # worker parado
+        (False, _Heartbeats(5.0), False),  # worker vivo
+        (True, _Heartbeats(None), False),  # o proprio web processa
+        (False, _HeartbeatsQuebrado(), False),  # banco fora: outro problema
+    ],
+)
+async def test_banner_de_worker_ausente(
+    web_app: FastAPI,
+    jobs: InMemoryJobRepository,
+    embutido: bool,
+    heartbeats: object,
+    aviso: bool,
+) -> None:
+    """CA-005.3: `RUN_EMBEDDED_WORKER=false` e nenhum heartbeat nos ultimos 60s."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.PENDING))
+    app = _app_worker(web_app, embutido=embutido, heartbeats=heartbeats)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        for pagina in ("/", "/jobs/j1/progress", "/sobre-o-score"):
+            corpo = (await client.get(pagina)).text
+            assert ('id="worker-missing"' in corpo) is aviso, pagina

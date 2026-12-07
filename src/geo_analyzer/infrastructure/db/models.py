@@ -149,3 +149,18 @@ class LlmCacheEntry(Base):
         server_default=func.now(),
         index=True,  # usado pela limpeza por idade (LLM_CACHE_TTL_DAYS / SPEC-021)
     )
+
+
+class WorkerHeartbeatRow(Base):
+    """Ultimo sinal de vida de cada processo worker (CA-005.3, CA-005.7).
+
+    Um registro por processo (`worker_id` = host:pid:sufixo). O encerramento
+    limpo apaga o proprio registro; registro velho significa worker morto.
+    """
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )

@@ -11,7 +11,7 @@ from geo_analyzer.domain.ports.fetcher import (
     SitemapSource,
 )
 from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmGateway, LlmUnavailable
-from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository
+from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository, WorkerHeartbeats
 
 __all__ = [
     "Criterion",
@@ -25,4 +25,5 @@ __all__ = [
     "LlmUnavailable",
     "PageRepository",
     "SitemapSource",
+    "WorkerHeartbeats",
 ]

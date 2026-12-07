@@ -22,18 +22,18 @@
 | Fase 2 | Análise Semântica via OpenRouter | **6/6** | `concluída` ✔ |
 | Fase 3 | Resiliência de Crawling e UX de Erros | **4/4** | `concluída` ✔ |
 | Fase 4 | Resumos de IA e Exportação PDF | **5/5** | `concluída` ✔ |
-| Fase 5 | Instalação e Execução Local | 0/8 | `não iniciada` |
+| Fase 5 | Instalação e Execução Local | **8/8** | `concluída` ✔ |
 | Fase 6 | Seleção de Páginas | 0/7 | `não iniciada` |
 | Fase 7 | Histórico, Comparação e Agendamentos | 0/6 | `não iniciada` |
 | Fase 8 | Plano de Ação | 0/8 | `não iniciada` |
 | Fase 9 | Benchmark Competitivo | 0/7 | `não iniciada` |
 | Fase 10 | Anotações e Acompanhamento | 0/5 | `não iniciada` |
-| Fase 11 | Fila de Jobs e Workers | 0/7 | `não iniciada` |
+| Fase 11 | Fila de Jobs e Workers | 3/7 | `em andamento` (T-011.2, T-011.4, T-011.7 adiantadas na Fase 5) |
 | Fase 12 | Controle de Crawling e Cancelamento | 0/11 | `não iniciada` |
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
-| Fase 14 | Observabilidade e Manutenção | 0/20 | `não iniciada` |
+| Fase 14 | Observabilidade e Manutenção | 1/20 | `em andamento` (T-021.1 adiantada na Fase 5) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **44/145** | — |
+| **Total** | — | **56/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -212,6 +212,9 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 > via `BackgroundTasks`, encapsulado em `interface/runner.py::AnalysisRunner`. A fila com
 > worker dedicado é a Fase 11 (SPEC-011); quando ela chegar, só o `AnalysisRunner` muda —
 > as rotas pedem o runner por `Depends` e não sabem como ele executa.
+> _(Atualização da Fase 5: a fila básica chegou antes, com o `make worker` da SPEC-005. A rota não
+> pede mais o runner — só grava o job `pending` e acorda o worker — e o `AnalysisRunner` passou a
+> ser chamado pelo `Worker`, sem mudar.)_
 >
 > **Guardas de segurança que a parte 2/3 acrescentou.** A validação de SSRF roda em dois pontos,
 > sempre **depois** da resolução DNS (CA-001.2): em `POST /analyze`, que devolve `400` e não cria
@@ -446,37 +449,83 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-005 — Instalação, Execução Local e Configuração
 
-- [ ] **T-005.1** Criar `.env.example` com todas as variáveis da CA-005.6
-  - Cada linha com comentário explicativo e valor default
-  - _Critério:_ `cp .env.example .env` + `make migrate` + `make dev` funciona apenas editando `DATABASE_URL`
+- [x] **T-005.1** Criar `.env.example` com todas as variáveis da CA-005.6
+  - Cada variável com comentário explicativo logo acima e o valor default do código
+  - `tests/unit/test_env_example.py`: o conjunto de variáveis é exatamente o de `Settings`, nenhuma sem comentário, todo valor igual ao default do código (copiar o exemplo não muda comportamento)
+  - _Critério:_ `cp .env.example .env` + `make migrate` + `make dev` funciona apenas editando `DATABASE_URL` — verificado em cópia limpa do repositório contra um banco novo (`geo_fresh`): migrações do zero até `0016`, `/healthz` 200 e um job criado pela UI concluído pelo worker embutido
 
-- [ ] **T-005.2** Escrever `README.md` de instalação
-  - Pré-requisitos, caminho nativo, caminho Docker, exemplos `curl` da API, seção **"Expondo em um servidor"**, backup/restauração com `pg_dump`
-  - _Critério:_ CA-005.1, CA-005.2 e CA-005.8 cobertos; um leitor sem contexto instala seguindo só o README
+- [x] **T-005.2** Escrever `README.md` de instalação
+  - Pré-requisitos (dois caminhos), Docker, nativo passo a passo, configuração, servidor com processos separados (+ systemd), **"Expondo em um servidor"** (nginx e Caddy com Basic Auth, VPN, firewall, o aviso literal), exemplos `curl`, `/healthz`, backup/restauração com `pg_dump`/`pg_restore` (nativo e Docker), `reset-db`, `cleanup`, atualização, problemas comuns
+  - A API `/api/v1` é da Fase 13: os exemplos `curl` usam as rotas existentes (`POST /analyze`, SSE de status, export, exclusão)
+  - _Critério:_ CA-005.1, CA-005.2 e CA-005.8 cobertos; o bloco `curl` rodou literalmente contra o app (CSV, JSON e PDF baixados); o par `pg_dump`/`pg_restore` do caminho Docker foi executado (backup → `DELETE` → restauração devolve o job)
 
-- [ ] **T-005.3** Implementar alvos operacionais no `Makefile`
-  - `install` (checa Python ≥ 3.12 com mensagem clara), `migrate` (erro legível se `DATABASE_URL` ausente/inacessível), `dev`, `run`, `worker`, `reset-db` (confirmação interativa), `cleanup`
-  - _Critério:_ CA-005.2, CA-005.3 e CA-005.9 verificados manualmente em venv limpo
+- [x] **T-005.3** Implementar alvos operacionais no `Makefile`
+  - `install` (checa Python ≥ 3.12 e a falta de `python3`; dispensado com `uv`), `migrate` (via `db-check` → `geo_analyzer.dbcheck`), `dev` (força worker embutido), `run` (`geo_analyzer.server`), `worker`, `reset-db` (mostra o banco alvo; só a palavra `apagar` confirma), `cleanup` (`maintenance/cleanup.py`); todo alvo que usa o venv falha com "rode make install" se ele não existir
+  - _Critério:_ CA-005.2, CA-005.3 e CA-005.9 verificados manualmente em venv limpo: Python 3.10 simulado e `python3` ausente → mensagem e saída 2; `migrate` sem `DATABASE_URL`, com URL síncrona e com banco fora → mensagem nomeando a causa, senha mascarada; `reset-db` com resposta errada e com stdin fechado → nada apagado, com `apagar` → schema recriado; `run` e `worker` com `APP_PORT=abc` → abortam com a mensagem da CA-005.5
 
-- [ ] **T-005.4** Criar `Dockerfile` multi-stage
-  - Estágio de build com toolchain; estágio final `python:3.12-slim` sem compiladores; usuário não-root
-  - _Critério:_ imagem builda e `docker run` sobe o app
+- [x] **T-005.4** Criar `Dockerfile` multi-stage
+  - Build: `python:3.12-slim` + `build-essential`, venv em `/opt/venv` com `pip install .`; final: `python:3.12-slim` só com o venv, usuário `geo` (uid 10001), `HEALTHCHECK` em `/healthz`; `.dockerignore` mantém `.env` fora da imagem
+  - _Critério:_ imagem builda (277 MB); dentro dela `gcc`, `cc` e `make` ausentes, `id` = `geo`, fontes DejaVu e templates presentes no pacote instalado; `docker run` sem `DATABASE_URL` aborta com a mensagem da CA-005.5
 
-- [ ] **T-005.5** Criar `docker-compose.yml` e `entrypoint.sh`
-  - Serviços `app` + `postgres` com volume persistente; entrypoint roda `alembic upgrade head` antes do servidor; `healthcheck` em `/healthz`
-  - _Critério:_ CA-005.4 — `docker compose up -d` deixa o app acessível e com schema aplicado
+- [x] **T-005.5** Criar `docker-compose.yml` e `entrypoint.sh`
+  - `docker/entrypoint.sh`: `web` (default) espera o banco (`dbcheck`, 30 tentativas), roda `alembic upgrade head` e `exec` do servidor; `worker` sobe o worker sem migrar; outro argumento é executado
+  - Compose: `app` + `postgres` (volume `pgdata`), `env_file` opcional, `DATABASE_URL`/`APP_HOST` sobrescritos para a rede do compose, portas só em `127.0.0.1`, `depends_on` com `service_healthy`, `healthcheck` em `/healthz`
+  - _Critério:_ CA-005.4 — `docker compose up -d` com o volume existente aplicou `0003 → 0016` no entrypoint e o container ficou `healthy`; job criado pela UI concluído no container; `down` + `up` mantém o job e a versão do schema; `restart` mostra o worker encerrando limpo
 
-- [ ] **T-005.6** Implementar `GET /healthz`
-  - `{"status","version","db","worker"}`; `503` se o banco estiver inacessível (timeout de 2s)
-  - _Critério:_ CA-005.7 — com Postgres parado, retorna `503`
+- [x] **T-005.6** Implementar `GET /healthz`
+  - `{"status","version","db","worker"}`; `worker` ∈ `ok|stale|absent` pela idade do heartbeat mais recente (relógio do banco) e `unknown` com o banco fora; prazo duro de 2s (`interface/deadline.py::within`)
+  - _Critério:_ CA-005.7 — com Postgres parado, retorna `503` (teste com porta recusada + `docker compose stop postgres`: 503 em 0,04s). Com o Postgres **pausado** o primeiro corte respondeu em 4s: `asyncio.wait_for` espera o cancelamento do asyncpg. Corrigido com `within`, que responde no prazo e cancela a sonda em segundo plano — 503 em 2,00s, verificado no container
 
-- [ ] **T-005.7** Implementar avisos de configuração na subida
-  - `APP_HOST=0.0.0.0` + `API_KEY` vazia → log `warning` da CA-005.8; segredos mascarados ao logar config
-  - _Critério:_ CA-005.8 verificado por captura de log
+- [x] **T-005.7** Implementar avisos de configuração na subida
+  - `bootstrap.warn_if_exposed`: `APP_HOST=0.0.0.0` + `API_KEY` vazia → `warning` com o texto literal da CA-005.8, só no processo web
+  - `bootstrap.log_config` + `Settings.masked()`: configuração efetiva em `info` na subida de web e worker; `SecretStr` (detectado pela anotação do campo) vira `***`, a senha de `DATABASE_URL` também
+  - `settings.load_settings()` → `ConfigError` (`SystemExit`) com uma linha por variável, sem repetir valor
+  - _Critério:_ CA-005.8 verificado por captura de log (`caplog`) e no log real do container
 
-- [ ] **T-005.8** Implementar modo worker embutido
-  - `RUN_EMBEDDED_WORKER` controla o start do loop no lifespan do FastAPI, com shutdown graciosos
-  - _Critério:_ CA-005.3 — com `true`, um job criado via UI é processado sem processo extra
+- [x] **T-005.8** Implementar modo worker embutido
+  - `worker.Worker`: `WORKER_CONCURRENCY` consumidores, `claim_next_pending` (`FOR UPDATE SKIP LOCKED`), poll de 2s com `notify()` para acordar na hora, heartbeat ao anunciar e a cada 30s, `stop()` gracioso (5s; o resto volta para a fila), falha de banco/heartbeat nunca derruba o laço
+  - Lifespan: `bootstrap.open_runtime` (o mesmo do worker separado), `announce()` antes de atender — o primeiro `/healthz` já vê o worker — e task do laço; no shutdown, `stop()` + espera
+  - `POST /analyze` só enfileira (sem `BackgroundTasks`); `RunAnalysisUseCase` aceita o job já em `discovering`
+  - _Critério:_ CA-005.3 — com `true`, um job criado via UI é processado sem processo extra (teste contra PostgreSQL real e `make dev`); com `false`, o job fica `pending`, a UI mostra o aviso e o `serve` do worker separado o conclui (teste e `make run` + `make worker`); `SIGTERM` no worker → "encerrado" e `/healthz` volta a `absent`
+
+> **Fase 5 concluída** — verificada em 2026-12-07: 586 testes passando (505 → 586), `ruff` e
+> `mypy --strict` limpos em 83 arquivos, `alembic check` sem drift, head único
+> `0016_worker_heartbeats` (downgrade → upgrade testado em banco descartável). Os testes de fila
+> rodam contra o PostgreSQL real: 20 claims simultâneos sobre 10 jobs assumem cada job uma vez, e
+> uma linha travada por outra transação é pulada sem bloquear.
+>
+> **Verificado fora dos testes:** cópia limpa do repositório (`git ls-files`) com `make install`
+> via `uv`, `.env` do exemplo editando só `DATABASE_URL`, `make migrate` do zero, `make dev`, job
+> pela UI concluído; `make run` + `make worker` com `RUN_EMBEDDED_WORKER=false`; `docker compose up
+> -d` com build da imagem, migração no entrypoint, healthcheck `healthy`, job no container,
+> Postgres parado (503) e pausado (503 em 2s); todas as mensagens de erro do Makefile disparadas de
+> propósito.
+>
+> **Decisões tomadas na fase:**
+>
+> 1. **A fila básica entrou aqui.** A CA-005.3 exige que, com `RUN_EMBEDDED_WORKER=false`, o web não
+>    processe e um `make worker` separado processe: isso só existe com fila. `POST /analyze` passou a
+>    só gravar `pending`, e um único `Worker` serve aos dois modos. O claim move o job para
+>    `discovering` no mesmo commit do `SKIP LOCKED` (`Job.claimed`), o que basta para dois workers
+>    nunca pegarem o mesmo job sem as colunas de lease da Fase 11. Saíram adiantadas T-011.2,
+>    T-011.4 e T-011.7.
+> 2. **`worker_heartbeats` na `0016`, não na `0009`.** O `/healthz` e o aviso da UI são desta fase;
+>    a tabela levou o próximo número livre, como a `0015` na Fase 3. A `0009` fica com
+>    `locked_until`/`lock_token` (`attempts` já existia).
+> 3. **Encerramento devolve o job para a fila.** Sem isso, cada recarga do `make dev` ou `docker
+>    compose restart` deixaria o job em andamento preso em `crawling` para sempre. A devolução
+>    (`Job.returned_to_queue`) não é transição do ciclo de vida normal; job terminado não volta.
+>    A retomada reaproveita as páginas já gravadas (CA-014.3).
+> 4. **`worker: "unknown"` com o banco fora.** A CA listava `ok|stale|absent`, mas sem banco não há
+>    como ler o heartbeat; responder `absent` seria afirmar algo falso. A spec foi reescrita.
+> 5. **Encerramento limpo apaga o heartbeat** (`absent`); só worker que morreu sem se despedir
+>    fica `stale`. Registros mortos há mais de 24h são apagados quando outro worker sobe.
+> 6. **`make cleanup` real.** O alvo só imprimia "será implementado na Fase 14". Como `llm_cache`
+>    e o cache de PDF já existem, ele agora limpa os dois (T-021.1 adiantada); as outras rotinas da
+>    SPEC-021 entram com as tabelas delas.
+> 7. **Aviso de exposição dentro do Docker.** O app escuta em `0.0.0.0` no container (o Docker
+>    precisa disso para encaminhar a porta), então o `warning` da CA-005.8 aparece no log do compose.
+>    Ele é mantido literal; o README explica que o compose só publica a porta em `127.0.0.1` do host.
 
 ---
 
@@ -658,33 +707,34 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 ### SPEC-011 — Fila de Jobs com Workers Desacoplados
 
 - [ ] **T-011.1** Criar migração `0009_job_queue`
-  - `jobs.locked_until TIMESTAMPTZ`, `jobs.lock_token UUID`, `jobs.attempts INT DEFAULT 0`; tabela `worker_heartbeats(worker_id TEXT PK, last_seen_at TIMESTAMPTZ)`
+  - `jobs.locked_until TIMESTAMPTZ`, `jobs.lock_token UUID` (`jobs.attempts` existe desde a `0001_initial`; `worker_heartbeats` foi criada pela `0016_worker_heartbeats` na Fase 5)
   - _Critério:_ migração sem erro; jobs existentes não afetados
 
-- [ ] **T-011.2** Garantir que handlers apenas enfileirem
+- [x] **T-011.2** Garantir que handlers apenas enfileirem _(Fase 5)_
   - `POST /analyze` e `POST /api/v1/jobs` não executam análise; nenhuma task de análise criada no processo web (exceto via worker embutido)
-  - _Critério:_ CA-011.1 — teste de handler retorna sem aguardar análise
+  - _Critério:_ CA-011.1 — teste de handler retorna sem aguardar análise (`test_analyze_cria_job_e_redireciona`: job `pending`, worker só notificado). O `POST /api/v1/jobs` da Fase 13 nasce com a mesma regra
 
 - [ ] **T-011.3** Implementar `claim_next_job()` no repositório
   - `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` + update de `locked_until`, `lock_token`, `attempts`
+  - Base pronta desde a Fase 5: `SqlJobRepository.claim_next_pending` já faz o `SKIP LOCKED`, conta `attempts` e tem o teste de claims concorrentes; falta gravar o lease e aceitar job com lease vencido
   - _Critério:_ CA-011.2 — teste de integração com duas conexões concorrentes: cada job é assumido uma única vez
 
-- [ ] **T-011.4** Implementar `worker_loop()` em `worker.py`
+- [x] **T-011.4** Implementar `worker_loop()` em `worker.py` _(Fase 5: `Worker.run`)_
   - Claim → processa → libera; fila vazia dorme 2s; `WORKER_CONCURRENCY` tasks por processo; `SIGINT`/`SIGTERM` libera lock
-  - _Critério:_ CA-011.4 — com `WORKER_CONCURRENCY=4`, 4 jobs são processados em paralelo
+  - _Critério:_ CA-011.4 — com `WORKER_CONCURRENCY=4`, 4 jobs são processados em paralelo (`test_worker_concurrency_limita_jobs_simultaneos`, também com 2 e 1). "Libera o lock" hoje = devolver o job para `pending`; com o lease da T-011.1 passa a limpar `lock_token`
 
 - [ ] **T-011.5** Implementar heartbeat de job e de worker
   - Job: `UPDATE ... SET locked_until = now() + 5min WHERE id=:id AND lock_token=:token` a cada 30s; token divergente aborta o processamento
-  - Worker: upsert em `worker_heartbeats` a cada 30s
+  - Worker: upsert em `worker_heartbeats` a cada 30s — **feito na Fase 5** (`SqlWorkerHeartbeats`), com `/healthz` já reportando `stale`; falta a parte do job
   - _Critério:_ CA-011.3 — job com heartbeat parado por 5 min é reassumido; `/healthz` reporta `worker: stale`
 
 - [ ] **T-011.6** Implementar limite de tentativas
   - Após `MAX_JOB_ATTEMPTS` (default: 3), job vira `failed` com `error_message` explicativo
   - _Critério:_ CA-011.5 verificado
 
-- [ ] **T-011.7** Exibir aviso de worker ausente na UI
+- [x] **T-011.7** Exibir aviso de worker ausente na UI _(Fase 5)_
   - Sem heartbeat nos últimos 60s e `RUN_EMBEDDED_WORKER=false` → banner "Nenhum worker ativo: rode `make worker`"
-  - _Critério:_ CA-011.6 verificado
+  - _Critério:_ CA-011.6 verificado — `test_banner_de_worker_ausente` (5 cenários, 3 páginas) e `test_sem_worker_embutido_job_espera_e_ui_avisa_ate_o_worker_separado`
 
 ---
 
@@ -871,9 +921,9 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-021 — Rotinas de Limpeza Automática
 
-- [ ] **T-021.1** Implementar `cleanup_llm_cache()`
+- [x] **T-021.1** Implementar `cleanup_llm_cache()` _(Fase 5)_
   - `DELETE FROM llm_cache WHERE created_at < now() - interval ':days days'` com `LLM_CACHE_TTL_DAYS`
-  - _Critério:_ CA-021.1 — entradas antigas removidas, recentes intactas
+  - _Critério:_ CA-021.1 — entradas antigas removidas, recentes intactas (`test_cleanup_llm_cache_remove_so_o_vencido`); `ttl_days <= 0` não apaga nada
 
 - [ ] **T-021.2** Implementar `cleanup_webhook_deliveries()` (30 dias)
   - _Critério:_ CA-021.2 verificado
@@ -886,6 +936,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - _Critério:_ CA-021.4 verificado
 
 - [ ] **T-021.5** Agendar as rotinas no loop do worker e expor `make cleanup`
+  - `make cleanup` já existe desde a Fase 5 (llm_cache + PDFs expirados, linha de log da CA-021.5); falta o agendamento no worker e as rotinas novas
   - Intervalos: `llm_cache` semanal, `webhook_deliveries` diário, `idempotency_keys` a cada hora, `discovered_urls` diário
   - Cada rotina loga a contagem removida
   - _Critério:_ CA-021.5 e CA-021.7 verificados; CA-021.6 verificado por inspeção — jobs, páginas, critérios, notas, agendamentos e benchmarks intactos
@@ -1003,14 +1054,15 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | `0006_action_plan` | SPEC-008 | `rewrite_suggestions`, `pages.current_rank` |
 | `0007_benchmarks` | SPEC-009 | `benchmarks`, `benchmark_competitors` |
 | `0008_notes_status_activity` | SPEC-010 | `page_notes`, `recommendation_status`, `activity_log` |
-| `0009_job_queue` | SPEC-011 | `jobs.locked_until/lock_token/attempts`, `worker_heartbeats` |
+| `0009_job_queue` | SPEC-011 | `jobs.locked_until/lock_token` (`attempts` já existe; `worker_heartbeats` foi para a `0016`) |
 | `0010_domain_locks` | SPEC-012 | `domain_locks` |
 | `0011_job_cancel` | SPEC-013 | `jobs.cancelled_at` |
 | `0012_idempotency` | SPEC-014 | `idempotency_keys`, índice único `pages(job_id,url)` |
 | `0013_webhooks` | SPEC-016 | `webhooks`, `webhook_deliveries` |
 | `0014_visibility_simulation` | SPEC-022 | `simulations`, `simulation_sources`, `simulation_runs`, `simulation_scores` |
 | `0015_skipped_urls` | SPEC-003 | `job_skipped_urls` — criada na Fase 3 com o próximo número livre, encadeada após `0001_initial` |
+| `0016_worker_heartbeats` | SPEC-005 | `worker_heartbeats` — criada na Fase 5 com o próximo número livre, encadeada após `0003_llm_summary` |
 
-Ordem real de aplicação hoje: `0002_llm_cache` → `0001_initial` → `0015_skipped_urls` → `0003_llm_summary` (head). O número identifica a spec; quem define a ordem é o `down_revision`, e cada revisão reservada, ao ser criada, aponta para o head da vez.
+Ordem real de aplicação hoje: `0002_llm_cache` → `0001_initial` → `0015_skipped_urls` → `0003_llm_summary` → `0016_worker_heartbeats` (head). O número identifica a spec; quem define a ordem é o `down_revision`, e cada revisão reservada, ao ser criada, aponta para o head da vez.
 
 Nenhuma migração cria tabelas de usuários, sessões, organizações, assinaturas, uso por plano ou tokens de API.

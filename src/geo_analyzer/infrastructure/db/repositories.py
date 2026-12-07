@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, delete, func, select
@@ -25,6 +26,7 @@ from geo_analyzer.infrastructure.db.models import (
     JobRow,
     JobSkippedUrlRow,
     PageRow,
+    WorkerHeartbeatRow,
 )
 
 
@@ -120,6 +122,37 @@ class SqlJobRepository:
             rows = (await session.execute(stmt)).scalars().all()
             return [mappers.skipped_to_entity(row) for row in rows]
 
+    async def claim_next_pending(self) -> Job | None:
+        """`SELECT ... FOR UPDATE SKIP LOCKED`: o job mais antigo da fila, que
+        nenhuma outra transacao esta assumindo, sai de `pending` no mesmo commit."""
+        async with self._session_factory() as session, session.begin():
+            stmt = (
+                select(JobRow)
+                .where(JobRow.status == JobStatus.PENDING.value)
+                .order_by(JobRow.created_at, JobRow.id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            if row is None:
+                return None
+            claimed = mappers.job_to_entity(row).claimed(now=datetime.now(UTC))
+            mappers.apply_job_to_row(claimed, row)
+            await session.flush()
+            return mappers.job_to_entity(row)
+
+    async def return_to_queue(self, job_id: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            stmt = select(JobRow).where(JobRow.id == job_id).with_for_update()
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            if row is None:
+                return False
+            job = mappers.job_to_entity(row)
+            if job.status.is_terminal:
+                return False
+            mappers.apply_job_to_row(job.returned_to_queue(now=datetime.now(UTC)), row)
+            return True
+
     async def count_pages(self, job_id: str) -> int:
         async with self._session_factory() as session:
             stmt = select(func.count()).select_from(PageRow).where(PageRow.job_id == job_id)
@@ -172,3 +205,44 @@ class SqlPageRepository:
         async with self._session_factory() as session:
             stmt = select(PageRow.id).where(PageRow.job_id == job_id, PageRow.url == url).limit(1)
             return (await session.execute(stmt)).scalar_one_or_none() is not None
+
+
+class SqlWorkerHeartbeats:
+    """Heartbeats em `worker_heartbeats`, sempre com o relogio do banco."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def beat(self, worker_id: str) -> None:
+        stmt = insert(WorkerHeartbeatRow).values(worker_id=worker_id, last_seen_at=func.now())
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[WorkerHeartbeatRow.worker_id],
+            set_={"last_seen_at": func.now()},
+        )
+        async with self._session_factory() as session, session.begin():
+            await session.execute(stmt)
+
+    async def remove(self, worker_id: str) -> None:
+        async with self._session_factory() as session, session.begin():
+            await session.execute(
+                delete(WorkerHeartbeatRow).where(WorkerHeartbeatRow.worker_id == worker_id)
+            )
+
+    async def seconds_since_last_beat(self) -> float | None:
+        stmt = select(func.extract("epoch", func.now() - func.max(WorkerHeartbeatRow.last_seen_at)))
+        async with self._session_factory() as session:
+            age = (await session.execute(stmt)).scalar_one()
+            return None if age is None else max(0.0, float(age))
+
+    async def prune(self, *, older_than_secs: float) -> int:
+        async with self._session_factory() as session, session.begin():
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(
+                    delete(WorkerHeartbeatRow).where(
+                        WorkerHeartbeatRow.last_seen_at
+                        < func.now() - func.make_interval(0, 0, 0, 0, 0, 0, older_than_secs)
+                    )
+                ),
+            )
+            return int(result.rowcount or 0)

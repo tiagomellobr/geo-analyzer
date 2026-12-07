@@ -8,10 +8,10 @@ por pagina. Estes testes fixam a decisao de desligar a IA nesse caso.
 from __future__ import annotations
 
 from geo_analyzer.application.use_cases.evaluate_page import AI_DISABLED_WARNING
+from geo_analyzer.bootstrap import llm_disabled_warning as _llm_disabled_warning
 from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.infrastructure.llm.availability import ModelCheck
 from geo_analyzer.interface.runner import AnalysisRunner
-from geo_analyzer.main import _llm_disabled_warning
 from geo_analyzer.settings import Settings
 from tests.builders import page_content
 from tests.doubles import InMemoryJobRepository, InMemoryPageRepository

@@ -119,29 +119,37 @@ geo-analyzer/
 ├── pyproject.toml
 ├── Makefile
 ├── .env.example
-├── docker-compose.yml           # opcional (app + postgres)
-├── Dockerfile                   # opcional
+├── docker-compose.yml           # opcional: app + postgres (ou só o postgres, `make db-up`)
+├── Dockerfile                   # multi-stage: build com toolchain, final python:3.12-slim não-root
+├── .dockerignore                # .env nunca entra na imagem
+├── docker/entrypoint.sh         # web: espera o banco + alembic upgrade head + servidor · worker
 ├── alembic.ini
 ├── migrations/                  # versões Alembic
 ├── docs/
 │   ├── plan.md · specs.md · tasks.md
 ├── src/geo_analyzer/
-│   ├── main.py                  # app FastAPI
-│   ├── worker.py                # entrypoint do worker (processo separado)
-│   ├── settings.py              # pydantic-settings (.env)
+│   ├── main.py                  # app FastAPI: lifespan, worker embutido, /healthz
+│   ├── bootstrap.py             # recursos comuns a web e worker (engine, repos, LLM, runner), log da subida
+│   ├── worker.py                # laço da fila (embutido ou `python -m geo_analyzer.worker`)
+│   ├── server.py                # `make run`: uvicorn em APP_HOST/APP_PORT
+│   ├── dbcheck.py               # `make migrate`/`reset-db`: erro legível sem banco
+│   ├── settings.py              # pydantic-settings (.env), carga com erro legível, máscara de segredos
 │   ├── domain/
 │   │   ├── entities/ · criteria/ · ports/ · errors.py
 │   ├── application/
 │   │   ├── use_cases/           # discover_urls · evaluate_page · run_analysis · generate_summary
-│   │   └── queries/             # dashboard · export (CSV/JSON) · report (DTO do PDF)
+│   │   └── queries/             # dashboard · export (CSV/JSON) · report (DTO do PDF) · worker_health
 │   ├── infrastructure/
 │   │   ├── db/                  # base · engine · models (DBOs) · repositories
 │   │   ├── llm/                 # openrouter · prompts · parsing · cache · sql_cache
 │   │   │                        # · availability (check do modelo) · factory (montagem)
 │   │   ├── pdf/                 # report (ReportLab) · cache (PDF_CACHE_DIR) · fonts/ (DejaVu + LICENSE)
-│   │   ├── http/ · webhooks/ · maintenance/
+│   │   ├── maintenance/         # cleanup (`make cleanup`: llm_cache vencido + PDFs expirados)
+│   │   ├── http/ · webhooks/
 │   └── interface/
-│       ├── web/ (rotas HTML) · api/ (REST) · templates/ · static/
+│       ├── web/ (rotas HTML) · api/ (SSE + export) · templates/ · static/
+│       ├── runner.py · deps.py  # AnalysisRunner (monta o caso de uso) · injeção nas rotas
+│       └── deadline.py          # prazo duro das sondas (/healthz em 2s com banco travado)
 └── tests/
     ├── unit/                    # domínio + casos de uso (sem rede, sem banco)
     └── integration/             # rotas + banco de teste
@@ -151,11 +159,11 @@ geo-analyzer/
 
 | Processo | Comando | Responsabilidade |
 |---|---|---|
-| **web** | `uvicorn geo_analyzer.main:app` | Serve HTML, SSE e API; só **enfileira** jobs |
-| **worker** | `python -m geo_analyzer.worker` | Consome a fila de jobs no PostgreSQL, faz crawl + análise |
-| **scheduler** | embutido no worker | Dispara reanálises agendadas e rotinas de limpeza |
+| **web** | `make dev` / `make run` (`uvicorn geo_analyzer.main:app`) | Serve HTML, SSE e export; só **enfileira** jobs (`pending`) |
+| **worker** | `make worker` (`python -m geo_analyzer.worker`) | Assume jobs da fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`), faz crawl + análise; heartbeat a cada 30s |
+| **scheduler** | embutido no worker | Dispara reanálises agendadas e rotinas de limpeza (Fases 7 e 14) |
 
-Para uso simples em `localhost`, `RUN_EMBEDDED_WORKER=true` permite subir o worker dentro do processo web (uma única linha de comando). Em servidor, os processos são separados.
+Para uso simples em `localhost`, `RUN_EMBEDDED_WORKER=true` (default) sobe o mesmo `Worker` como task asyncio dentro do processo web (uma única linha de comando). Em servidor, `false` separa os processos; sem heartbeat de worker nos últimos 60s a UI avisa. Encerramento gracioso nos dois modos: o worker para de assumir jobs, espera 5s e devolve para a fila o que não terminou (`Job.returned_to_queue`); o próximo worker retoma sem baixar de novo as páginas gravadas. Lease por job e reassunção de worker morto são a Fase 11.
 
 ### 3.4. Fluxo de desenvolvimento TDD
 
@@ -342,10 +350,10 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-07):** Fases 0, 1, 2, 3 e 4 concluídas (44/145 tasks); as 11 fases restantes `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-07):** Fases 0, 1, 2, 3, 4 e 5 concluídas; a Fase 5 adiantou 3 tasks da Fase 11 e 1 da Fase 14 (56/145 tasks), por isso as Fases 11 e 14 estão `em andamento`; as demais `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
-**Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Job executado em `BackgroundTasks` (a fila é a Fase 11)
+**Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Na Fase 1 o job rodava em `BackgroundTasks`; desde a Fase 5 a rota só enfileira e o worker (embutido ou separado) processa
 **Objetivo:** app roda end-to-end localmente com critérios heurísticos (sem LLM): crawl do sitemap, os 8 critérios pontuáveis + anti-padrão + 4 informativos, GEO Score, progresso por SSE, dashboard, detalhe de página, export CSV/JSON.
 **Specs:** [SPEC-001](specs.md#spec-001--crawler-heurísticas-geo-e-dashboard-mvp)
 
@@ -370,7 +378,9 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-004](specs.md#spec-004--resumos-llm-por-página-e-exportação-pdf)
 
 ### Fase 5 — Instalação e Execução Local
-**Status:** `não iniciada`
+**Status:** `concluída` ✔ — README de instalação (Docker e nativo, servidor, exposição segura, curl, backup), `.env.example` comentado, Makefile com erros legíveis, Dockerfile multi-stage + compose com migração no entrypoint e healthcheck, `/healthz` com `worker`, avisos de subida e worker embutido/separado consumindo a fila no PostgreSQL. Verificada de ponta a ponta em cópia limpa do repositório e via `docker compose up -d`
+**Nota de fila:** para `RUN_EMBEDDED_WORKER=false` funcionar, `POST /analyze` passou a só gravar o job `pending`, e o `Worker` o assume com `SELECT ... FOR UPDATE SKIP LOCKED` (o job sai de `pending` no mesmo commit). Isso adianta CA-011.1, o núcleo da CA-011.2, a CA-011.4 e a CA-011.6. A Fase 11 acrescenta o lease (`locked_until`/`lock_token`), a reassunção de job de worker morto e o limite de tentativas
+**Nota de schema:** `worker_heartbeats` estava na `0009_job_queue`, mas o `/healthz` e o aviso da UI são da Fase 5: foi criada como `0016_worker_heartbeats` (próximo número livre), encadeada após `0003_llm_summary`. A `0009` fica só com as colunas de lock (`jobs.attempts` já existe desde a `0001`)
 **Objetivo:** o usuário instala e roda tudo: pré-requisitos, `.env`, migrações, `make dev`, docker-compose opcional, `GET /healthz`, orientações de exposição segura.
 **Specs:** [SPEC-005](specs.md#spec-005--instalação-execução-local-e-configuração)
 
@@ -400,7 +410,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-010](specs.md#spec-010--anotações-status-de-recomendações-e-relatório-estático)
 
 ### Fase 11 — Fila de Jobs e Workers
-**Status:** `não iniciada`
+**Status:** `em andamento` — a Fase 5 entregou a fila básica (rota só enfileira, `claim_next_pending` com `SKIP LOCKED`, `WORKER_CONCURRENCY`, devolução à fila no encerramento, heartbeat de worker e aviso na UI). Falta o lease por job (`locked_until`/`lock_token`, heartbeat de job a cada 30s), a reassunção de job de worker morto e o limite `MAX_JOB_ATTEMPTS`
 **Objetivo:** desacoplar web e worker usando o PostgreSQL como fila (`FOR UPDATE SKIP LOCKED`), com heartbeat e retomada após restart.
 **Specs:** [SPEC-011](specs.md#spec-011--fila-de-jobs-com-workers-desacoplados)
 
@@ -415,7 +425,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-015](specs.md#spec-015--api-rest-local) · [SPEC-016](specs.md#spec-016--webhooks-de-notificação)
 
 ### Fase 14 — Observabilidade e Manutenção
-**Status:** `não iniciada`
+**Status:** `em andamento` — `cleanup_llm_cache` (CA-021.1) e o `make cleanup` manual saíram na Fase 5; as demais rotinas dependem de tabelas das Fases 6, 12 e 13
 **Objetivo:** logs estruturados, métricas Prometheus, tracing OTLP opcional, painel de saúde local e rotinas de limpeza.
 **Specs:** [SPEC-017](specs.md#spec-017--logs-estruturados) a [SPEC-021](specs.md#spec-021--rotinas-de-limpeza-automática)
 
@@ -436,14 +446,17 @@ O detalhe verificável está na [SPEC-005](specs.md#spec-005--instalação-execu
 git clone <repo> && cd geo-analyzer
 cp .env.example .env            # editar DATABASE_URL e OPENROUTER_API_KEY
 make install                    # cria venv e instala dependências
-make migrate                    # aplica migrações Alembic
+make db-up                      # opcional: PostgreSQL 16 via Docker na porta 5433
+make migrate                    # aplica migrações Alembic (erro legível sem banco)
 make dev                        # sobe web + worker embutido em http://127.0.0.1:8000
 ```
+
+**Servidor (processos separados):** `RUN_EMBEDDED_WORKER=false`, `make run` + `make worker`. Exposição, backup/restauração e solução de problemas estão no [`README.md`](../README.md).
 
 **Docker Compose (app + PostgreSQL):**
 ```bash
 cp .env.example .env
-docker compose up -d            # migrações rodam no entrypoint
+docker compose up -d            # migrações rodam no entrypoint; app em http://127.0.0.1:8000
 ```
 
 Sem `OPENROUTER_API_KEY` o app funciona: os critérios subjetivos caem no **fallback heurístico** e os resumos de IA ficam desabilitados. O mesmo vale quando a chave existe mas o `OPENROUTER_MODEL` não está disponível para ela: a verificação de subida desliga a IA e o job explica o motivo, em vez de tentar — e falhar — uma chamada por critério e por página.

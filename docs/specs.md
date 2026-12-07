@@ -353,7 +353,7 @@ Sites reais respondem com rate limit, erros transitórios e sitemaps malformados
 
 ### SPEC-005 — Instalação, Execução Local e Configuração
 
-**Status:** ready
+**Status:** done
 **Fase:** 5 — Instalação e Execução Local
 
 #### Contexto
@@ -377,26 +377,32 @@ make install      # cria .venv e instala dependências (uv sync, ou pip install 
 make migrate      # alembic upgrade head
 make dev          # uvicorn --reload em 127.0.0.1:8000, worker embutido
 ```
-- `make install` falha com mensagem clara se a versão do Python for menor que 3.12
-- `make migrate` falha com mensagem clara se `DATABASE_URL` estiver ausente ou o banco inacessível
+- `make install` falha com mensagem clara se a versão do Python for menor que 3.12 (ou se não houver `python3`); com o `uv` instalado a checagem é dispensada, porque ele baixa o 3.12
+- `make migrate` falha com mensagem clara se `DATABASE_URL` estiver ausente ou o banco inacessível: antes do Alembic roda `python -m geo_analyzer.dbcheck`, que valida a configuração (CA-005.5) e conecta com timeout de 5s; a mensagem mostra a URL com a senha mascarada, o motivo e como subir o banco (`make db-up`). `DATABASE_URL` pode vir do `.env` ou do ambiente
+- `make dev` força `RUN_EMBEDDED_WORKER=true`: em desenvolvimento um comando basta
 
 **CA-005.3 — Execução em servidor (processos separados)**
 ```bash
 make run          # uvicorn, host/porta de APP_HOST/APP_PORT
 make worker       # python -m geo_analyzer.worker
 ```
-- `RUN_EMBEDDED_WORKER=true` (default em dev) sobe o worker dentro do processo web
-- `RUN_EMBEDDED_WORKER=false` exige o processo worker separado; a UI exibe aviso se nenhum worker deu heartbeat nos últimos 60s
+- `POST /analyze` só grava o job como `pending` e redireciona; quem processa é sempre um worker, que assume o job mais antigo com `SELECT ... FOR UPDATE SKIP LOCKED` e o move para `discovering` (contando `attempts`) no mesmo commit — dois workers nunca pegam o mesmo job
+- `RUN_EMBEDDED_WORKER=true` (default em dev) sobe o worker dentro do processo web, como task asyncio do lifespan; a rota o acorda ao enfileirar, sem esperar o poll de 2s
+- `RUN_EMBEDDED_WORKER=false` exige o processo worker separado; a UI exibe, em todas as páginas, o aviso "Nenhum worker ativo: rode `make worker`" se nenhum worker deu heartbeat nos últimos 60s
+- Cada processo worker processa até `WORKER_CONCURRENCY` jobs ao mesmo tempo e grava heartbeat em `worker_heartbeats` ao subir e a cada 30s (relógio do banco)
+- Encerramento gracioso (fim do lifespan, `SIGINT`/`SIGTERM` no worker separado): o worker para de assumir jobs, espera até 5s pelos que estão em andamento e devolve os restantes para `pending`; o próximo worker os retoma sem baixar de novo as páginas já gravadas (CA-014.3). No fim, apaga o próprio heartbeat
+- Variável inválida no `make run`/`make worker` aborta com a mensagem da CA-005.5
 
 **CA-005.4 — Docker Compose**
-- `docker compose up -d` sobe os serviços `app` e `postgres` com volume persistente para os dados
-- O entrypoint do `app` aplica `alembic upgrade head` antes de iniciar o servidor
-- `Dockerfile` multi-stage: estágio de build com dependências compiladas (`python:3.12-slim` + toolchain) e estágio final sem toolchain
-- `healthcheck` do compose aponta para `GET /healthz`
+- `docker compose up -d` sobe os serviços `app` e `postgres` com volume persistente para os dados; o `.env` é opcional para o compose (`env_file` com `required: false`)
+- O entrypoint do `app` (`docker/entrypoint.sh`) espera o banco responder, aplica `alembic upgrade head` e então inicia o servidor; com o argumento `worker` sobe o worker separado, sem migrar
+- Dentro do compose, `DATABASE_URL` aponta para o serviço `postgres` (o valor do `.env` é para uso nativo) e `APP_HOST=0.0.0.0`; as portas são publicadas só em `127.0.0.1` do host
+- `Dockerfile` multi-stage: estágio de build com dependências compiladas (`python:3.12-slim` + toolchain) e estágio final sem toolchain, rodando como usuário não-root; o `.env` nunca entra na imagem (`.dockerignore`)
+- `healthcheck` do compose (e o `HEALTHCHECK` da imagem) aponta para `GET /healthz`
 
 **CA-005.5 — Configuração validada na subida**
 - Todas as variáveis são lidas por `pydantic-settings` a partir do `.env`
-- Variável obrigatória ausente ou inválida → o app aborta com mensagem indicando o nome da variável
+- Variável obrigatória ausente ou inválida → o app aborta (`SystemExit`, código 1, sem traceback) com uma linha por variável: `- DATABASE_URL: variavel obrigatoria ausente` ou `- APP_PORT: valor invalido (...)`. A mensagem nunca repete o valor recebido, que pode ser segredo
 - `.env.example` documenta **todas** as variáveis com valor default e comentário
 
 **CA-005.6 — Variáveis de ambiente**
@@ -443,20 +449,25 @@ make worker       # python -m geo_analyzer.worker
 
 **CA-005.7 — Health check**
 - `GET /healthz` retorna `200 {"status":"ok","version":"<versão>","db":"ok","worker":"ok|stale|absent"}`
-- Banco inacessível → `503` com `"db":"error"`
+  - `ok`: algum worker deu heartbeat nos últimos 60s; `stale`: há registro, mas o mais recente tem mais de 60s (worker morreu sem se despedir); `absent`: nenhum registro (nenhum worker rodou, ou todos encerraram de forma limpa)
+- Banco inacessível → `503` com `"status":"error"`, `"db":"error"` e `"worker":"unknown"` (sem banco não há como ler o heartbeat)
+- O prazo de 2s vale para a resposta: com o banco travado (sem recusar conexão), o `503` sai em 2s e a sonda é cancelada em segundo plano
 - Rota pública e sem dependência de LLM
 
 **CA-005.8 — Aviso de exposição insegura**
 - O README traz uma seção **"Expondo em um servidor"** explicitando que o app não tem autenticação e deve ficar atrás de reverse proxy com Basic Auth, VPN ou firewall
 - Se `APP_HOST` for `0.0.0.0` e `API_KEY` estiver vazia, o app emite log `warning` na subida: "App exposto em todas as interfaces sem API_KEY — proteja o acesso por reverse proxy ou firewall"
+- Na subida, web e worker logam a configuração efetiva em `info`, com `SecretStr` definido como `***`, vazio como vazio, e a senha de `DATABASE_URL` mascarada
 
 **CA-005.9 — Reset e backup de dados**
-- `make reset-db` apaga e recria o schema (com confirmação interativa)
-- O README documenta backup e restauração via `pg_dump` / `pg_restore`
+- `make reset-db` apaga e recria o schema (com confirmação interativa: só continua com a palavra `apagar`; qualquer outra resposta ou stdin fechado cancela). Antes de perguntar, mostra o banco alvo (senha mascarada)
+- O README documenta backup e restauração via `pg_dump` / `pg_restore`, no caminho nativo e no Docker
+- `make cleanup` roda as rotinas de limpeza disponíveis (SPEC-021): hoje, `llm_cache` vencido e PDFs expirados
 
 #### Restrições Técnicas
 - `Makefile` é a interface única de operação; nenhum comando documentado depende de IDE
 - O app nunca grava fora de `PDF_CACHE_DIR` e do banco
+- Migração `0016_worker_heartbeats` — tabela `worker_heartbeats(worker_id, last_seen_at)`. Estava listada na `0009_job_queue` (SPEC-011), mas o `/healthz` e o aviso da UI são desta spec; leva o próximo número livre e encadeia após `0003_llm_summary`
 
 #### Dependências
 - SPEC-001
@@ -706,8 +717,10 @@ Substitui a antiga fase de colaboração multiusuário. Em um sistema single-use
 
 ### SPEC-011 — Fila de Jobs com Workers Desacoplados
 
-**Status:** ready
+**Status:** in-progress
 **Fase:** 11 — Fila de Jobs e Workers
+
+> **Entregue na Fase 5 (SPEC-005):** CA-011.1 para `POST /analyze`; o `SELECT ... FOR UPDATE SKIP LOCKED` da CA-011.2 (sem `locked_until`/`lock_token`: o job sai de `pending` no mesmo commit, o que basta para dois workers não pegarem o mesmo job); fila vazia aguardando 2s; CA-011.4; CA-011.6; heartbeat de **worker** em `worker_heartbeats`; e encerramento por sinal devolvendo o job em andamento para `pending`. Falta o lease por job (CA-011.3), a retomada de job de worker morto e o limite de tentativas (CA-011.5).
 
 #### Contexto
 Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em caso de restart. Uma fila formal no próprio PostgreSQL permite escalar workers, retomar jobs e manter o processo web leve — sem adicionar Redis ou Celery à instalação do usuário.
@@ -747,7 +760,7 @@ Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em 
 
 #### Restrições Técnicas
 - Fila implementada **somente** com PostgreSQL (`FOR UPDATE SKIP LOCKED`); sem Redis, RabbitMQ ou Celery
-- Migração `0009_job_queue` — colunas `locked_until TIMESTAMPTZ`, `lock_token UUID`, `attempts INT DEFAULT 0` em `jobs`; tabela `worker_heartbeats(worker_id, last_seen_at)`
+- Migração `0009_job_queue` — colunas `locked_until TIMESTAMPTZ` e `lock_token UUID` em `jobs` (`jobs.attempts` já existe desde a `0001_initial`; a tabela `worker_heartbeats` foi criada pela `0016_worker_heartbeats`, na Fase 5)
 - Encerramento por sinal (`SIGINT`/`SIGTERM`) libera o lock do job em andamento
 
 #### Dependências
@@ -1097,7 +1110,7 @@ O usuário operador precisa ver o estado do sistema sem abrir o banco ou ler log
 
 ### SPEC-021 — Rotinas de Limpeza Automática
 
-**Status:** ready
+**Status:** in-progress (CA-021.1 e o `make cleanup` manual entregues na Fase 5)
 **Fase:** 14 — Observabilidade e Manutenção
 
 #### Contexto
@@ -1126,6 +1139,7 @@ Dados temporários (cache de LLM, entregas de webhook, chaves de idempotência, 
 
 **CA-021.7 — Execução manual**
 - `make cleanup` executa todas as rotinas imediatamente, para quem roda o app de forma intermitente
+- Desde a Fase 5 o alvo existe e roda a CA-021.1 e a poda dos PDFs expirados de `PDF_CACHE_DIR` (`cleanup: removed N llm_cache, M pdf_cache`); cada rotina nova entra nele junto com a tabela que limpa
 
 #### Restrições Técnicas
 - Rotinas em `infrastructure/maintenance/cleanup.py`, agendadas no loop do worker; sem cron externo

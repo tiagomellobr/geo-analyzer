@@ -7,14 +7,17 @@ por um duble em memoria, sem banco.
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Protocol
 
 from fastapi import Depends, Request
 
 from geo_analyzer.domain.ports.fetcher import HostResolver
-from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository
+from geo_analyzer.domain.ports.repositories import (
+    JobRepository,
+    PageRepository,
+    WorkerHeartbeats,
+)
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
-from geo_analyzer.interface.runner import AnalysisRunner
 from geo_analyzer.settings import Settings
 
 
@@ -39,9 +42,20 @@ def get_host_resolver(request: Request) -> HostResolver:
     return resolver
 
 
-def get_runner(request: Request) -> AnalysisRunner:
-    runner: AnalysisRunner = request.app.state.analysis_runner
-    return runner
+class QueueNotifier(Protocol):
+    def notify(self) -> None: ...
+
+
+def get_queue_notifier(request: Request) -> QueueNotifier | None:
+    """Worker embutido, quando ha um: acordado ao enfileirar, sem esperar o poll."""
+    worker: QueueNotifier | None = request.app.state.worker
+    return worker
+
+
+def get_worker_heartbeats(request: Request) -> WorkerHeartbeats | None:
+    """Heartbeats dos workers (CA-005.3). None antes do lifespan montar o banco."""
+    heartbeats: WorkerHeartbeats | None = request.app.state.worker_heartbeats
+    return heartbeats
 
 
 def get_pdf_cache(request: Request) -> PdfCache:
@@ -53,6 +67,7 @@ def get_pdf_cache(request: Request) -> PdfCache:
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 JobRepositoryDep = Annotated[JobRepository, Depends(get_job_repository)]
 PageRepositoryDep = Annotated[PageRepository, Depends(get_page_repository)]
-RunnerDep = Annotated[AnalysisRunner, Depends(get_runner)]
+QueueNotifierDep = Annotated[QueueNotifier | None, Depends(get_queue_notifier)]
+WorkerHeartbeatsDep = Annotated[WorkerHeartbeats | None, Depends(get_worker_heartbeats)]
 HostResolverDep = Annotated[HostResolver, Depends(get_host_resolver)]
 PdfCacheDep = Annotated[PdfCache, Depends(get_pdf_cache)]

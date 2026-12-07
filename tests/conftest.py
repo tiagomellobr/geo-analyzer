@@ -30,9 +30,15 @@ TEST_DATABASE_URL = os.getenv(
 
 @pytest.fixture
 def settings() -> Settings:
-    """Settings de teste, sem ler o .env do desenvolvedor."""
+    """Settings de teste, sem ler o .env do desenvolvedor.
+
+    Worker embutido desligado: um teste que sobe o lifespan nao deve ter uma
+    task consumindo a fila do banco de teste por baixo dele. Os testes do
+    worker embutido ligam explicitamente.
+    """
     return Settings(
         DATABASE_URL=TEST_DATABASE_URL,
+        RUN_EMBEDDED_WORKER=False,
         _env_file=None,  # type: ignore[call-arg]
     )
 

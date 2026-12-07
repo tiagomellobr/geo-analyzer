@@ -10,7 +10,7 @@ UV          := $(shell command -v uv 2>/dev/null)
 MIN_PY      := 3.12
 COMPOSE     := docker compose
 
-.PHONY: help install check-python db-up db-down db-logs migrate migration dev run worker test test-unit lint format typecheck check reset-db cleanup
+.PHONY: help install check-python check-venv db-check db-up db-down db-logs migrate migration dev run worker test test-unit lint format typecheck check reset-db cleanup
 
 help: ## Lista os alvos disponiveis
 	@echo "GEO Analyzer — alvos disponiveis:"
@@ -19,14 +19,20 @@ help: ## Lista os alvos disponiveis
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 	@echo
 	@echo "Primeira vez:  cp .env.example .env && make install && make db-up && make migrate && make dev"
+	@echo "Com Docker:    cp .env.example .env && docker compose up -d"
 
-check-python: ## Verifica se existe Python >= 3.12
+check-python: ## Verifica se existe Python >= 3.12 (dispensado com uv, que baixa o 3.12)
 	@if [ -z "$(UV)" ]; then \
-		v=$$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "0.0"); \
+		if ! command -v python3 >/dev/null 2>&1; then \
+			echo "ERRO: python3 nao encontrado. O GEO Analyzer exige Python $(MIN_PY)+."; \
+			echo "      Instale o Python $(MIN_PY)+ ou o uv (https://docs.astral.sh/uv/), que baixa a versao sozinho."; \
+			exit 1; \
+		fi; \
+		v=$$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "desconhecida"); \
 		ok=$$(python3 -c "import sys; print(1 if sys.version_info[:2] >= (3,12) else 0)" 2>/dev/null || echo 0); \
 		if [ "$$ok" != "1" ]; then \
-			echo "ERRO: Python $(MIN_PY)+ e obrigatorio. Encontrado: $$v"; \
-			echo "      Instale o Python $(MIN_PY)+ ou instale o uv (https://docs.astral.sh/uv/), que baixa a versao sozinho."; \
+			echo "ERRO: Python $(MIN_PY)+ e obrigatorio. Encontrado: python3 $$v"; \
+			echo "      Instale o Python $(MIN_PY)+ ou o uv (https://docs.astral.sh/uv/), que baixa a versao sozinho."; \
 			exit 1; \
 		fi; \
 	fi
@@ -39,7 +45,13 @@ install: check-python ## Cria o venv e instala as dependencias
 		echo ">> uv ausente: usando venv + pip"; \
 		python3 -m venv $(VENV) && $(PY) -m pip install -U pip && $(PY) -m pip install -e ".[dev]"; \
 	fi
-	@echo ">> pronto. Proximo passo: make db-up && make migrate"
+	@echo ">> pronto. Proximo passo: make db-up (ou seu PostgreSQL) e make migrate"
+
+check-venv:
+	@test -x $(PY) || { echo "ERRO: ambiente nao instalado. Rode: make install"; exit 1; }
+
+db-check: check-venv ## Confere DATABASE_URL e se o banco responde
+	@$(PY) -m geo_analyzer.dbcheck
 
 db-up: ## Sobe o PostgreSQL de desenvolvimento (Docker) e espera ficar saudavel
 	@$(COMPOSE) up -d postgres
@@ -58,54 +70,49 @@ db-down: ## Para o PostgreSQL (mantem os dados no volume)
 db-logs: ## Mostra os logs do PostgreSQL
 	@$(COMPOSE) logs -f postgres
 
-migrate: ## Aplica as migracoes (alembic upgrade head)
-	@test -f .env || { echo "ERRO: .env ausente. Rode: cp .env.example .env"; exit 1; }
-	@grep -qE '^DATABASE_URL=.+' .env || { echo "ERRO: DATABASE_URL nao definida no .env"; exit 1; }
-	@$(VENV)/bin/alembic upgrade head || { \
-		echo; \
-		echo "ERRO: migracao falhou. Verifique se o banco esta acessivel:"; \
-		echo "      make db-up     # sobe o PostgreSQL local via Docker"; \
-		echo "      e confira DATABASE_URL no .env"; \
-		exit 1; }
+migrate: db-check ## Aplica as migracoes (alembic upgrade head)
+	@$(VENV)/bin/alembic upgrade head
+	@echo ">> schema atualizado"
 
-migration: ## Cria uma migracao nova: make migration m="descricao"
+migration: check-venv ## Cria uma migracao nova: make migration m="descricao"
 	@test -n "$(m)" || { echo 'ERRO: use make migration m="descricao"'; exit 1; }
 	@$(VENV)/bin/alembic revision --autogenerate -m "$(m)"
 
-dev: ## Sobe o app em modo desenvolvimento (reload, worker embutido)
-	@$(VENV)/bin/uvicorn geo_analyzer.main:app --reload --host 127.0.0.1 --port 8000
+dev: check-venv ## Sobe o app em modo desenvolvimento (127.0.0.1:8000, reload, worker embutido)
+	@RUN_EMBEDDED_WORKER=true $(VENV)/bin/uvicorn geo_analyzer.main:app --reload --reload-dir src --host 127.0.0.1 --port 8000
 
-run: ## Sobe o app em modo servidor (APP_HOST/APP_PORT do .env)
-	@$(PY) -c "from geo_analyzer.settings import get_settings as g; s=g(); import uvicorn; uvicorn.run('geo_analyzer.main:app', host=s.APP_HOST, port=s.APP_PORT)"
+run: check-venv ## Sobe o app em modo servidor (APP_HOST/APP_PORT do .env)
+	@$(PY) -m geo_analyzer.server
 
-worker: ## Roda o worker em processo separado
+worker: check-venv ## Roda o worker em processo separado (use com RUN_EMBEDDED_WORKER=false)
 	@$(PY) -m geo_analyzer.worker
 
-test: ## Roda todos os testes
+test: check-venv ## Roda todos os testes
 	@$(VENV)/bin/pytest
 
-test-unit: ## Roda so os testes unitarios (sem banco, sem rede)
+test-unit: check-venv ## Roda so os testes unitarios (sem banco, sem rede)
 	@$(VENV)/bin/pytest tests/unit
 
-lint: ## Verifica estilo (ruff)
+lint: check-venv ## Verifica estilo (ruff)
 	@$(VENV)/bin/ruff check . && $(VENV)/bin/ruff format --check .
 
-format: ## Formata o codigo (ruff)
+format: check-venv ## Formata o codigo (ruff)
 	@$(VENV)/bin/ruff check --fix . && $(VENV)/bin/ruff format .
 
-typecheck: ## Verifica tipos (mypy strict)
+typecheck: check-venv ## Verifica tipos (mypy strict)
 	@$(VENV)/bin/mypy
 
 check: lint typecheck test ## lint + typecheck + testes
 
-reset-db: ## APAGA e recria o schema do banco (pede confirmacao)
-	@echo "ATENCAO: isso apaga TODOS os dados do banco em DATABASE_URL."
-	@read -p "Digite 'apagar' para confirmar: " ans; \
+reset-db: db-check ## APAGA e recria o schema do banco (pede confirmacao)
+	@echo "ATENCAO: isso apaga TODOS os dados do banco em DATABASE_URL (jobs, paginas, cache de IA)."
+	@echo "         Para guardar uma copia antes, veja 'Backup e restauracao' no README."
+	@read -r -p "Digite 'apagar' para confirmar: " ans || ans=""; \
 	if [ "$$ans" = "apagar" ]; then \
 		$(VENV)/bin/alembic downgrade base && $(VENV)/bin/alembic upgrade head && echo ">> schema recriado"; \
 	else \
-		echo ">> cancelado"; \
+		echo ">> cancelado: nada foi apagado"; \
 	fi
 
-cleanup: ## Roda as rotinas de limpeza agora (implementacao: Fase 14, T-021.5)
-	@echo "cleanup: sera implementado na Fase 14 (SPEC-021 / T-021.5)."
+cleanup: check-venv ## Remove agora o cache de IA vencido e os PDFs expirados
+	@$(PY) -m geo_analyzer.infrastructure.maintenance.cleanup

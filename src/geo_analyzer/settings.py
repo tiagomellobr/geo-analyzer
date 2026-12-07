@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 WeightProfile = Literal[
@@ -135,8 +136,74 @@ class Settings(BaseSettings):
         """Bind em todas as interfaces sem chave de API: aviso da CA-005.8."""
         return self.APP_HOST in {"0.0.0.0", "::"} and not self.api_key_required  # noqa: S104
 
+    def masked(self) -> dict[str, str]:
+        """Configuracao pronta para log, com segredos mascarados (T-005.7).
+
+        `SecretStr` definido vira `***`; a senha embutida em `DATABASE_URL`
+        tambem. Vazio continua vazio: saber que a chave *nao* foi definida e
+        diagnostico util e nao vaza nada.
+        """
+        shown: dict[str, str] = {}
+        for name, field in type(self).model_fields.items():
+            value = getattr(self, name)
+            if field.annotation is SecretStr or isinstance(value, SecretStr):
+                raw = value.get_secret_value() if isinstance(value, SecretStr) else str(value)
+                shown[name] = MASK if raw else ""
+            elif name == "DATABASE_URL":
+                shown[name] = mask_url_password(str(value))
+            else:
+                shown[name] = str(value)
+        return shown
+
+
+MASK = "***"
+
+
+class ConfigError(SystemExit):
+    """Configuracao invalida na subida (CA-005.5).
+
+    E `SystemExit` de proposito: o processo aborta com a mensagem legivel e
+    codigo 1, sem traceback, e nenhum `except Exception` no caminho a engole.
+    """
+
+
+def mask_url_password(url: str) -> str:
+    """`postgresql+asyncpg://geo:segredo@host/db` -> `postgresql+asyncpg://geo:***@host/db`."""
+    parts = urlsplit(url)
+    if parts.password is None:
+        return url
+    user = parts.username or ""
+    host = parts.hostname or ""
+    if parts.port is not None:
+        host = f"{host}:{parts.port}"
+    return urlunsplit(parts._replace(netloc=f"{user}:{MASK}@{host}"))
+
+
+def describe_validation_error(exc: ValidationError) -> str:
+    """Mensagem de configuracao invalida, uma linha por variavel.
+
+    Nunca repete o valor recebido: ele pode ser uma senha ou uma chave.
+    """
+    lines = ["Configuracao invalida. Corrija o .env (modelo: .env.example) ou o ambiente:"]
+    for error in exc.errors():
+        name = ".".join(str(part) for part in error["loc"]) or "?"
+        if error["type"] == "missing":
+            reason = "variavel obrigatoria ausente"
+        else:
+            reason = f"valor invalido ({error['msg']})"
+        lines.append(f"  - {name}: {reason}")
+    return "\n".join(lines)
+
+
+def load_settings() -> Settings:
+    """Le e valida a configuracao; aborta com mensagem legivel se invalida (CA-005.5)."""
+    try:
+        return Settings()
+    except ValidationError as exc:
+        raise ConfigError(describe_validation_error(exc)) from None
+
 
 @lru_cache
 def get_settings() -> Settings:
     """Settings em cache. A validacao roda uma vez, na primeira chamada."""
-    return Settings()
+    return load_settings()
