@@ -534,16 +534,28 @@ async def test_dashboard_de_job_falho_mostra_banner_vermelho(
     assert _escondido(_banner(corpo, "warning"))
 
 
-async def test_job_falho_sem_mensagem_ainda_mostra_banner(
+async def test_css_esconde_elementos_com_hidden(
     web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
 ) -> None:
-    """Falhar em silencio seria pior do que falhar: sempre ha texto vermelho."""
+    """Sem esta regra o `hidden` nao esconde nada: as utilitarias de display do
+    Tailwind empatam com a regra do navegador e, vindo da folha do autor, vencem.
+    Os banners usam `flex` + `hidden`, entao apareceriam vazios."""
+    await _seed(jobs, pages, status=JobStatus.COMPLETED)
+
+    corpo = (await web.get("/jobs/j1")).text
+
+    assert "[hidden] { display: none !important; }" in corpo
+
+
+async def test_job_falho_sem_mensagem_nao_mostra_banner(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """Banner de falha so com mensagem: sem `error_message`, nada de vermelho."""
     await _seed(jobs, pages, status=JobStatus.FAILED)
 
     falha = _banner((await web.get("/jobs/j1")).text, "error")
 
-    assert not _escondido(falha)
-    assert "A analise falhou." in falha
+    assert _escondido(falha)
 
 
 async def test_progress_esconde_banners_sem_mensagem(

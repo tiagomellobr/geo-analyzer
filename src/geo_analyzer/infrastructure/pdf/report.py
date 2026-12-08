@@ -54,9 +54,9 @@ FONT: Final = "DejaVuSans"
 FONT_BOLD: Final = "DejaVuSans-Bold"
 
 BADGE_LABELS: Final[dict[Badge, str]] = {
-    Badge.GREEN: "verde",
-    Badge.YELLOW: "amarelo",
-    Badge.RED: "vermelho",
+    Badge.GREEN: "Bom",
+    Badge.YELLOW: "Regular",
+    Badge.RED: "Ruim",
 }
 BADGE_COLORS: Final[dict[Badge, colors.Color]] = {
     Badge.GREEN: colors.HexColor("#047857"),

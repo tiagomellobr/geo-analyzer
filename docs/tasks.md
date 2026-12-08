@@ -320,7 +320,8 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 - [x] **T-003.3** Diferenciar aviso de erro nos templates
   - Parcial `_job_banners.html`: ⚠️ amarelo (`role="status"`) para aviso, 🔴 vermelho (`role="alert"`) para falha, com `hidden` quando não há mensagem; usado por `progress.html` e `dashboard.html`, e o SSE só troca texto e visibilidade
-  - `failed` sem `error_message` ainda mostra banner vermelho ("A analise falhou."): falhar em silêncio é pior que falhar
+  - Banner só com mensagem: `failed` sem `error_message` não mostra banner vermelho (nem no SSE); o rótulo de status é que indica a falha
+  - `base.html` traz `[hidden] { display: none !important; }`: o preflight do Tailwind v3 não cobre `[hidden]`, e a utilitária `flex` dos banners empata em especificidade com a regra do navegador e vence por vir da folha do autor — sem a regra, os dois banners apareciam vazios
   - A lista de análises recentes em `index.html` também marca ⚠️ / 🔴
   - _Critério:_ CA-003.2 verificado por asserção no HTML renderizado
 

@@ -143,7 +143,7 @@ geo_score = soma_ponderada × (1 − 0.09 × severidade_stuffing)
 ```
 - Os pesos são a participação proporcional de cada método no ganho total de PAWC do paper: `peso_i = Δ_i / 182,1`
 - `severidade_stuffing ∈ [0,1]`; fator 0,09 reflete os −8,7% medidos; penalidade máxima de 9% do score
-- Classificações: 🟢 80–100 · 🟡 50–79 · 🔴 0–49
+- Classificações: 🟢 Bom 80–100 · 🟡 Regular 50–79 · 🔴 Ruim 0–49
 - Função pura em `domain/criteria/score.py`, com teste de borda: pesos somando 1.0, todos 0 → 0, todos 100 sem stuffing → 100, todos 100 com `severidade = 1` → 91
 
 **CA-001.5b — Rótulo obrigatório de proxy**
@@ -280,6 +280,7 @@ Sites reais respondem com rate limit, erros transitórios e sitemaps malformados
 **CA-003.2 — Sitemap inválido é aviso, não erro**
 - Sitemap não encontrado ou XML inválido → job conclui como `completed` com `warning_message` preenchido
 - Banner ⚠️ amarelo no dashboard (aviso) vs. banner 🔴 vermelho (erro fatal, `failed`)
+- Nenhum dos dois banners aparece sem mensagem: `failed` sem `error_message` não rende banner algum, e quem indica a falha é o rótulo de status
 - Distinção visual clara entre `completed` com aviso e `failed`, tanto na tela de progresso quanto no dashboard
 
 **CA-003.3 — Fallback sem sitemap**

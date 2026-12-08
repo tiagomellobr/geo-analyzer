@@ -54,10 +54,7 @@
     document.getElementById("bar").style.width = dados.progress_percent + "%";
     // CA-003.2: o banner aparece so quando ha mensagem, e a cor diz o que houve.
     mostrarBanner("warning", dados.warning_message);
-    mostrarBanner(
-      "error",
-      dados.error_message || (dados.status === "failed" ? "A analise falhou." : "")
-    );
+    mostrarBanner("error", dados.error_message);
 
     const atual = ordem.indexOf(dados.status);
     document.querySelectorAll("#stepper li").forEach((li) => {

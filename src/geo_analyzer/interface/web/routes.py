@@ -96,11 +96,11 @@ STATUS_LABELS: dict[str, str] = {
 """Rótulo legível de cada status, para a linha de texto da tela de progresso."""
 
 BADGE_FILTER_LABELS: tuple[tuple[str, str], ...] = (
-    ("all", "todas"),
-    ("green", "verdes"),
-    ("yellow", "amarelas"),
-    ("red", "vermelhas"),
-    ("error", "com erro"),
+    ("all", "Todas"),
+    ("green", "Bom"),
+    ("yellow", "Regular"),
+    ("red", "Ruim"),
+    ("error", "Com erro"),
 )
 
 SORT_LABELS: tuple[tuple[str, str], ...] = (

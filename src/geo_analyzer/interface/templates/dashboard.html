@@ -127,7 +127,7 @@
         <td class="px-4 py-2">
           {% if page.badge %}
           <span class="rounded-full px-2 py-0.5 text-xs ring-1 {{ BADGE_CLASSES[page.badge.value] }}">
-            {{ page.badge.value }}
+            {{ BADGE_LABELS[page.badge.value] }}
           </span>
           {% else %}—{% endif %}
         </td>

@@ -105,7 +105,7 @@ def test_capa_tem_data_score_medio_e_badge() -> None:
 
     assert "07/12/2026 09:05 UTC" in capa
     assert "58.8" in capa  # (82.5 + 35) / 2
-    assert "amarelo" in capa
+    assert "Regular" in capa
 
 
 def test_rotulo_de_proxy_em_todo_pdf() -> None:

@@ -4,9 +4,12 @@
   ⚠️ amarelo = job `completed` que teve um problema contornado (sitemap ausente,
   URL bloqueada, IA fora). 🔴 vermelho = job `failed`, sem resultado. Os ids
   `warning`/`error` sao os mesmos que o SSE da tela de progresso atualiza.
+
+  Nenhum dos dois aparece sem mensagem: `failed` sem `error_message` nao rende
+  banner. Quem mostra que o job falhou e o rotulo de status.
 #}
 {% set aviso = job.warning_message or "" %}
-{% set falha = job.error_message or ("A analise falhou." if job.status.value == "failed" else "") %}
+{% set falha = job.error_message or "" %}
 <div id="warning" role="status"
      class="mt-4 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
      {% if not aviso %}hidden{% endif %}>

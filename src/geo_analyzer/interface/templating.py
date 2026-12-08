@@ -22,6 +22,14 @@ BADGE_CLASSES = {
     "red": "bg-rose-100 text-rose-800 ring-rose-600/20",
 }
 
+BADGE_LABELS = {
+    "green": "Bom",
+    "yellow": "Regular",
+    "red": "Ruim",
+}
+"""Rotulo legivel de cada badge. O valor do enum (`green`/`yellow`/`red`)
+continua sendo o dado (filtro, CSV, JSON, banco); a UI mostra este texto."""
+
 
 def criterion_label(name: str) -> str:
     """Rotulo legivel do criterio, vindo do catalogo."""
@@ -44,6 +52,7 @@ def build_templates() -> Jinja2Templates:
         PROXY_LABEL=PROXY_LABEL,
         SCORE_TYPE=SCORE_TYPE,
         BADGE_CLASSES=BADGE_CLASSES,
+        BADGE_LABELS=BADGE_LABELS,
         criterion_label=criterion_label,
         criterion_kind=criterion_kind,
     )

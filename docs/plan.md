@@ -287,7 +287,7 @@ unique_words         × 0.03      ( 6,2 / 182,1)
                                  Σ = 1.00
 ```
 
-Classificações: 🟢 80–100 · 🟡 50–79 · 🔴 0–49
+Classificações: 🟢 Bom 80–100 · 🟡 Regular 50–79 · 🔴 Ruim 0–49
 
 ### 5.2. Penalidade de keyword stuffing
 
