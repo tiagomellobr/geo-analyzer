@@ -19,8 +19,11 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from geo_analyzer.application.errors import JobNotAwaitingSelection, JobNotFound
 from geo_analyzer.application.queries.dashboard import build_dashboard
+from geo_analyzer.application.queries.select_pages import build_select_pages
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
+from geo_analyzer.application.use_cases.select_pages import SelectPagesUseCase
 from geo_analyzer.domain.criteria.catalog import (
     PAPER_DELTA_SUM,
     antipattern_names,
@@ -29,7 +32,7 @@ from geo_analyzer.domain.criteria.catalog import (
 )
 from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, available_profiles
 from geo_analyzer.domain.entities.job import Job, JobStatus
-from geo_analyzer.domain.errors import UrlPolicyError
+from geo_analyzer.domain.errors import EmptySelection, UrlPolicyError
 from geo_analyzer.interface.deadline import within
 from geo_analyzer.interface.deps import (
     HostResolverDep,
@@ -70,13 +73,27 @@ templates = build_templates()
 RECENT_JOBS = 20
 
 STEPS: tuple[tuple[str, str], ...] = (
-    (JobStatus.PENDING.value, "na fila"),
-    (JobStatus.DISCOVERING.value, "descobrindo URLs"),
+    (JobStatus.DISCOVERING.value, "descobrindo"),
     (JobStatus.SELECTING.value, "selecionando"),
     (JobStatus.CRAWLING.value, "baixando"),
     (JobStatus.ANALYZING.value, "analisando"),
-    (JobStatus.COMPLETED.value, "concluído"),
+    (JobStatus.COMPLETED.value, "pronto"),
 )
+"""Os 5 passos da CA-006.5. `pending` nao e passo: o job ainda nao começou, e o
+rótulo de status (`STATUS_LABELS`) é que diz que ele está na fila."""
+
+STATUS_LABELS: dict[str, str] = {
+    JobStatus.PENDING.value: "na fila",
+    JobStatus.DISCOVERING.value: "descobrindo URLs",
+    JobStatus.SELECTING.value: "aguardando seleção de páginas",
+    JobStatus.QUEUED_DOMAIN_LIMIT.value: "na fila do domínio",
+    JobStatus.CRAWLING.value: "baixando páginas",
+    JobStatus.ANALYZING.value: "analisando",
+    JobStatus.COMPLETED.value: "concluído",
+    JobStatus.FAILED.value: "falhou",
+    JobStatus.CANCELLED.value: "cancelado",
+}
+"""Rótulo legível de cada status, para a linha de texto da tela de progresso."""
 
 BADGE_FILTER_LABELS: tuple[tuple[str, str], ...] = (
     ("all", "todas"),
@@ -124,12 +141,16 @@ async def analyze(
     resolver: HostResolverDep,
     url: Annotated[str, Form()],
     weight_profile: Annotated[str, Form()] = DEFAULT_PROFILE,
+    auto_select: Annotated[bool, Form()] = False,
 ) -> HTMLResponse | RedirectResponse:
     """Cria o job como `pending` e volta; quem o processa e o worker (CA-005.3).
 
     A checagem de SSRF da CA-001.2 acontece **aqui**, apos resolver o DNS: host
     privado, loopback, link-local ou que nao resolve devolve 400 e nenhum job e
     criado. A descoberta valida de novo, porque e ela que ve as URLs do sitemap.
+
+    `auto_select=true` pula a tela de selecao (CA-006.4). A escolha vai gravada
+    no job porque quem descobre e o worker, possivelmente em outro processo.
     """
     profile = weight_profile if weight_profile in available_profiles() else DEFAULT_PROFILE
 
@@ -145,6 +166,7 @@ async def analyze(
                 "current_profile": settings.WEIGHT_PROFILE,
                 "error": str(exc),
                 "url": url,
+                "auto_select": auto_select,
             },
             status_code=400,
         )
@@ -155,6 +177,7 @@ async def analyze(
             url=normalized,
             status=JobStatus.PENDING,
             weight_profile=profile,
+            auto_select=auto_select,
             created_at=datetime.now(UTC),
         )
     )
@@ -169,8 +192,84 @@ async def progress(request: Request, job_id: str, jobs: JobRepositoryDep) -> HTM
     return templates.TemplateResponse(
         request,
         "progress.html",
-        {"job": job, "steps": STEPS, "step_order": [step for step, _ in STEPS]},
+        {
+            "job": job,
+            "steps": STEPS,
+            "step_order": [step for step, _ in STEPS],
+            "status_labels": STATUS_LABELS,
+        },
     )
+
+
+@router.get("/jobs/{job_id}/select-pages", response_model=None)
+async def select_pages_form(
+    request: Request,
+    job_id: str,
+    jobs: JobRepositoryDep,
+    settings: SettingsDep,
+) -> HTMLResponse | RedirectResponse:
+    """CA-006.3: todas as URLs descobertas, com limite, contador e busca.
+
+    Job que nao espera selecao nao tem tela: ou ja esta analisando, e o lugar e
+    a tela de progresso, ou terminou, e o lugar e o resultado.
+    """
+    job = await _require_job(jobs, job_id)
+    if not job.awaiting_selection:
+        return _elsewhere(job)
+    return templates.TemplateResponse(
+        request,
+        "select_pages.html",
+        {
+            "view": build_select_pages(
+                job,
+                await jobs.list_discovered(job_id),
+                limit=settings.MAX_PAGES_PER_JOB,
+            )
+        },
+    )
+
+
+@router.post("/jobs/{job_id}/select-pages", response_model=None)
+async def submit_pages(
+    request: Request,
+    job_id: str,
+    jobs: JobRepositoryDep,
+    queue: QueueNotifierDep,
+    settings: SettingsDep,
+    urls: Annotated[list[str] | None, Form()] = None,
+) -> HTMLResponse | RedirectResponse:
+    """CA-006.3: grava a selecao (truncada no limite) e enfileira a analise.
+
+    Nenhuma caixa marcada nao envia o campo: ausente e vazio sao o mesmo erro.
+    """
+    chosen = urls or []
+    use_case = SelectPagesUseCase(jobs=jobs, settings=settings)
+    try:
+        await use_case.execute(job_id, chosen)
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail="job nao encontrado") from exc
+    except JobNotAwaitingSelection:
+        return _elsewhere(await _require_job(jobs, job_id))
+    except EmptySelection as exc:
+        job = await _require_job(jobs, job_id)
+        return templates.TemplateResponse(
+            request,
+            "select_pages.html",
+            {
+                "view": build_select_pages(
+                    job,
+                    await jobs.list_discovered(job_id),
+                    limit=settings.MAX_PAGES_PER_JOB,
+                    selected=chosen,
+                    error=str(exc),
+                )
+            },
+            status_code=400,
+        )
+
+    if queue is not None:
+        queue.notify()
+    return RedirectResponse(f"/jobs/{job_id}/progress", status_code=303)
 
 
 @router.get("/jobs/{job_id}")
@@ -262,6 +361,12 @@ async def _validate(raw: str, *, resolver: HostResolverDep, settings: SettingsDe
         allow_private_hosts=settings.ALLOW_PRIVATE_HOSTS,
     )
     return normalized
+
+
+def _elsewhere(job: Job) -> RedirectResponse:
+    """Para onde mandar quem pediu a selecao de um job que nao a espera."""
+    destination = f"/jobs/{job.id}" if job.status.is_terminal else f"/jobs/{job.id}/progress"
+    return RedirectResponse(destination, status_code=303)
 
 
 async def _require_job(jobs: JobRepositoryDep, job_id: str) -> Job:

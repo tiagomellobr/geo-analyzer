@@ -114,7 +114,7 @@ async def test_worker_embutido_processa_job_criado_pela_ui(
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            criar = await client.post("/analyze", data={"url": SITE})
+            criar = await client.post("/analyze", data={"url": SITE, "auto_select": "true"})
             assert criar.status_code == 303
             job_id = criar.headers["location"].split("/")[2]
 
@@ -173,7 +173,7 @@ async def test_sem_worker_embutido_job_espera_e_ui_avisa_ate_o_worker_separado(
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            criar = await client.post("/analyze", data={"url": SITE})
+            criar = await client.post("/analyze", data={"url": SITE, "auto_select": "true"})
             job_id = criar.headers["location"].split("/")[2]
             await asyncio.sleep(0.5)
             assert await _status(clean_db, job_id) is JobStatus.PENDING

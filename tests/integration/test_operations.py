@@ -17,10 +17,13 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from geo_analyzer import dbcheck, server
+from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.infrastructure.db.engine import create_session_factory
-from geo_analyzer.infrastructure.db.models import LlmCacheEntry
+from geo_analyzer.infrastructure.db.models import JobRow, LlmCacheEntry
+from geo_analyzer.infrastructure.db.repositories import SqlJobRepository
 from geo_analyzer.infrastructure.maintenance.cleanup import (
     CleanupReport,
+    cleanup_discovered_urls,
     cleanup_llm_cache,
     run_cleanup,
 )
@@ -96,11 +99,42 @@ async def session_factory(
     db_engine: AsyncEngine,
 ) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     factory = create_session_factory(db_engine)
-    async with factory() as session, session.begin():
-        await session.execute(delete(LlmCacheEntry))
+
+    async def limpar() -> None:
+        async with factory() as session, session.begin():
+            await session.execute(delete(LlmCacheEntry))
+            await session.execute(delete(JobRow).where(JobRow.url.like("https://ops-test%")))
+
+    await limpar()
     yield factory
-    async with factory() as session, session.begin():
-        await session.execute(delete(LlmCacheEntry))
+    await limpar()
+
+
+async def _job_com_descobertas(
+    factory: async_sessionmaker[AsyncSession],
+    job_id: str,
+    *,
+    status: JobStatus,
+    finished_at: datetime | None,
+    urls: int = 2,
+) -> None:
+    """Job com `urls` URLs descobertas e a selecao gravada."""
+    repo = SqlJobRepository(factory)
+    escolhida = f"https://ops-test.exemplo/{job_id}/0"
+    await repo.add(
+        Job(
+            id=job_id,
+            url=f"https://ops-test.exemplo/{job_id}",
+            status=status,
+            pages_list=(escolhida,),
+            total_pages=1,
+            finished_at=finished_at,
+            created_at=datetime.now(UTC),
+        )
+    )
+    await repo.add_discovered(
+        job_id, [f"https://ops-test.exemplo/{job_id}/{n}" for n in range(urls)]
+    )
 
 
 async def _cache_entry(
@@ -149,6 +183,75 @@ async def test_cleanup_ttl_zero_nao_apaga_nada(
 
 
 @pytest.mark.db
+async def test_cleanup_descobertas_remove_so_de_job_terminado_e_antigo(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-021.4: job terminado ha mais de `DISCOVERED_URLS_TTL_DAYS` perde a lista."""
+    agora = datetime.now(UTC)
+    await _job_com_descobertas(
+        session_factory,
+        "antigo",
+        status=JobStatus.COMPLETED,
+        finished_at=agora - timedelta(days=31),
+    )
+    await _job_com_descobertas(
+        session_factory,
+        "recente",
+        status=JobStatus.COMPLETED,
+        finished_at=agora - timedelta(days=29),
+    )
+    await _job_com_descobertas(
+        session_factory, "esperando", status=JobStatus.SELECTING, finished_at=None
+    )
+
+    removidas = await cleanup_discovered_urls(session_factory, ttl_days=30, now=agora)
+
+    repo = SqlJobRepository(session_factory)
+    assert removidas == 2
+    assert list(await repo.list_discovered("antigo")) == []
+    assert len(await repo.list_discovered("recente")) == 2
+    assert len(await repo.list_discovered("esperando")) == 2, (
+        "a lista do job que espera selecao e a propria tela de selecao"
+    )
+
+
+@pytest.mark.db
+async def test_cleanup_descobertas_preserva_a_selecao(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-021.4 e CA-021.6: `jobs.pages_list` fica; dashboard e export seguem inteiros."""
+    agora = datetime.now(UTC)
+    await _job_com_descobertas(
+        session_factory,
+        "antigo",
+        status=JobStatus.COMPLETED,
+        finished_at=agora - timedelta(days=90),
+    )
+
+    await cleanup_discovered_urls(session_factory, ttl_days=30, now=agora)
+
+    job = await SqlJobRepository(session_factory).get("antigo")
+    assert job is not None
+    assert job.pages_list == ("https://ops-test.exemplo/antigo/0",)
+    assert job.total_pages == 1
+
+
+@pytest.mark.db
+async def test_cleanup_descobertas_ttl_zero_nao_apaga_nada(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _job_com_descobertas(
+        session_factory,
+        "antigo",
+        status=JobStatus.COMPLETED,
+        finished_at=datetime.now(UTC) - timedelta(days=900),
+    )
+
+    assert await cleanup_discovered_urls(session_factory, ttl_days=0) == 0
+    assert len(await SqlJobRepository(session_factory).list_discovered("antigo")) == 2
+
+
+@pytest.mark.db
 async def test_make_cleanup_roda_tudo_e_loga_a_contagem(
     settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
@@ -166,9 +269,16 @@ async def test_make_cleanup_roda_tudo_e_loga_a_contagem(
     antigo = time.time() - 3600
     os.utime(vencido, (antigo, antigo))
 
+    await _job_com_descobertas(
+        session_factory,
+        "antigo",
+        status=JobStatus.COMPLETED,
+        finished_at=datetime.now(UTC) - timedelta(days=100),
+    )
+
     relatorio = await run_cleanup(settings_with(settings, PDF_CACHE_DIR=str(pdfs)))
 
-    assert relatorio == CleanupReport(llm_cache=1, pdf_cache=1)
-    assert "cleanup: removed 1 llm_cache, 1 pdf_cache" in caplog.text
+    assert relatorio == CleanupReport(llm_cache=1, pdf_cache=1, discovered_urls=2)
+    assert "cleanup: removed 1 llm_cache, 1 pdf_cache, 2 discovered_urls" in caplog.text
     assert not vencido.exists()
     assert cache.path_for("fresco", detail=False).exists()

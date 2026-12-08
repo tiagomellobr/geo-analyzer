@@ -159,7 +159,7 @@ geo-analyzer/
 
 | Processo | Comando | Responsabilidade |
 |---|---|---|
-| **web** | `make dev` / `make run` (`uvicorn geo_analyzer.main:app`) | Serve HTML, SSE e export; só **enfileira** jobs (`pending`) |
+| **web** | `make dev` / `make run` (`uvicorn geo_analyzer.main:app`) | Serve HTML, SSE e export; só **enfileira** jobs (`pending`, e `selecting` ao receber a seleção de páginas) |
 | **worker** | `make worker` (`python -m geo_analyzer.worker`) | Assume jobs da fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`), faz crawl + análise; heartbeat a cada 30s |
 | **scheduler** | embutido no worker | Dispara reanálises agendadas e rotinas de limpeza (Fases 7 e 14) |
 
@@ -385,7 +385,13 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-005](specs.md#spec-005--instalação-execução-local-e-configuração)
 
 ### Fase 6 — Seleção de Páginas
-**Status:** `não iniciada`
+**Status:** `concluída` ✔ — descoberta ilimitada gravada em `job_discovered_urls`, parada em `selecting`, tela de seleção (badge do limite, contador, selecionar/desmarcar, busca por substring, caixas desabilitadas no teto), `jobs.pages_list` truncado no back-end, `auto_select` pulando a tela, stepper de 5 passos e evento `redirect` no SSE. Verificada de ponta a ponta no app real, com site local de 7 páginas e `MAX_PAGES_PER_JOB=3`
+**Nota de fila:** a análise passou a acontecer em **duas** passadas de worker. `claim_next_pending` virou `claim_next_ready` e cobre dois estados prontos: `pending` (a descobrir) e `selecting` com `pages_list` gravado (a analisar), movendo o job para `crawling` no mesmo commit do `SKIP LOCKED`. Interrupção devolve o job para `selecting`, não para `pending`, para não redescobrir o site nem perder a escolha do usuário. A CA-011.2 foi reescrita com a consulta dos dois estados
+**Nota de schema:** a `0004` leva duas colunas além da lista da CA-006.2 — `job_discovered_urls.position` (ordem de descoberta; `discovered_at` empata dentro do mesmo INSERT) e `jobs.auto_select` (a rota só enfileira; quem descobre é o worker, possivelmente em outro processo). `pages_list` usa `JSONB(none_as_null=True)`: sem o flag, o SQLAlchemy grava o JSON `'null'` e a fila dos prontos passaria a assumir job que espera o usuário
+**Nota de limpeza:** `cleanup_discovered_urls()` (T-021.4 / CA-021.4) entrou aqui, pela regra firmada na Fase 5 de que cada rotina da SPEC-021 entra com a tabela dela. Apaga as URLs descobertas de jobs **terminados** há mais de `DISCOVERED_URLS_TTL_DAYS`, preservando `jobs.pages_list`; o agendamento diário segue na T-021.5
+**Nota de corrida:** nenhum `save` deixa o job em `selecting` com `pages_list` nulo fora da parada real — essa combinação é a condição de "esperando o usuário" da CA-006.5, e um instante dela faria o SSE redirecionar para a seleção de um job que já está analisando. No modo automático status e seleção vão no mesmo `save`; no caminho sem nada a analisar (descoberta vazia ou `MAX_PAGES_PER_JOB=0`) o `selecting` fica só em memória, e o próximo `save` já é o de `crawling`
+**Nota de teste:** o JavaScript da tela é executado pelo `make test`, não inspecionado — `tests/js/select_pages_driver.mjs` roda em `node` o `<script>` recortado da tela que o app renderizou, e o teste em Python afirma o estado do DOM após cada interação. Pulado onde não houver `node`
+**Nota de segurança:** só URL presente em `job_discovered_urls` entra na seleção. O formulário vem do navegador, e sem essa interseção um POST montado à mão faria o crawler baixar qualquer endereço, contornando a validação de host da CA-001.2 e o `robots.txt` da CA-003.3
 **Objetivo:** descoberta ilimitada de URLs e seleção manual do que analisar, respeitando `MAX_PAGES_PER_JOB`.
 **Specs:** [SPEC-006](specs.md#spec-006--seleção-de-páginas-para-análise)
 
@@ -410,7 +416,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-010](specs.md#spec-010--anotações-status-de-recomendações-e-relatório-estático)
 
 ### Fase 11 — Fila de Jobs e Workers
-**Status:** `em andamento` — a Fase 5 entregou a fila básica (rota só enfileira, `claim_next_pending` com `SKIP LOCKED`, `WORKER_CONCURRENCY`, devolução à fila no encerramento, heartbeat de worker e aviso na UI). Falta o lease por job (`locked_until`/`lock_token`, heartbeat de job a cada 30s), a reassunção de job de worker morto e o limite `MAX_JOB_ATTEMPTS`
+**Status:** `em andamento` — a Fase 5 entregou a fila básica (rota só enfileira, `claim_next_ready` com `SKIP LOCKED`, `WORKER_CONCURRENCY`, devolução à fila no encerramento, heartbeat de worker e aviso na UI) e a Fase 6 lhe acrescentou o segundo estado pronto (`selecting` com `pages_list`). Falta o lease por job (`locked_until`/`lock_token`, heartbeat de job a cada 30s), a reassunção de job de worker morto e o limite `MAX_JOB_ATTEMPTS`
 **Objetivo:** desacoplar web e worker usando o PostgreSQL como fila (`FOR UPDATE SKIP LOCKED`), com heartbeat e retomada após restart.
 **Specs:** [SPEC-011](specs.md#spec-011--fila-de-jobs-com-workers-desacoplados)
 

@@ -54,18 +54,37 @@ class JobRepository(Protocol):
         """URLs ignoradas do job, na ordem em que foram descobertas."""
         ...
 
-    async def claim_next_pending(self) -> Job | None:
-        """Assume o job `pending` mais antigo, ou devolve None com a fila vazia.
+    async def add_discovered(self, job_id: str, urls: Sequence[str]) -> None:
+        """Registra as URLs encontradas na descoberta, sem truncar (CA-006.2).
 
-        Atomico: o job sai de `pending` (`Job.claimed`) na mesma operacao que o
+        Idempotente por `(job_id, url)`: um job reassumido descobre de novo e
+        nao pode duplicar a lista (CA-014.3).
+        """
+        ...
+
+    async def list_discovered(self, job_id: str) -> Sequence[str]:
+        """URLs descobertas do job, na ordem de descoberta (CA-006.4)."""
+        ...
+
+    async def claim_next_ready(self) -> Job | None:
+        """Assume o job pronto mais antigo, ou devolve None com a fila vazia.
+
+        Dois estados tornam um job pronto para um worker:
+
+        - `pending`, que ainda nao foi descoberto (`Job.claimed`);
+        - `selecting` com `pages_list` gravado, que ja teve a selecao enviada e
+          espera a analise (`Job.claimed_for_analysis`).
+
+        Atomico nos dois casos: o job muda de status na mesma operacao que o
         seleciona, de modo que dois workers nunca assumem o mesmo job.
         """
         ...
 
     async def return_to_queue(self, job_id: str) -> bool:
-        """Devolve um job em andamento para `pending` (`Job.returned_to_queue`).
+        """Devolve um job em andamento para a fila (`Job.returned_to_queue`).
 
-        False se o job nao existe ou ja terminou: job concluido nao volta.
+        Volta para `pending`, ou para `selecting` quando a selecao do usuario ja
+        esta gravada. False se o job nao existe ou ja terminou.
         """
         ...
 

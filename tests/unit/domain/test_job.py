@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
 
 from geo_analyzer.domain.entities.job import ALLOWED_TRANSITIONS, Job, JobStatus
-from geo_analyzer.domain.errors import InvalidStatusTransition
+from geo_analyzer.domain.errors import EmptySelection, InvalidStatusTransition
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 
@@ -69,6 +70,33 @@ class TestJobStatus:
         assert not JobStatus.PENDING.can_transition_to(JobStatus.ANALYZING)
         assert not JobStatus.COMPLETED.can_transition_to(JobStatus.CRAWLING)
         assert not JobStatus.CANCELLED.can_transition_to(JobStatus.PENDING)
+
+    @pytest.mark.parametrize(
+        ("origem", "destino"),
+        [
+            # T-006.2: nenhum atalho pula a descoberta nem a selecao.
+            (JobStatus.PENDING, JobStatus.SELECTING),
+            (JobStatus.PENDING, JobStatus.CRAWLING),
+            (JobStatus.PENDING, JobStatus.QUEUED_DOMAIN_LIMIT),
+            (JobStatus.DISCOVERING, JobStatus.CRAWLING),
+            (JobStatus.DISCOVERING, JobStatus.ANALYZING),
+            (JobStatus.DISCOVERING, JobStatus.QUEUED_DOMAIN_LIMIT),
+            (JobStatus.SELECTING, JobStatus.ANALYZING),
+            (JobStatus.SELECTING, JobStatus.COMPLETED),
+            (JobStatus.SELECTING, JobStatus.DISCOVERING),
+            (JobStatus.QUEUED_DOMAIN_LIMIT, JobStatus.ANALYZING),
+            (JobStatus.QUEUED_DOMAIN_LIMIT, JobStatus.SELECTING),
+            (JobStatus.CRAWLING, JobStatus.SELECTING),
+            (JobStatus.ANALYZING, JobStatus.CRAWLING),
+        ],
+    )
+    def test_atalhos_no_fluxo_estendido_sao_recusados(
+        self, origem: JobStatus, destino: JobStatus
+    ) -> None:
+        """T-006.2: a transicao invalida levanta erro de dominio, nao passa calada."""
+        assert not origem.can_transition_to(destino)
+        with pytest.raises(InvalidStatusTransition):
+            _job(origem).transition_to(destino, now=NOW)
 
     def test_nao_transiciona_para_si_mesmo(self) -> None:
         for status in JobStatus:
@@ -171,3 +199,118 @@ class TestFila:
     def test_job_terminado_nao_volta(self, status: JobStatus) -> None:
         with pytest.raises(InvalidStatusTransition):
             _job(status).returned_to_queue(now=NOW)
+
+
+class TestSelecaoDePaginas:
+    """T-006.2 e T-006.5 — selecao de paginas no dominio (CA-006.1, CA-006.3)."""
+
+    def test_job_novo_nao_tem_selecao(self) -> None:
+        job = _job()
+        assert job.pages_list is None
+        assert job.auto_select is False
+
+    def test_selecting_sem_selecao_espera_o_usuario(self) -> None:
+        """CA-006.5: e esse estado que faz o SSE mandar o cliente para a tela."""
+        job = _job(JobStatus.SELECTING)
+
+        assert job.awaiting_selection is True
+        assert job.ready_for_analysis is False
+
+    def test_selecting_com_selecao_esta_pronto_para_analise(self) -> None:
+        job = _job(JobStatus.SELECTING).with_selection(["https://e.com/a"], limit=10)
+
+        assert job.awaiting_selection is False
+        assert job.ready_for_analysis is True
+
+    @pytest.mark.parametrize(
+        "status",
+        [s for s in JobStatus if s is not JobStatus.SELECTING],
+    )
+    def test_fora_de_selecting_nenhum_dos_dois_vale(self, status: JobStatus) -> None:
+        job = _job(status)
+        assert job.awaiting_selection is False
+        assert job.ready_for_analysis is False
+
+    def test_selecao_grava_urls_e_total(self) -> None:
+        job = _job(JobStatus.SELECTING).with_selection(
+            ["https://e.com/a", "https://e.com/b"], limit=10, now=NOW
+        )
+
+        assert job.pages_list == ("https://e.com/a", "https://e.com/b")
+        assert job.total_pages == 2
+        assert job.updated_at == NOW
+
+    def test_selecao_e_truncada_no_limite(self) -> None:
+        """CA-006.3: 150 URLs com limite 100 viram exatamente 100."""
+        urls = [f"https://e.com/p{n}" for n in range(150)]
+
+        job = _job(JobStatus.SELECTING).with_selection(urls, limit=100)
+
+        assert job.pages_list is not None
+        assert len(job.pages_list) == 100
+        assert job.total_pages == 100
+        assert job.pages_list[0] == "https://e.com/p0"
+        assert job.pages_list[-1] == "https://e.com/p99"
+
+    def test_selecao_deduplica_preservando_a_ordem(self) -> None:
+        job = _job(JobStatus.SELECTING).with_selection(
+            ["https://e.com/b", "https://e.com/a", "https://e.com/b"], limit=10
+        )
+
+        assert job.pages_list == ("https://e.com/b", "https://e.com/a")
+
+    def test_selecao_vazia_levanta_erro_de_dominio(self) -> None:
+        with pytest.raises(EmptySelection):
+            _job(JobStatus.SELECTING).with_selection([], limit=100)
+
+    def test_limite_zero_tambem_e_selecao_vazia(self) -> None:
+        with pytest.raises(EmptySelection):
+            _job(JobStatus.SELECTING).with_selection(["https://e.com/a"], limit=0)
+
+    def test_selecao_nao_muda_o_job_original(self) -> None:
+        job = _job(JobStatus.SELECTING)
+
+        job.with_selection(["https://e.com/a"], limit=10)
+
+        assert job.pages_list is None
+
+
+class TestFilaDeAnalise:
+    """T-006.5 — o worker assume a segunda metade do job (CA-006.3)."""
+
+    def test_assumir_para_analise_vai_para_crawling_e_conta_tentativa(self) -> None:
+        pronto = _job(JobStatus.SELECTING).with_selection(["https://e.com/a"], limit=10)
+
+        assumido = pronto.claimed_for_analysis(now=NOW)
+
+        assert assumido.status is JobStatus.CRAWLING
+        assert assumido.attempts == 1
+        assert assumido.updated_at == NOW
+        assert assumido.pages_list == ("https://e.com/a",)
+
+    def test_job_sem_selecao_nao_pode_ser_assumido_para_analise(self) -> None:
+        with pytest.raises(InvalidStatusTransition) as exc:
+            _job(JobStatus.SELECTING).claimed_for_analysis(now=NOW)
+
+        assert "selecao" in str(exc.value)
+
+    @pytest.mark.parametrize(
+        "status", [JobStatus.PENDING, JobStatus.DISCOVERING, JobStatus.ANALYZING]
+    )
+    def test_fora_de_selecting_a_transicao_e_invalida(self, status: JobStatus) -> None:
+        com_selecao = replace(_job(status), pages_list=("https://e.com/a",))
+
+        with pytest.raises(InvalidStatusTransition):
+            com_selecao.claimed_for_analysis(now=NOW)
+
+    def test_job_com_selecao_volta_para_selecting_nao_para_o_inicio(self) -> None:
+        """Redescobrir nao acrescentaria nada, e a escolha do usuario vale."""
+        interrompido = replace(
+            _job(JobStatus.CRAWLING), pages_list=("https://e.com/a",), total_pages=1
+        )
+
+        devolvido = interrompido.returned_to_queue(now=NOW)
+
+        assert devolvido.status is JobStatus.SELECTING
+        assert devolvido.ready_for_analysis is True
+        assert devolvido.pages_list == ("https://e.com/a",)

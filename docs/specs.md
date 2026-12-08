@@ -390,7 +390,7 @@ make worker       # python -m geo_analyzer.worker
 - `RUN_EMBEDDED_WORKER=true` (default em dev) sobe o worker dentro do processo web, como task asyncio do lifespan; a rota o acorda ao enfileirar, sem esperar o poll de 2s
 - `RUN_EMBEDDED_WORKER=false` exige o processo worker separado; a UI exibe, em todas as páginas, o aviso "Nenhum worker ativo: rode `make worker`" se nenhum worker deu heartbeat nos últimos 60s
 - Cada processo worker processa até `WORKER_CONCURRENCY` jobs ao mesmo tempo e grava heartbeat em `worker_heartbeats` ao subir e a cada 30s (relógio do banco)
-- Encerramento gracioso (fim do lifespan, `SIGINT`/`SIGTERM` no worker separado): o worker para de assumir jobs, espera até 5s pelos que estão em andamento e devolve os restantes para `pending`; o próximo worker os retoma sem baixar de novo as páginas já gravadas (CA-014.3). No fim, apaga o próprio heartbeat
+- Encerramento gracioso (fim do lifespan, `SIGINT`/`SIGTERM` no worker separado): o worker para de assumir jobs, espera até 5s pelos que estão em andamento e devolve os restantes para a fila — `pending`, ou `selecting` quando a seleção do usuário já está gravada (CA-006.3); o próximo worker os retoma sem baixar de novo as páginas já gravadas (CA-014.3). No fim, apaga o próprio heartbeat
 - Variável inválida no `make run`/`make worker` aborta com a mensagem da CA-005.5
 
 **CA-005.4 — Docker Compose**
@@ -495,25 +495,37 @@ pending → discovering → selecting → crawling → analyzing → completed |
 
 **CA-006.2 — Descoberta ilimitada de URLs**
 - A descoberta encontra todas as URLs do sitemap, sem truncamento (independente de `MAX_PAGES_PER_JOB`)
-- URLs persistidas em `job_discovered_urls(job_id, url, discovered_at)`
+- URLs persistidas em `job_discovered_urls(job_id, url, position, discovered_at)`, uma linha por URL, idempotente por `(job_id, url)` — job reassumido redescobre e não duplica (CA-014.3)
+- `position` guarda a ordem de descoberta: `discovered_at` não serve para ordenar, porque as URLs de um mesmo sitemap entram em um único INSERT e empatam no mesmo instante. É essa ordem que a CA-006.4 e o truncamento da CA-006.3 usam
 - Concluída a descoberta, o status muda para `selecting`
+- Descoberta sem nenhuma URL utilizável não tem o que selecionar: o job conclui como `completed` com aviso, sem passar pela tela (CA-003.2). O `selecting` desse job também não chega ao banco — não há seleção para gravar junto do status, e um instante de `selecting` com `pages_list` nulo é exatamente a condição de parada da CA-006.5, que faria o SSE mandar o usuário escolher páginas de um job sem página alguma
 
 **CA-006.3 — Seleção interativa**
 - `GET /jobs/{job_id}/select-pages`: lista todas as URLs com checkboxes, badge com o limite configurado e contador de selecionadas
-- Botões "Selecionar tudo" / "Desmarcar tudo" e campo de busca por substring de URL
-- `POST /jobs/{job_id}/select-pages`: salva a seleção em `jobs.pages_list` (JSONB) e inicia a análise
-- Front-end desabilita checkboxes além de `MAX_PAGES_PER_JOB`; o back-end **trunca** a seleção para o limite (defesa em profundidade)
-- Seleção vazia → erro inline, sem iniciar análise
+- Botões "Selecionar tudo" / "Desmarcar tudo" e campo de busca por substring de URL. A busca filtra a lista no navegador; "Selecionar tudo" marca, entre as URLs visíveis, quantas o limite permitir
+- Pré-marcação: cabendo tudo no limite, tudo vem marcado (um clique basta); passando do limite, **nada** vem marcado — marcar as primeiras `MAX_PAGES_PER_JOB` deixaria todas as outras caixas desabilitadas de saída, e a tela pareceria travada justamente quando a escolha importa
+- `POST /jobs/{job_id}/select-pages`: salva a seleção em `jobs.pages_list` (JSONB) e enfileira a análise. Quem analisa é o worker: o job fica em `selecting` **com** `pages_list` e entra na fila dos prontos (CA-011.2); o claim o move para `crawling` no mesmo commit, de modo que dois workers nunca peguem a mesma análise
+- Front-end desabilita checkboxes além de `MAX_PAGES_PER_JOB` (desmarcar uma libera a vaga); o back-end **trunca** a seleção para o limite, deduplicada e na ordem de descoberta (defesa em profundidade)
+- Só URL presente em `job_discovered_urls` entra na seleção. O formulário vem do navegador e pode ser montado à mão; aceitar URL arbitrária faria o crawler baixar o que o atacante quisesse, contornando a validação de host da CA-001.2 e o `robots.txt` da CA-003.3
+- Seleção vazia → erro inline, sem iniciar análise. Seleção só com URL não descoberta é seleção vazia
+- Job que não está esperando seleção (já assumido, cancelado ou terminado) não aceita envio: redireciona para a tela de progresso ou para o resultado. É o que impede um segundo envio de sobrescrever a seleção de um job já em análise
+- Interrupção do worker no meio da análise devolve o job para `selecting`, não para `pending`: redescobrir não acrescentaria nada e a escolha do usuário continua valendo (CA-014.3)
 
 **CA-006.4 — Modo automático**
 - `POST /analyze` com `auto_select=true` pula a tela de seleção e analisa as primeiras `MAX_PAGES_PER_JOB` URLs em ordem de descoberta
+- A escolha é persistida em `jobs.auto_select`: a rota apenas enfileira o job e quem descobre é o worker, possivelmente em outro processo (CA-005.3), que precisa saber se deve parar
+- O job automático também passa por `selecting`, mas sem parar: status e `pages_list` são gravados no **mesmo** UPDATE, para que não exista instante em que ele apareça como "esperando seleção" (CA-006.5). Quando não há nada a selecionar, o `selecting` fica só em memória: a transição do domínio é percorrida, mas o próximo UPDATE já é o de `crawling`
 
 **CA-006.5 — SSE atualizado**
-- Stepper na tela de progresso: Descobrindo → Selecionando → Baixando → Analisando → Pronto
-- Quando o status muda para `selecting`, o SSE emite evento de redirect e o cliente navega para `/jobs/{job_id}/select-pages`
+- Stepper na tela de progresso, 5 passos: Descobrindo → Selecionando → Baixando → Analisando → Pronto. `pending` não é passo (o job ainda não começou); é o rótulo de status que informa "na fila"
+- Quando o job **para** esperando a seleção — status `selecting` e `pages_list` ainda nulo — o SSE emite um evento `redirect` com `{"url": "/jobs/{job_id}/select-pages"}` e **encerra o stream**: dali o job não avança sozinho, e manter a conexão aberta só gastaria uma consulta a cada meio segundo
+- O estado é emitido antes do redirect, com `awaiting_selection: true` no payload: a tela de progresso fica correta mesmo se o cliente ignorar o evento. Sem JavaScript, ela mostra um link para a tela de seleção
+- O evento **não** é emitido para job com `auto_select` nem para job cuja seleção já foi enviada: a condição é a parada, não o status
 
 #### Restrições Técnicas
-- Migração `0004_discovered_pages` — tabela `job_discovered_urls` + coluna `pages_list JSONB` em `jobs`
+- Migração `0004_discovered_pages` — tabela `job_discovered_urls(id, job_id FK jobs ON DELETE CASCADE, url, position, discovered_at)` + `UNIQUE(job_id, url)` + índice em `(job_id)`; colunas `pages_list JSONB NULL` e `auto_select BOOLEAN NOT NULL DEFAULT false` em `jobs`. Leva o número `0004` (reservado para esta fase) e encadeia depois do head da vez, `0016_worker_heartbeats`
+- `pages_list` precisa de `JSONB(none_as_null=True)` no modelo: sem isso o SQLAlchemy grava o JSON `'null'` em vez de SQL NULL, e o `pages_list IS NOT NULL` da fila dos prontos passaria a valer para todo job em `selecting`
+- `jobs.status` é `varchar(32)`, não um ENUM do PostgreSQL: `discovering`, `selecting` e `queued_domain_limit` não exigem DDL. O que o banco precisa garantir é largura; as transições válidas são regra de domínio (`ALLOWED_TRANSITIONS`)
 
 #### Dependências
 - SPEC-001
@@ -720,7 +732,7 @@ Substitui a antiga fase de colaboração multiusuário. Em um sistema single-use
 **Status:** in-progress
 **Fase:** 11 — Fila de Jobs e Workers
 
-> **Entregue na Fase 5 (SPEC-005):** CA-011.1 para `POST /analyze`; o `SELECT ... FOR UPDATE SKIP LOCKED` da CA-011.2 (sem `locked_until`/`lock_token`: o job sai de `pending` no mesmo commit, o que basta para dois workers não pegarem o mesmo job); fila vazia aguardando 2s; CA-011.4; CA-011.6; heartbeat de **worker** em `worker_heartbeats`; e encerramento por sinal devolvendo o job em andamento para `pending`. Falta o lease por job (CA-011.3), a retomada de job de worker morto e o limite de tentativas (CA-011.5).
+> **Entregue na Fase 5 (SPEC-005):** CA-011.1 para `POST /analyze`; o `SELECT ... FOR UPDATE SKIP LOCKED` da CA-011.2 (sem `locked_until`/`lock_token`: o job sai de `pending` no mesmo commit, o que basta para dois workers não pegarem o mesmo job); fila vazia aguardando 2s; CA-011.4; CA-011.6; heartbeat de **worker** em `worker_heartbeats`; e encerramento por sinal devolvendo o job em andamento para a fila. Falta o lease por job (CA-011.3), a retomada de job de worker morto e o limite de tentativas (CA-011.5).
 
 #### Contexto
 Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em caso de restart. Uma fila formal no próprio PostgreSQL permite escalar workers, retomar jobs e manter o processo web leve — sem adicionar Redis ou Celery à instalação do usuário.
@@ -737,9 +749,10 @@ Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em 
 - O job **não** é processado dentro do handler HTTP
 
 **CA-011.2 — Worker consome a fila**
+- A fila tem **dois** estados prontos, desde a SPEC-006: `pending` (a descobrir) e `selecting` com `pages_list` gravado (a analisar, CA-006.3). Um `selecting` sem seleção espera o usuário e não é da fila
 - O worker busca o próximo job com
-  `SELECT id FROM jobs WHERE status = 'pending' AND (locked_until IS NULL OR locked_until < now()) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`
-- Ao assumir: `locked_until = now() + 5 min`, `lock_token = uuid4()`, `attempts = attempts + 1`
+  `SELECT id FROM jobs WHERE (status = 'pending' OR (status = 'selecting' AND pages_list IS NOT NULL)) AND (locked_until IS NULL OR locked_until < now()) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`
+- Ao assumir: `attempts = attempts + 1`, `locked_until = now() + 5 min`, `lock_token = uuid4()`, e o status muda no **mesmo** commit — `pending → discovering`, `selecting → crawling`. Sem a mudança de status, um job pronto para análise continuaria visível na fila depois do commit e um segundo worker o assumiria também
 - Fila vazia: aguarda 2s e tenta de novo
 
 **CA-011.3 — Heartbeat e reassunção**
@@ -1110,7 +1123,7 @@ O usuário operador precisa ver o estado do sistema sem abrir o banco ou ler log
 
 ### SPEC-021 — Rotinas de Limpeza Automática
 
-**Status:** in-progress (CA-021.1 e o `make cleanup` manual entregues na Fase 5)
+**Status:** in-progress (CA-021.1 e o `make cleanup` manual entregues na Fase 5; CA-021.4 na Fase 6, com a tabela dela)
 **Fase:** 14 — Observabilidade e Manutenção
 
 #### Contexto
@@ -1129,6 +1142,7 @@ Dados temporários (cache de LLM, entregas de webhook, chaves de idempotência, 
 
 **CA-021.4 — Limpeza de URLs descobertas**
 - `job_discovered_urls` de jobs terminais há mais de `DISCOVERED_URLS_TTL_DAYS` (default: 30) são removidas diariamente (a lista selecionada permanece em `jobs.pages_list`)
+- "Terminal" medido por `finished_at`. Job não terminado nunca entra, qualquer que seja a idade: a lista descoberta de um job em `selecting` **é** o que a tela de seleção mostra (CA-006.2), e apagá-la deixaria o usuário sem nada para escolher
 
 **CA-021.5 — Log da limpeza**
 - Cada rotina loga em nível `info` quantas linhas removeu

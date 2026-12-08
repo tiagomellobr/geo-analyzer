@@ -23,12 +23,22 @@ class InMemoryJobRepository:
     def __init__(self) -> None:
         self.jobs: dict[str, Job] = {}
         self.status_history: list[JobStatus] = []
+        self.persisted: list[Job] = []
+        """Todo estado que chegou a ficar visivel para quem le o repositorio.
+
+        Diferente de `status_history`, guarda o job inteiro: e o que permite
+        afirmar que nenhum instante intermediario expos uma combinacao
+        invalida, como `selecting` sem `pages_list` em um job automatico
+        (CA-006.4/CA-006.5).
+        """
         self.saves = 0
         self.skipped: dict[str, list[SkippedUrl]] = {}
+        self.discovered: dict[str, list[str]] = {}
 
     async def add(self, job: Job) -> Job:
         self.jobs[job.id] = job
         self.status_history.append(job.status)
+        self.persisted.append(job)
         return job
 
     async def get(self, job_id: str) -> Job | None:
@@ -38,6 +48,7 @@ class InMemoryJobRepository:
         previous = self.jobs.get(job.id)
         self.jobs[job.id] = job
         self.saves += 1
+        self.persisted.append(job)
         if previous is None or previous.status is not job.status:
             self.status_history.append(job.status)
         return job
@@ -62,6 +73,7 @@ class InMemoryJobRepository:
 
     async def delete(self, job_id: str) -> bool:
         self.skipped.pop(job_id, None)
+        self.discovered.pop(job_id, None)
         return self.jobs.pop(job_id, None) is not None
 
     async def add_skipped(self, job_id: str, skipped: Sequence[SkippedUrl]) -> None:
@@ -75,13 +87,34 @@ class InMemoryJobRepository:
     async def list_skipped(self, job_id: str) -> Sequence[SkippedUrl]:
         return list(self.skipped.get(job_id, []))
 
-    async def claim_next_pending(self) -> Job | None:
+    async def add_discovered(self, job_id: str, urls: Sequence[str]) -> None:
+        """Preserva a ordem da primeira descoberta e nao duplica (CA-006.2)."""
+        current = self.discovered.setdefault(job_id, [])
+        known = set(current)
+        for url in urls:
+            if url not in known:
+                known.add(url)
+                current.append(url)
+
+    async def list_discovered(self, job_id: str) -> Sequence[str]:
+        return list(self.discovered.get(job_id, []))
+
+    async def claim_next_ready(self) -> Job | None:
         """Mais antigo primeiro (ordem de insercao quando `created_at` falta)."""
-        pending = [job for job in self.jobs.values() if job.status is JobStatus.PENDING]
-        if not pending:
+        ready = [
+            job
+            for job in self.jobs.values()
+            if job.status is JobStatus.PENDING or job.ready_for_analysis
+        ]
+        if not ready:
             return None
-        oldest = min(pending, key=lambda job: job.created_at or datetime.min.replace(tzinfo=UTC))
-        claimed = oldest.claimed(now=datetime.now(UTC))
+        oldest = min(ready, key=lambda job: job.created_at or datetime.min.replace(tzinfo=UTC))
+        now = datetime.now(UTC)
+        claimed = (
+            oldest.claimed_for_analysis(now=now)
+            if oldest.ready_for_analysis
+            else oldest.claimed(now=now)
+        )
         return await self.save(claimed)
 
     async def return_to_queue(self, job_id: str) -> bool:

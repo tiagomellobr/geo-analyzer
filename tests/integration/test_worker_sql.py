@@ -48,6 +48,12 @@ async def _enqueue(repo: SqlJobRepository, count: int) -> list[str]:
     return ids
 
 
+async def _awaiting_selection(repo: SqlJobRepository, job_id: str, *, at: datetime) -> None:
+    """Job parado em `selecting`, com URLs descobertas e sem selecao (CA-006.3)."""
+    await repo.add(Job(id=job_id, url=f"{SITE}{job_id}", status=JobStatus.SELECTING, created_at=at))
+    await repo.add_discovered(job_id, [f"{SITE}{job_id}/a", f"{SITE}{job_id}/b"])
+
+
 # ------------------------------------------------------------------ fila
 
 
@@ -57,7 +63,7 @@ async def test_claim_assume_o_mais_antigo(
     repo = SqlJobRepository(session_factory)
     await _enqueue(repo, 2)
 
-    assumido = await repo.claim_next_pending()
+    assumido = await repo.claim_next_ready()
 
     assert assumido is not None
     assert assumido.id == "fila-00"
@@ -72,7 +78,7 @@ async def test_claim_assume_o_mais_antigo(
 async def test_claim_com_fila_vazia_devolve_none(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    assert await SqlJobRepository(session_factory).claim_next_pending() is None
+    assert await SqlJobRepository(session_factory).claim_next_ready() is None
 
 
 async def test_claims_concorrentes_nunca_pegam_o_mesmo_job(
@@ -82,7 +88,7 @@ async def test_claims_concorrentes_nunca_pegam_o_mesmo_job(
     repo = SqlJobRepository(session_factory)
     ids = await _enqueue(repo, 10)
 
-    resultados = await asyncio.gather(*(repo.claim_next_pending() for _ in range(20)))
+    resultados = await asyncio.gather(*(repo.claim_next_ready() for _ in range(20)))
 
     assumidos = [job.id for job in resultados if job is not None]
     assert sorted(assumidos) == ids
@@ -104,7 +110,7 @@ async def test_job_assumido_por_transacao_aberta_e_pulado(
         trans = await outra.begin()
         await outra.execute(text("SELECT id FROM jobs WHERE id = 'fila-00' FOR UPDATE"))
 
-        assumido = await asyncio.wait_for(repo.claim_next_pending(), timeout=2.0)
+        assumido = await asyncio.wait_for(repo.claim_next_ready(), timeout=2.0)
 
         await trans.rollback()
 
@@ -117,14 +123,14 @@ async def test_return_to_queue_devolve_job_em_andamento(
 ) -> None:
     repo = SqlJobRepository(session_factory)
     await _enqueue(repo, 1)
-    await repo.claim_next_pending()
+    await repo.claim_next_ready()
 
     assert await repo.return_to_queue("fila-00") is True
 
     job = await repo.get("fila-00")
     assert job is not None
     assert job.status is JobStatus.PENDING
-    reassumido = await repo.claim_next_pending()
+    reassumido = await repo.claim_next_ready()
     assert reassumido is not None
     assert reassumido.attempts == 2
 
@@ -198,3 +204,102 @@ async def test_prune_apaga_so_os_mortos_ha_mais_tempo(
     async with session_factory() as session:
         restantes = (await session.execute(text("SELECT worker_id FROM worker_heartbeats"))).all()
     assert [r[0] for r in restantes] == ["recente"]
+
+
+# ------------------------------------------------- fila dos prontos (SPEC-006)
+
+
+async def test_selecting_sem_selecao_nao_entra_na_fila(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-006.3: o job espera o usuario, nao um worker."""
+    repo = SqlJobRepository(session_factory)
+    await _awaiting_selection(repo, "fila-sel", at=BASE)
+
+    assert await repo.claim_next_ready() is None
+
+    job = await repo.get("fila-sel")
+    assert job is not None
+    assert job.status is JobStatus.SELECTING
+    assert job.attempts == 0
+
+
+async def test_selecting_com_selecao_e_assumido_para_analise(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A selecao enviada coloca o job na fila; o claim o move para `crawling`."""
+    repo = SqlJobRepository(session_factory)
+    await _awaiting_selection(repo, "fila-sel", at=BASE)
+    parado = await repo.get("fila-sel")
+    assert parado is not None
+    await repo.save(parado.with_selection([f"{SITE}fila-sel/b"], limit=100))
+
+    assumido = await repo.claim_next_ready()
+
+    assert assumido is not None
+    assert assumido.id == "fila-sel"
+    assert assumido.status is JobStatus.CRAWLING
+    assert assumido.attempts == 1
+    assert assumido.pages_list == (f"{SITE}fila-sel/b",)
+    assert await repo.claim_next_ready() is None, "saiu da fila no mesmo commit"
+
+
+async def test_claim_respeita_a_ordem_entre_as_duas_filas(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Um job pronto para analise e um pending: o mais antigo vem primeiro."""
+    repo = SqlJobRepository(session_factory)
+    await _awaiting_selection(repo, "fila-sel", at=BASE)
+    parado = await repo.get("fila-sel")
+    assert parado is not None
+    await repo.save(parado.with_selection([f"{SITE}fila-sel/a"], limit=100))
+    await repo.add(Job(id="fila-novo", url=f"{SITE}novo", created_at=BASE + timedelta(seconds=30)))
+
+    primeiro = await repo.claim_next_ready()
+    segundo = await repo.claim_next_ready()
+
+    assert primeiro is not None and segundo is not None
+    assert (primeiro.id, primeiro.status) == ("fila-sel", JobStatus.CRAWLING)
+    assert (segundo.id, segundo.status) == ("fila-novo", JobStatus.DISCOVERING)
+
+
+async def test_claims_concorrentes_nao_pegam_duas_vezes_o_job_com_selecao(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A segunda metade do job tambem e exclusiva: o status muda no claim."""
+    repo = SqlJobRepository(session_factory)
+    for n in range(5):
+        job_id = f"fila-sel{n}"
+        await _awaiting_selection(repo, job_id, at=BASE + timedelta(seconds=n))
+        parado = await repo.get(job_id)
+        assert parado is not None
+        await repo.save(parado.with_selection([f"{SITE}{job_id}/a"], limit=100))
+
+    resultados = await asyncio.gather(*(repo.claim_next_ready() for _ in range(10)))
+
+    assumidos = [job.id for job in resultados if job is not None]
+    assert sorted(assumidos) == [f"fila-sel{n}" for n in range(5)]
+    assert len(assumidos) == len(set(assumidos))
+
+
+async def test_interrupcao_na_analise_devolve_para_a_fila_dos_prontos(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Encerrar o worker no meio da analise nao perde a escolha do usuario."""
+    repo = SqlJobRepository(session_factory)
+    await _awaiting_selection(repo, "fila-sel", at=BASE)
+    parado = await repo.get("fila-sel")
+    assert parado is not None
+    await repo.save(parado.with_selection([f"{SITE}fila-sel/a"], limit=100))
+    await repo.claim_next_ready()
+
+    assert await repo.return_to_queue("fila-sel") is True
+
+    devolvido = await repo.get("fila-sel")
+    assert devolvido is not None
+    assert devolvido.status is JobStatus.SELECTING
+    assert devolvido.pages_list == (f"{SITE}fila-sel/a",)
+    reassumido = await repo.claim_next_ready()
+    assert reassumido is not None
+    assert reassumido.status is JobStatus.CRAWLING
+    assert reassumido.attempts == 2

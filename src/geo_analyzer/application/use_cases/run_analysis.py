@@ -8,6 +8,11 @@ Regras que o fluxo garante:
 - o job caminha `pending -> discovering -> selecting -> crawling -> analyzing ->
   completed`, com o status gravado em cada etapa para o SSE ler (CA-001.6); o
   job assumido pelo worker ja chega em `discovering`;
+- a descoberta grava **todas** as URLs encontradas, sem truncar (CA-006.2), e o
+  job para em `selecting` esperando a escolha do usuario; com `auto_select`, ou
+  quando nao ha nada para escolher, a analise segue na mesma passada (CA-006.4).
+  Enviada a selecao, uma segunda passada de worker retoma o job em `crawling` e
+  analisa so o que `pages_list` lista (CA-006.3);
 - falha de uma pagina nao aborta o job (CA-001.3): a pagina e gravada com
   `fetch_error` e o laco continua;
 - sitemap ausente ou invalido conclui como `completed` com aviso (CA-003.2);
@@ -145,44 +150,106 @@ class RunAnalysisUseCase:
     # ------------------------------------------------------------- internals
 
     async def _run(self, job: Job, urls: Sequence[str] | None) -> Job:
-        # O worker assume o job da fila ja em `discovering` (`Job.claimed`).
-        if job.status is not JobStatus.DISCOVERING:
-            job = await self._advance(job, JobStatus.DISCOVERING)
+        """Decide qual das duas metades do job rodar.
 
-        warning: str | None = None
-        skipped: tuple[tuple[str, str], ...] = ()
-        if urls is None:
-            if self._discover is None:
-                raise RuntimeError("nenhuma URL informada e nenhuma descoberta configurada")
-            found = await self._discover.execute(job.url)
-            selected = list(found.urls)
-            warning = found.warning
-            skipped = found.skipped
-            await self._jobs.add_skipped(
-                job.id, [SkippedUrl(url=url, reason=SkipReason(reason)) for url, reason in skipped]
-            )
-        else:
-            selected = list(urls)
+        Um job de analise acontece em duas passadas de worker quando o usuario
+        escolhe as paginas (CA-006.3): a primeira descobre e para em
+        `selecting`; a segunda, disparada pelo envio da selecao, baixa e avalia.
+        `pages_list` e o que distingue as duas — e tambem o que permite retomar
+        a segunda metade depois de uma interrupcao, sem redescobrir.
+        """
+        if urls is not None:
+            # Chamada direta com URLs (API, teste): nao ha nada a descobrir nem
+            # a selecionar.
+            job = await self._to_discovering(job)
+            return await self._select_and_analyze(job, list(urls), warning=None)
+        if job.pages_list is not None:
+            return await self._analyze(job, list(job.pages_list))
+        return await self._discover_pages(job)
 
-        selected = selected[: self._settings.MAX_PAGES_PER_JOB]
-        job = await self._jobs.save(
-            job.transition_to(JobStatus.SELECTING, now=_now(), warning_message=warning)
+    async def _discover_pages(self, job: Job) -> Job:
+        """Primeira metade: descobre as URLs e grava todas (CA-006.2).
+
+        Com `auto_select`, ou quando nao ha nada para escolher, segue direto
+        para a analise; sem ele, para em `selecting` e espera o usuario.
+        """
+        job = await self._to_discovering(job)
+        if self._discover is None:
+            raise RuntimeError("nenhuma URL informada e nenhuma descoberta configurada")
+        found = await self._discover.execute(job.url)
+        await self._jobs.add_skipped(
+            job.id,
+            [SkippedUrl(url=url, reason=SkipReason(reason)) for url, reason in found.skipped],
         )
-        job = await self._jobs.save(_with_totals(job, total=len(selected)))
+        # Sem truncamento: o limite vale para o que se analisa, nao para o que
+        # se descobre (CA-006.2).
+        await self._jobs.add_discovered(job.id, found.urls)
+
+        if job.auto_select or not found.urls:
+            return await self._select_and_analyze(job, list(found.urls), warning=found.warning)
+
+        logger.info(
+            "job %s: %s URL(s) descoberta(s), aguardando selecao do usuario",
+            job.id,
+            len(found.urls),
+        )
+        return await self._jobs.save(
+            job.transition_to(JobStatus.SELECTING, now=_now(), warning_message=found.warning)
+        )
+
+    async def _select_and_analyze(
+        self, job: Job, selected: list[str], *, warning: str | None
+    ) -> Job:
+        """Grava a selecao automatica e analisa, sem passar pela tela (CA-006.4).
+
+        Nenhum `save` deste caminho deixa o job em `selecting` com `pages_list`
+        nulo: essa e a condicao de "parado esperando o usuario" (CA-006.5), e
+        um instante dela no banco faria o SSE emitir o `redirect` e mandar o
+        usuario escolher as paginas de um job que ja esta analisando. Por isso
+        status e selecao vao em um unico `save`, e no caso sem nada a analisar o
+        `selecting` fica so em memoria.
+        """
+        limit = max(0, self._settings.MAX_PAGES_PER_JOB)
+        waiting = job.transition_to(JobStatus.SELECTING, now=_now(), warning_message=warning)
+        if not selected or limit == 0:
+            # Nada para analisar: a descoberta veio vazia, ou o limite
+            # configurado e zero. Nos dois casos o job conclui com aviso — uma
+            # configuracao absurda nao transforma o job em falha.
+            #
+            # O `selecting` nao e gravado: nao ha selecao para acompanha-lo no
+            # mesmo `save`, e o job nao tem pagina alguma para o usuario
+            # escolher. O caminho do dominio continua sendo percorrido
+            # (`discovering -> selecting -> crawling`); o proximo `save` e o de
+            # `crawling`, feito por `_to_crawling`.
+            return await self._analyze(_with_totals(waiting, total=0), [])
+        job = await self._jobs.save(waiting.with_selection(selected, limit=limit, now=_now()))
+        return await self._analyze(job, list(job.pages_list or ()))
+
+    async def _analyze(self, job: Job, selected: list[str]) -> Job:
+        """Segunda metade: baixa, avalia e conclui as paginas selecionadas.
+
+        O aviso da descoberta e as URLs ignoradas vem do banco, nao da memoria:
+        esta metade pode rodar em outra passada de worker, horas depois, e o que
+        a descoberta apurou tem de chegar ao aviso final de qualquer jeito.
+        """
+        discovery_warning = job.warning_message
+        skipped = tuple(
+            (item.url, item.reason.value) for item in await self._jobs.list_skipped(job.id)
+        )
+
+        job = await self._to_crawling(job)
+        job = await self._advance(job, JobStatus.ANALYZING)
 
         if not selected:
-            job = await self._advance(job, JobStatus.CRAWLING)
-            job = await self._advance(job, JobStatus.ANALYZING)
             return await self._jobs.save(
                 job.transition_to(
                     JobStatus.COMPLETED,
                     now=_now(),
-                    warning_message=_join(warning, NO_URLS_WARNING, _skipped_warning(skipped)),
+                    warning_message=_join(
+                        discovery_warning, NO_URLS_WARNING, _skipped_warning(skipped)
+                    ),
                 )
             )
-
-        job = await self._advance(job, JobStatus.CRAWLING)
-        job = await self._advance(job, JobStatus.ANALYZING)
 
         analyzed, failed, tally = await self._process(job, selected)
 
@@ -191,7 +258,7 @@ class RunAnalysisUseCase:
             return current
 
         final_warning = _final_warning(
-            warning,
+            discovery_warning,
             analyzed=analyzed,
             failed=failed,
             llm_warning=tally.warning,
@@ -200,6 +267,26 @@ class RunAnalysisUseCase:
         return await self._jobs.save(
             current.transition_to(JobStatus.COMPLETED, now=_now(), warning_message=final_warning)
         )
+
+    async def _to_discovering(self, job: Job) -> Job:
+        """O worker assume o job da fila ja em `discovering` (`Job.claimed`)."""
+        if job.status.can_transition_to(JobStatus.DISCOVERING):
+            return await self._advance(job, JobStatus.DISCOVERING)
+        return job
+
+    async def _to_crawling(self, job: Job) -> Job:
+        """Leva o job ate `crawling`, de onde quer que ele esteja.
+
+        Percorre o caminho declarado no dominio em vez de assumir o status de
+        partida: a analise entra tanto de `discovering` (selecao automatica)
+        quanto de `selecting` (selecao do usuario, ainda nao assumida) ou
+        direto de `crawling`, quando o claim ja a moveu
+        (`Job.claimed_for_analysis`).
+        """
+        for status in (JobStatus.DISCOVERING, JobStatus.SELECTING, JobStatus.CRAWLING):
+            if job.status.can_transition_to(status):
+                job = await self._advance(job, status)
+        return job
 
     async def _process(self, job: Job, urls: Sequence[str]) -> tuple[int, int, _LlmTally]:
         """Baixa e avalia cada URL. Devolve (analisadas, falhas, balanco da IA)."""

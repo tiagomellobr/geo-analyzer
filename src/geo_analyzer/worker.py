@@ -8,8 +8,10 @@ Roda de dois jeitos, com o mesmo codigo:
   `python -m geo_analyzer.worker` (`make worker`), encerrado por SIGINT/SIGTERM.
 
 A rota `POST /analyze` so grava o job como `pending`; quem o processa e o
-worker, que o assume com `claim_next_pending` (`FOR UPDATE SKIP LOCKED`), de
-modo que dois workers nunca pegam o mesmo job.
+worker, que o assume com `claim_next_ready` (`FOR UPDATE SKIP LOCKED`), de
+modo que dois workers nunca pegam o mesmo job. A mesma fila serve as duas
+metades de um job com selecao manual: `pending` para descobrir e `selecting`
+com `pages_list` gravado para analisar (CA-006.3).
 
 Encerramento gracioso: o worker para de assumir jobs, espera os que estao em
 andamento por ate `SHUTDOWN_GRACE_SECS` e devolve para a fila os que nao
@@ -131,7 +133,7 @@ class Worker:
 
     async def process_next(self) -> bool:
         """Assume e processa um job. False com a fila vazia."""
-        job = await self._jobs.claim_next_pending()
+        job = await self._jobs.claim_next_ready()
         if job is None:
             return False
         self.in_flight.add(job.id)

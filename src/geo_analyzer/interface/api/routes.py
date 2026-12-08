@@ -24,11 +24,18 @@ POLL_INTERVAL_SECS = 0.5
 RETRY_MS = 3000
 """`retry: 3000` da CA-001.6. Nesta versao do sse-starlette o retry e por evento,
 nao do response: vai em todo evento emitido."""
+REDIRECT_EVENT = "redirect"
+"""Evento da CA-006.5: o job parou para a selecao e o cliente deve navegar."""
 
 
 @router.get("/jobs/{job_id}/status")
 async def job_status(request: Request, job_id: str, jobs: JobRepositoryDep) -> EventSourceResponse:
-    """Stream SSE do progresso; encerra quando o job atinge estado terminal."""
+    """Stream SSE do progresso.
+
+    Encerra em estado terminal e tambem quando o job para para a selecao de
+    paginas (CA-006.5): ali ele nao avanca mais sozinho, e manter o stream
+    aberto so gastaria uma consulta a cada meio segundo.
+    """
     job = await jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="job nao encontrado")
@@ -49,6 +56,17 @@ async def job_status(request: Request, job_id: str, jobs: JobRepositoryDep) -> E
             if payload != last:
                 last = payload
                 yield {"data": payload, "retry": RETRY_MS}
+
+            if current.awaiting_selection:
+                # CA-006.5: o cliente navega para a tela de selecao. O estado
+                # ja foi emitido acima, entao a tela de progresso tambem fica
+                # correta se o navegador ignorar o evento.
+                yield {
+                    "event": REDIRECT_EVENT,
+                    "data": json.dumps({"url": f"/jobs/{job_id}/select-pages"}),
+                    "retry": RETRY_MS,
+                }
+                return
 
             if current.status.is_terminal:
                 return
@@ -146,6 +164,7 @@ def _snapshot(job: Job) -> dict[str, Any]:
     """Payload da CA-001.6."""
     return {
         "status": job.status.value,
+        "awaiting_selection": job.awaiting_selection,
         "total_pages": job.total_pages,
         "processed_pages": job.processed_pages,
         "progress_percent": job.progress_percent,

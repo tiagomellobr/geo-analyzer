@@ -21,6 +21,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -45,6 +46,17 @@ class JobRow(Base):
     url: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     weight_profile: Mapped[str] = mapped_column(String(32), nullable=False, default="geral")
+    auto_select: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    """CA-006.4: a rota so enfileira; e o worker, em outro processo, que descobre."""
+    pages_list: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    """Paginas escolhidas para a analise (CA-006.3). NULL = ainda nao escolhidas.
+
+    `none_as_null=True` e essencial, nao estetico: sem ele o SQLAlchemy grava o
+    JSON `'null'` em vez de SQL NULL, e o `pages_list IS NOT NULL` da fila dos
+    prontos (`claim_next_ready`) passaria a valer para todo job em `selecting`.
+    """
     total_pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     processed_pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -96,6 +108,28 @@ class JobSkippedUrlRow(Base):
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     """Ordem de descoberta: `created_at` empata dentro de um mesmo INSERT."""
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class JobDiscoveredUrlRow(Base):
+    """URL encontrada na descoberta, sem truncamento (CA-006.2).
+
+    Guarda o que foi *descoberto*; o que foi *escolhido* fica em
+    `jobs.pages_list`. Os dois juntos permitem rever a selecao sem redescobrir.
+    """
+
+    __tablename__ = "job_discovered_urls"
+    __table_args__ = (UniqueConstraint("job_id", "url", name="uq_job_discovered_urls_job_url"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    job_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    """Ordem de descoberta: `discovered_at` empata dentro de um mesmo INSERT."""
+    discovered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 

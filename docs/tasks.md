@@ -23,15 +23,15 @@
 | Fase 3 | Resiliência de Crawling e UX de Erros | **4/4** | `concluída` ✔ |
 | Fase 4 | Resumos de IA e Exportação PDF | **5/5** | `concluída` ✔ |
 | Fase 5 | Instalação e Execução Local | **8/8** | `concluída` ✔ |
-| Fase 6 | Seleção de Páginas | 0/7 | `não iniciada` |
+| Fase 6 | Seleção de Páginas | **7/7** | `concluída` ✔ |
 | Fase 7 | Histórico, Comparação e Agendamentos | 0/6 | `não iniciada` |
 | Fase 8 | Plano de Ação | 0/8 | `não iniciada` |
 | Fase 9 | Benchmark Competitivo | 0/7 | `não iniciada` |
 | Fase 10 | Anotações e Acompanhamento | 0/5 | `não iniciada` |
-| Fase 11 | Fila de Jobs e Workers | 3/7 | `em andamento` (T-011.2, T-011.4, T-011.7 adiantadas na Fase 5) |
+| Fase 11 | Fila de Jobs e Workers | 3/7 | `em andamento` (T-011.2, T-011.4, T-011.7 adiantadas na Fase 5; a fila ganhou o segundo estado pronto na Fase 6) |
 | Fase 12 | Controle de Crawling e Cancelamento | 0/11 | `não iniciada` |
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
-| Fase 14 | Observabilidade e Manutenção | 1/20 | `em andamento` (T-021.1 adiantada na Fase 5) |
+| Fase 14 | Observabilidade e Manutenção | 2/20 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
 | **Total** | — | **56/145** | — |
 
@@ -483,7 +483,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - _Critério:_ CA-005.8 verificado por captura de log (`caplog`) e no log real do container
 
 - [x] **T-005.8** Implementar modo worker embutido
-  - `worker.Worker`: `WORKER_CONCURRENCY` consumidores, `claim_next_pending` (`FOR UPDATE SKIP LOCKED`), poll de 2s com `notify()` para acordar na hora, heartbeat ao anunciar e a cada 30s, `stop()` gracioso (5s; o resto volta para a fila), falha de banco/heartbeat nunca derruba o laço
+  - `worker.Worker`: `WORKER_CONCURRENCY` consumidores, `claim_next_pending` (`FOR UPDATE SKIP LOCKED`; renomeado para `claim_next_ready` na Fase 6, com o segundo estado pronto), poll de 2s com `notify()` para acordar na hora, heartbeat ao anunciar e a cada 30s, `stop()` gracioso (5s; o resto volta para a fila), falha de banco/heartbeat nunca derruba o laço
   - Lifespan: `bootstrap.open_runtime` (o mesmo do worker separado), `announce()` antes de atender — o primeiro `/healthz` já vê o worker — e task do laço; no shutdown, `stop()` + espera
   - `POST /analyze` só enfileira (sem `BackgroundTasks`); `RunAnalysisUseCase` aceita o job já em `discovering`
   - _Critério:_ CA-005.3 — com `true`, um job criado via UI é processado sem processo extra (teste contra PostgreSQL real e `make dev`); com `false`, o job fica `pending`, a UI mostra o aviso e o `serve` do worker separado o conclui (teste e `make run` + `make worker`); `SIGTERM` no worker → "encerrado" e `/healthz` volta a `absent`
@@ -533,32 +533,106 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-006 — Seleção de Páginas para Análise
 
-- [ ] **T-006.1** Criar migração `0004_discovered_pages`
-  - `job_discovered_urls(id, job_id FK CASCADE, url, discovered_at)` + `jobs.pages_list JSONB`
-  - _Critério:_ migração sem erro; índice em `(job_id)`
+- [x] **T-006.1** Criar migração `0004_discovered_pages`
+  - `job_discovered_urls(id, job_id FK CASCADE, url, position, discovered_at)` + `UNIQUE(job_id, url)` + índice em `(job_id)`; `jobs.pages_list JSONB NULL` e `jobs.auto_select BOOLEAN NOT NULL DEFAULT false`
+  - _Critério:_ migração sem erro; índice em `(job_id)` — verificado no PostgreSQL de desenvolvimento (`information_schema` + `pg_indexes`, FK com `confdeltype='c'`), `alembic check` sem drift e round-trip upgrade → downgrade → upgrade
 
-- [ ] **T-006.2** Adicionar status `discovering`, `selecting` e `queued_domain_limit` ao enum de domínio e ao banco
-  - _Critério:_ transições inválidas levantam erro de domínio (teste unitário)
+- [x] **T-006.2** Adicionar status `discovering`, `selecting` e `queued_domain_limit` ao enum de domínio e ao banco
+  - Os três já estavam em `JobStatus` desde a Fase 1; esta task fechou o que faltava: as transições inválidas do fluxo estendido e a prova de que os valores persistem (`jobs.status` é `varchar(32)`, não ENUM — nenhum DDL)
+  - _Critério:_ transições inválidas levantam erro de domínio (13 pares em `test_atalhos_no_fluxo_estendido_sao_recusados`); `test_todo_status_do_dominio_cabe_na_coluna` grava e lê os 9 status no PostgreSQL
 
-- [ ] **T-006.3** Implementar fase de descoberta no worker
-  - Descobre todas as URLs sem truncamento, persiste em `job_discovered_urls`, muda status para `selecting`
-  - _Critério:_ CA-006.2 — sitemap com 500 URLs e `MAX_PAGES_PER_JOB=100` persiste 500 URLs
+- [x] **T-006.3** Implementar fase de descoberta no worker
+  - Descobre todas as URLs sem truncamento, persiste em `job_discovered_urls`, muda status para `selecting`. `RunAnalysisUseCase` virou duas metades (`_discover_pages` e `_analyze`), escolhidas por `pages_list`
+  - _Critério:_ CA-006.2 — `test_descoberta_ilimitada_persiste_quinhentas_urls` (PostgreSQL) e `test_descoberta_persiste_todas_as_urls_sem_truncar` (500 URLs com `MAX_PAGES_PER_JOB=100`); no app real, sitemap de 7 URLs com limite 3 gravou 7 e parou em `selecting` sem baixar nada
 
-- [ ] **T-006.4** Implementar `GET /jobs/{id}/select-pages` + template
-  - Checkboxes, contador, badge de limite, "Selecionar tudo"/"Desmarcar tudo", busca por substring; checkboxes desabilitados além do limite
-  - _Critério:_ CA-006.3 verificado no HTML
+- [x] **T-006.4** Implementar `GET /jobs/{id}/select-pages` + template
+  - Checkboxes, contador, badge de limite, "Selecionar tudo"/"Desmarcar tudo", busca por substring; checkboxes desabilitados além do limite. View model puro em `application/queries/select_pages.py`; job que não espera seleção redireciona (progresso ou resultado)
+  - _Critério:_ CA-006.3 verificado no HTML (`test_select_pages_mostra_todas_as_urls_limite_contador_e_busca`) e na tela real: 7 caixas, badge "limite de 3 páginas por análise", contador `0/3`, botões, busca e `const limite = 3`
+  - O JavaScript da tela (desabilitar no teto, contador, selecionar/desmarcar, busca) é **executado**, não inspecionado: `tests/integration/test_select_pages_js.py` pede a tela ao app, recorta dela o `<script>` e a lista de URLs e entrega os dois a `tests/js/select_pages_driver.mjs`, que monta um DOM mínimo em `node` e devolve o estado após cada interação. O script exercitado é o de produção, com o `const limite` que o Jinja2 escreveu — não há cópia para divergir. 6 testes, 30 asserções: marcada nunca é desabilitada, caixa desabilitada no teto não entra na seleção, desmarcar libera a vaga, "Selecionar tudo" para no limite e só entre as visíveis, filtro não derruba seleção escondida, "Desmarcar tudo" não alcança o oculto, busca em branco reexibe. Sem toolchain JS (nem npm, nem jsdom); sem `node` no PATH os testes são pulados
+  - _Teste de mutação:_ com `caixa.disabled = false` no template, `test_teto_desabilita_as_vazias_e_desmarcar_libera_a_vaga` falha; com `select-all` varrendo `itens` em vez de `visiveis()`, falham os dois testes de busca — os casos morderiam uma regressão real
 
-- [ ] **T-006.5** Implementar `POST /jobs/{id}/select-pages`
-  - Salva em `jobs.pages_list`, trunca para `MAX_PAGES_PER_JOB`, enfileira a análise; seleção vazia → erro inline
-  - _Critério:_ CA-006.3 — envio de 150 URLs com limite 100 persiste exatamente 100
+- [x] **T-006.5** Implementar `POST /jobs/{id}/select-pages`
+  - `SelectPagesUseCase`: intersecta com as URLs descobertas, trunca por `Job.with_selection`, grava `jobs.pages_list` e acorda o worker; seleção vazia → erro inline 400
+  - _Critério:_ CA-006.3 — envio de 150 URLs com limite 100 persiste exatamente 100 (unit + rota); no app real, 5 descobertas + 1 URL de metadados EC2 com limite 3 gravou 3 (ordem de descoberta) e a URL estranha nunca foi baixada
 
-- [ ] **T-006.6** Implementar `auto_select=true` em `POST /analyze`
-  - Pula a seleção e analisa as primeiras `MAX_PAGES_PER_JOB` URLs descobertas
-  - _Critério:_ CA-006.4 verificado
+- [x] **T-006.6** Implementar `auto_select=true` em `POST /analyze`
+  - Checkbox no formulário e coluna `jobs.auto_select` (a rota só enfileira; quem descobre é o worker, em outro processo). Status e `pages_list` no mesmo `save`, para não existir instante de "esperando seleção"
+  - _Critério:_ CA-006.4 verificado — no app real, job com `auto_select=true` concluiu em **uma** passada (`attempts=1`) analisando as 3 primeiras de 7 na ordem de descoberta
 
-- [ ] **T-006.7** Atualizar SSE e stepper para 5 passos com redirect automático
-  - Evento de redirect quando o status vira `selecting`
-  - _Critério:_ CA-006.5 — cliente de teste recebe o evento de redirect
+- [x] **T-006.7** Atualizar SSE e stepper para 5 passos com redirect automático
+  - Stepper: Descobrindo → Selecionando → Baixando → Analisando → Pronto (`pending` virou rótulo de status, não passo); evento `redirect` quando o job **para** em `selecting`, e o stream fecha
+  - _Critério:_ CA-006.5 — `test_sse_manda_o_cliente_para_a_selecao_de_paginas` recebe `event: redirect` com a URL da tela; no `curl -N` real, a sequência foi `discovering` → `selecting` → `event: redirect`
+
+> **Fase 6 concluída** — verificada em 2026-12-08: 698 testes passando (586 → 698), `ruff` e
+> `mypy --strict` limpos em 85 arquivos, `alembic check` sem drift, head único
+> `0004_discovered_pages` (upgrade → downgrade → upgrade testado no banco de desenvolvimento, com
+> inspeção do `information_schema`). Os testes de `job_discovered_urls`, de `jobs.pages_list` e da
+> fila dos prontos rodam contra o PostgreSQL real, incluindo 10 claims simultâneos sobre 5 jobs
+> prontos para análise.
+>
+> **Verificado fora dos testes** — com o app servindo um site local de 7 páginas e
+> `MAX_PAGES_PER_JOB=3`: descoberta gravou as 7 e parou em `selecting` sem baixar nada; a tela de
+> seleção veio com as 7 caixas, badge, contador `0/3`, botões e busca; envio vazio devolveu 400 com
+> o erro inline e o job continuou esperando; envio com 5 URLs válidas **mais** uma URL de metadados
+> EC2 (`169.254.169.254`) gravou exatamente 3 na ordem de descoberta e o log do site mostra que só
+> `p0`, `p1` e `p2` foram baixadas — a URL forjada nunca foi requisitada; `auto_select=true`
+> concluiu em uma passada; o `curl -N` do SSE emitiu `event: redirect`; o stepper renderizou os 5
+> passos e a home listou o job parado como "aguardando seleção de páginas".
+>
+> E, na auditoria de fechamento, o caminho **sem nada a analisar**: site cujo `robots.txt` proíbe
+> tudo (com 4s de atraso, para o SSE conectar enquanto o job ainda descobre). O `curl -N` recebeu
+> `discovering` → `completed`, **nenhum** `event: redirect`, e o job ficou `completed` com
+> `pages_list` nulo e o aviso de robots — nenhum instante de "aguardando seleção" em um job sem
+> página alguma. O controle, no mesmo app: um site sem sitemap (descoberta cai na URL raiz) parou
+> em `selecting` e emitiu o `redirect`, como deve.
+>
+> **Decisões tomadas na fase:**
+>
+> 1. **Duas colunas além da lista da CA-006.2.** `job_discovered_urls.position`, porque
+>    `discovered_at` empata dentro do mesmo INSERT e a CA-006.4 fala em "ordem de descoberta" (o
+>    mesmo motivo da `position` em `job_skipped_urls`, Fase 3); e `jobs.auto_select`, porque a rota
+>    só enfileira o job e quem descobre é o worker, em outro processo — sem a coluna o pedido não
+>    chegaria a ele. As duas estão declaradas nas Restrições Técnicas da SPEC-006.
+> 2. **A fila ganhou um segundo estado pronto.** `claim_next_pending` virou `claim_next_ready`:
+>    `pending` (a descobrir) **ou** `selecting` com `pages_list` (a analisar). Devolver o job para
+>    `pending` depois da seleção seria mais simples, mas o faria redescobrir o site inteiro; e
+>    deixá-lo em `selecting` sem mudar o status no claim deixaria dois workers pegarem a mesma
+>    análise. O claim move `selecting → crawling` no mesmo commit do `SKIP LOCKED`.
+> 3. **Interrupção devolve para `selecting`, não para `pending`.** Pela mesma razão: a escolha do
+>    usuário continua valendo e redescobrir não acrescenta nada. `Job.returned_to_queue` decide pelo
+>    `pages_list`.
+> 4. **Só URL descoberta entra na seleção.** O formulário vem do navegador. Sem a interseção com
+>    `job_discovered_urls`, um POST montado à mão faria o crawler baixar qualquer endereço,
+>    contornando a validação de host da CA-001.2 e o `robots.txt` da CA-003.3 — o teste usa a URL de
+>    metadados da AWS, o alvo clássico de SSRF.
+> 5. **`JSONB(none_as_null=True)`.** Sem o flag, o SQLAlchemy grava o JSON `'null'` em vez de SQL
+>    NULL e o `pages_list IS NOT NULL` da fila passa a valer para **todo** job em `selecting` — um
+>    job que espera o usuário seria assumido por um worker. Quem pegou foi o teste de fila no
+>    PostgreSQL; nenhum dublê em memória veria isso.
+> 6. **Pré-marcação depende do limite.** Cabendo tudo, tudo marcado (um clique basta). Passando do
+>    limite, nada marcado: marcar as primeiras `MAX_PAGES_PER_JOB` deixaria todas as outras caixas
+>    desabilitadas de saída, e a tela pareceria travada no caso em que a escolha importa.
+> 7. **O redirect do SSE olha a parada, não o status.** Job `auto_select` também passa por
+>    `selecting`; se o evento saísse pelo status, o usuário seria mandado para escolher páginas de um
+>    job que já está analisando. A condição é `selecting` **com `pages_list` nulo**, e por isso o
+>    status e a seleção do modo automático são gravados em um único `save`.
+> 8. **`cleanup_discovered_urls()` entrou aqui (T-021.4).** A Fase 5 firmou que cada rotina da
+>    SPEC-021 entra com a tabela dela, e `job_discovered_urls` nasceu nesta fase. Sem ela, a tabela
+>    cresceria sem limite em jobs terminados e a `DISCOVERED_URLS_TTL_DAYS` do `.env.example` não
+>    faria nada. Só job **terminado** entra: a lista descoberta de um job que espera seleção é
+>    exatamente o que a tela mostra. O agendamento diário continua sendo a T-021.5.
+> 9. **Nenhum `save` deixa o job em `selecting` sem seleção fora da parada real.** A auditoria da
+>    fase achou uma janela de milissegundos no caminho sem nenhuma URL a analisar (descoberta vazia
+>    ou `MAX_PAGES_PER_JOB=0`): o `selecting` era gravado e só o `save` seguinte levava a
+>    `crawling`, e um poll do SSE caindo no meio emitia o `redirect` para a tela de seleção de um
+>    job sem página alguma. O `selecting` desse caminho passou a ficar só em memória — a transição
+>    do domínio continua sendo percorrida, o próximo `save` já é o de `crawling`. O caminho com
+>    seleção automática nunca teve a janela: ali status e `pages_list` vão no mesmo `save`. Os três
+>    caminhos são cobertos por `_paradas_expostas`, que varre tudo o que o repositório chegou a
+>    expor em vez de olhar só o estado final.
+> 10. **`pending` saiu do stepper.** A CA-006.5 pede 5 passos; o job na fila ainda não começou
+>    nenhum. Entrou um mapa de rótulos legíveis (`STATUS_LABELS`), que mostra "na fila",
+>    "aguardando seleção de páginas" e os demais na linha de status.
 
 ---
 
@@ -716,12 +790,13 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 - [ ] **T-011.3** Implementar `claim_next_job()` no repositório
   - `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` + update de `locked_until`, `lock_token`, `attempts`
-  - Base pronta desde a Fase 5: `SqlJobRepository.claim_next_pending` já faz o `SKIP LOCKED`, conta `attempts` e tem o teste de claims concorrentes; falta gravar o lease e aceitar job com lease vencido
+  - Base pronta desde a Fase 5: `SqlJobRepository.claim_next_ready` (`claim_next_pending` até a Fase 6) já faz o `SKIP LOCKED`, conta `attempts` e tem o teste de claims concorrentes; falta gravar o lease e aceitar job com lease vencido
+  - Desde a Fase 6 o claim cobre **dois** estados prontos: `pending` (a descobrir) e `selecting` com `pages_list` (a analisar, CA-006.3). O lease precisa valer para os dois
   - _Critério:_ CA-011.2 — teste de integração com duas conexões concorrentes: cada job é assumido uma única vez
 
 - [x] **T-011.4** Implementar `worker_loop()` em `worker.py` _(Fase 5: `Worker.run`)_
   - Claim → processa → libera; fila vazia dorme 2s; `WORKER_CONCURRENCY` tasks por processo; `SIGINT`/`SIGTERM` libera lock
-  - _Critério:_ CA-011.4 — com `WORKER_CONCURRENCY=4`, 4 jobs são processados em paralelo (`test_worker_concurrency_limita_jobs_simultaneos`, também com 2 e 1). "Libera o lock" hoje = devolver o job para `pending`; com o lease da T-011.1 passa a limpar `lock_token`
+  - _Critério:_ CA-011.4 — com `WORKER_CONCURRENCY=4`, 4 jobs são processados em paralelo (`test_worker_concurrency_limita_jobs_simultaneos`, também com 2 e 1). "Libera o lock" hoje = devolver o job para a fila (`pending`, ou `selecting` quando a seleção já está gravada); com o lease da T-011.1 passa a limpar `lock_token`
 
 - [ ] **T-011.5** Implementar heartbeat de job e de worker
   - Job: `UPDATE ... SET locked_until = now() + 5min WHERE id=:id AND lock_token=:token` a cada 30s; token divergente aborta o processamento
@@ -931,9 +1006,10 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 - [ ] **T-021.3** Implementar `cleanup_idempotency_keys()` (24h)
   - _Critério:_ CA-021.3 verificado
 
-- [ ] **T-021.4** Implementar `cleanup_discovered_urls()`
-  - Remove `job_discovered_urls` de jobs terminais há mais de `DISCOVERED_URLS_TTL_DAYS`; `jobs.pages_list` preservado
-  - _Critério:_ CA-021.4 verificado
+- [x] **T-021.4** Implementar `cleanup_discovered_urls()` _(Fase 6: a tabela nasceu lá)_
+  - Remove `job_discovered_urls` de jobs **terminais** há mais de `DISCOVERED_URLS_TTL_DAYS` (por `finished_at`); `jobs.pages_list` preservado. Job que ainda espera seleção nunca entra: a lista descoberta dele **é** a tela de seleção
+  - Entra em `run_cleanup` (`make cleanup`) e na linha de resumo; o agendamento diário é a T-021.5
+  - _Critério:_ CA-021.4 verificado contra o PostgreSQL — job terminado há 31 dias perde as URLs, o de 29 dias e o em `selecting` mantêm, e `pages_list` sobrevive
 
 - [ ] **T-021.5** Agendar as rotinas no loop do worker e expor `make cleanup`
   - `make cleanup` já existe desde a Fase 5 (llm_cache + PDFs expirados, linha de log da CA-021.5); falta o agendamento no worker e as rotinas novas
@@ -1030,7 +1106,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 3. **Fase 5** — instalação/execução (antecipada: permite que o usuário rode o produto desde cedo)
 4. **Fase 2** → **Fase 3** → **Fase 4** — LLM, resiliência, PDF
 5. **Fase 11** — fila de jobs (desacopla web e worker antes de crescer em features)
-6. **Fase 6** — seleção de páginas
+6. **Fase 6** — seleção de páginas ✔
 7. **Fase 7** → **Fase 8** → **Fase 9** → **Fase 10** — histórico, plano de ação, benchmark, anotações
 8. **Fase 12** → **Fase 13** — controle de crawl/cancelamento, API e webhooks
 9. **Fase 14** — observabilidade e manutenção
@@ -1049,7 +1125,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | `0001_initial` | SPEC-001 | `jobs`, `pages`, `criterion_results` |
 | `0002_llm_cache` | SPEC-002 | `llm_cache` |
 | `0003_llm_summary` | SPEC-004 | `pages.llm_summary` — **criada**, encadeada após `0015_skipped_urls` |
-| `0004_discovered_pages` | SPEC-006 | `job_discovered_urls`, `jobs.pages_list` |
+| `0004_discovered_pages` | SPEC-006 | `job_discovered_urls`, `jobs.pages_list`, `jobs.auto_select` — **criada** na Fase 6, encadeada após `0016_worker_heartbeats` |
 | `0005_history_schedules` | SPEC-007 | `scheduled_analyses`, `jobs.regression_note` |
 | `0006_action_plan` | SPEC-008 | `rewrite_suggestions`, `pages.current_rank` |
 | `0007_benchmarks` | SPEC-009 | `benchmarks`, `benchmark_competitors` |
@@ -1063,6 +1139,6 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | `0015_skipped_urls` | SPEC-003 | `job_skipped_urls` — criada na Fase 3 com o próximo número livre, encadeada após `0001_initial` |
 | `0016_worker_heartbeats` | SPEC-005 | `worker_heartbeats` — criada na Fase 5 com o próximo número livre, encadeada após `0003_llm_summary` |
 
-Ordem real de aplicação hoje: `0002_llm_cache` → `0001_initial` → `0015_skipped_urls` → `0003_llm_summary` → `0016_worker_heartbeats` (head). O número identifica a spec; quem define a ordem é o `down_revision`, e cada revisão reservada, ao ser criada, aponta para o head da vez.
+Ordem real de aplicação hoje: `0002_llm_cache` → `0001_initial` → `0015_skipped_urls` → `0003_llm_summary` → `0016_worker_heartbeats` → `0004_discovered_pages` (head). O número identifica a spec; quem define a ordem é o `down_revision`, e cada revisão reservada, ao ser criada, aponta para o head da vez.
 
 Nenhuma migração cria tabelas de usuários, sessões, organizações, assinaturas, uso por plano ou tokens de API.

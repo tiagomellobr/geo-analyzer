@@ -3,6 +3,11 @@
 Criterio da task: 3 paginas com 1 falha produzem job `completed` com 2 paginas
 analisadas. Os demais testes cobrem o fluxo de status, o limite de paginas, o
 aviso de sitemap e o cancelamento.
+
+Quase todo job aqui nasce com `auto_select=True` (CA-006.4): sem isso a
+descoberta para em `selecting` esperando a escolha do usuario e nenhum desses
+testes chegaria a analise. A parada e a retomada tem testes proprios, em
+`TestSelecaoDePaginas`.
 """
 
 from __future__ import annotations
@@ -62,6 +67,17 @@ def _falha(url: str, error: str = "HTTP 500") -> FetchedPage:
     return FetchedPage(url=url, content=None, status_code=500, error=error)
 
 
+def _paradas_expostas(jobs: InMemoryJobRepository) -> list[JobStatus]:
+    """Os estados gravados em que o job apareceu "esperando a selecao".
+
+    Quem le o repositorio no meio do caminho e o SSE, a cada meio segundo: um
+    unico estado com `selecting` e `pages_list` nulo fora da parada real faz a
+    tela de progresso redirecionar o usuario para escolher paginas de um job que
+    nao esta esperando escolha nenhuma (CA-006.5).
+    """
+    return [job.status for job in jobs.persisted if job.awaiting_selection]
+
+
 def _use_case(
     *,
     jobs: InMemoryJobRepository,
@@ -100,7 +116,7 @@ def _use_case(
 async def test_tres_paginas_com_uma_falha_conclui_com_duas_analisadas() -> None:
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=pages,
@@ -126,7 +142,7 @@ async def test_tres_paginas_com_uma_falha_conclui_com_duas_analisadas() -> None:
 
 async def test_segue_o_fluxo_de_status_do_job() -> None:
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=InMemoryPageRepository(),
@@ -149,7 +165,7 @@ async def test_segue_o_fluxo_de_status_do_job() -> None:
 async def test_grava_score_badge_e_criterios_da_pagina() -> None:
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=pages,
@@ -170,7 +186,7 @@ async def test_grava_score_badge_e_criterios_da_pagina() -> None:
 async def test_urls_informadas_dispensam_a_descoberta() -> None:
     """Selecao manual (SPEC-005): o caso de uso nao chama o sitemap."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     sitemap = StubSitemap(AssertionError("nao deveria ser chamado"))
     from geo_analyzer.application.use_cases.discover_urls import DiscoverUrlsUseCase
 
@@ -195,7 +211,7 @@ async def test_trunca_na_quantidade_maxima_de_paginas() -> None:
     """Defesa em profundidade: o back-end corta em MAX_PAGES_PER_JOB."""
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     urls = tuple(f"https://site.com/p{i}" for i in range(5))
     use_case, fetcher = _use_case(
         jobs=jobs,
@@ -215,7 +231,7 @@ async def test_trunca_na_quantidade_maxima_de_paginas() -> None:
 async def test_aviso_da_descoberta_fica_no_job() -> None:
     """CA-003.2: conclui como completed, com aviso — nao como failed."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=InMemoryPageRepository(),
@@ -233,7 +249,7 @@ async def test_aviso_da_descoberta_fica_no_job() -> None:
 async def test_urls_ignoradas_entram_no_aviso_com_o_motivo() -> None:
     """CA-003.3: o usuario precisa saber que URLs sairam e por que."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=InMemoryPageRepository(),
@@ -266,7 +282,7 @@ async def test_url_informada_bloqueada_conclui_sem_baixar_nada() -> None:
     """CA-003.3: descoberta vazia por robots.txt conclui com aviso, nao com falha."""
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, fetcher = _use_case(
         jobs=jobs,
         pages=pages,
@@ -293,7 +309,7 @@ async def test_url_informada_bloqueada_conclui_sem_baixar_nada() -> None:
 
 async def test_falha_na_descoberta_reprova_o_job() -> None:
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=InMemoryPageRepository(),
@@ -310,7 +326,7 @@ async def test_falha_na_descoberta_reprova_o_job() -> None:
 async def test_todas_as_paginas_falhando_ainda_conclui_com_aviso() -> None:
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=pages,
@@ -341,7 +357,7 @@ async def test_pagina_ja_analisada_nao_e_baixada_de_novo() -> None:
     """CA-014.3: job reassumido continua de onde parou."""
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     from geo_analyzer.domain.entities.page import Badge, Page
 
     await pages.add(Page(id="pre", job_id="j1", url=URL_A, geo_score=70.0, badge=Badge.YELLOW), [])
@@ -362,7 +378,7 @@ async def test_pagina_ja_analisada_nao_e_baixada_de_novo() -> None:
 async def test_progresso_e_salvo_pagina_a_pagina() -> None:
     """A UI le o progresso pelo repositorio (SSE, CA-001.6): precisa de save por pagina."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=InMemoryPageRepository(),
@@ -380,7 +396,7 @@ async def test_cancelamento_interrompe_o_laco() -> None:
     """CA-012.1: job cancelado durante a analise para de processar."""
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     urls = (URL_A, URL_B, URL_C)
     use_case, fetcher = _use_case(
         jobs=jobs,
@@ -412,7 +428,7 @@ async def test_cancelamento_interrompe_o_laco() -> None:
 async def test_sem_llm_o_job_conclui_com_aviso_de_ia_desabilitada() -> None:
     """CA-002.2: ausencia de chave nao impede a conclusao."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=InMemoryPageRepository(),
@@ -461,7 +477,7 @@ class _FlakyLlm:
 async def test_falha_de_ia_em_pagina_posterior_nao_se_perde() -> None:
     """CA-002.6: a 1a pagina ir bem nao pode apagar o aviso das seguintes."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=InMemoryPageRepository(),
@@ -481,7 +497,7 @@ async def test_falha_de_ia_em_pagina_posterior_nao_se_perde() -> None:
 async def test_avisos_de_ia_viram_uma_linha_so() -> None:
     """Um job de N paginas nao pode virar 4xN avisos de texto livre."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     urls = (URL_A, URL_B, URL_C)
     use_case, _ = _use_case(
         jobs=jobs,
@@ -503,7 +519,7 @@ async def test_avisos_de_ia_viram_uma_linha_so() -> None:
 
 async def test_ia_integralmente_disponivel_nao_gera_aviso() -> None:
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=InMemoryPageRepository(),
@@ -520,7 +536,7 @@ async def test_ia_integralmente_disponivel_nao_gera_aviso() -> None:
 async def test_aviso_de_ia_desabilitada_aparece_uma_vez_em_varias_paginas() -> None:
     """CA-002.2: o texto e constante; repeti-lo por pagina seria ruido."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     urls = (URL_A, URL_B, URL_C)
     use_case, _ = _use_case(
         jobs=jobs,
@@ -537,7 +553,7 @@ async def test_aviso_de_ia_desabilitada_aparece_uma_vez_em_varias_paginas() -> N
 async def test_motivo_customizado_de_ia_fora_chega_ao_job() -> None:
     """CA-002.3: modelo indisponivel explica o modelo, nao a chave."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     motivo = "Análise de IA desabilitada: modelo x/y nao esta disponivel"
     use_case, _ = _use_case(
         jobs=jobs,
@@ -556,7 +572,7 @@ async def test_motivo_customizado_de_ia_fora_chega_ao_job() -> None:
 async def test_job_reassumido_nao_duplica_ignoradas() -> None:
     """CA-014.3: rodar a descoberta de novo nao repete a lista."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     descoberta = DiscoveredUrls(urls=(URL_A,), skipped=((URL_B, "robots_disallow"),))
     use_case, _ = _use_case(
         jobs=jobs,
@@ -565,7 +581,9 @@ async def test_job_reassumido_nao_duplica_ignoradas() -> None:
         discovered=descoberta,
     )
     await use_case.execute("j1")
-    jobs.jobs["j1"] = Job(id="j1", url=SITE)  # volta a pending, como apos um restart
+    jobs.jobs["j1"] = Job(
+        id="j1", url=SITE, auto_select=True
+    )  # volta a pending, como apos um restart
 
     await use_case.execute("j1")
 
@@ -574,7 +592,7 @@ async def test_job_reassumido_nao_duplica_ignoradas() -> None:
 
 async def test_urls_informadas_nao_registram_ignoradas() -> None:
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(jobs=jobs, pages=InMemoryPageRepository(), fetched={URL_A: _ok(URL_A)})
 
     await use_case.execute("j1", urls=[URL_A])
@@ -589,7 +607,7 @@ async def test_resumo_de_ia_e_gravado_na_pagina() -> None:
     """T-004.2: com gateway, o resumo vai para `pages.llm_summary`."""
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     llm = _FlakyLlm(failing_urls=frozenset())
     use_case, _ = _use_case(
         jobs=jobs,
@@ -613,7 +631,7 @@ async def test_sem_chave_o_resumo_fica_none() -> None:
     """T-004.2: sem chave, o campo fica None e nao ha aviso extra de resumo."""
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     use_case, _ = _use_case(
         jobs=jobs,
         pages=pages,
@@ -632,7 +650,7 @@ async def test_falha_no_resumo_vira_aviso_agregado() -> None:
     """Resumo que nao veio com a IA ligada e avisado, uma linha para o job todo."""
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
-    await jobs.add(Job(id="j1", url=SITE))
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
     urls = (URL_A, URL_B, URL_C)
     llm = _FlakyLlm(failing_urls=frozenset(), failing_summaries=frozenset({URL_B, URL_C}))
     use_case, _ = _use_case(
@@ -655,8 +673,8 @@ async def test_falha_no_resumo_vira_aviso_agregado() -> None:
 async def test_job_assumido_pelo_worker_comeca_em_discovering() -> None:
     """T-005.8: o worker entrega o job ja em `discovering` (`Job.claimed`)."""
     jobs = InMemoryJobRepository()
-    await jobs.add(Job(id="j1", url=SITE))
-    assumido = await jobs.claim_next_pending()
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
+    assumido = await jobs.claim_next_ready()
     assert assumido is not None
     use_case, _ = _use_case(
         jobs=jobs,
@@ -677,3 +695,251 @@ async def test_job_assumido_pelo_worker_comeca_em_discovering() -> None:
         JobStatus.ANALYZING,
         JobStatus.COMPLETED,
     ]
+
+
+# ------------------------------------------------- selecao de paginas (SPEC-006)
+
+
+class TestSelecaoDePaginas:
+    """T-006.3 e T-006.6 — descoberta ilimitada, parada e retomada."""
+
+    async def test_descoberta_persiste_todas_as_urls_sem_truncar(self) -> None:
+        """CA-006.2: sitemap com 500 URLs e MAX_PAGES_PER_JOB=100 grava 500."""
+        jobs = InMemoryJobRepository()
+        await jobs.add(Job(id="j1", url=SITE))
+        urls = tuple(f"https://site.com/p{n}" for n in range(500))
+        use_case, fetcher = _use_case(
+            jobs=jobs,
+            pages=InMemoryPageRepository(),
+            fetched={},
+            discovered=DiscoveredUrls(urls=urls),
+            settings=_settings(MAX_PAGES_PER_JOB=100),
+        )
+
+        job = await use_case.execute("j1")
+
+        assert len(await jobs.list_discovered("j1")) == 500
+        assert list(await jobs.list_discovered("j1")) == list(urls)
+        assert job.status is JobStatus.SELECTING
+        assert job.awaiting_selection is True
+        assert fetcher.requested == [], "nada e baixado antes da escolha"
+
+    async def test_parada_na_selecao_nao_grava_total_nem_paginas(self) -> None:
+        jobs = InMemoryJobRepository()
+        pages = InMemoryPageRepository()
+        await jobs.add(Job(id="j1", url=SITE))
+        use_case, _ = _use_case(
+            jobs=jobs,
+            pages=pages,
+            fetched={URL_A: _ok(URL_A)},
+            discovered=DiscoveredUrls(urls=(URL_A, URL_B)),
+        )
+
+        job = await use_case.execute("j1")
+
+        assert job.pages_list is None
+        assert job.total_pages == 0
+        assert await pages.list_for_job("j1") == []
+        assert jobs.status_history == [
+            JobStatus.PENDING,
+            JobStatus.DISCOVERING,
+            JobStatus.SELECTING,
+        ]
+
+    async def test_aviso_da_descoberta_fica_gravado_na_parada(self) -> None:
+        """A segunda metade roda em outra passada: o aviso tem de sobreviver."""
+        jobs = InMemoryJobRepository()
+        await jobs.add(Job(id="j1", url=SITE))
+        use_case, _ = _use_case(
+            jobs=jobs,
+            pages=InMemoryPageRepository(),
+            fetched={},
+            discovered=DiscoveredUrls(urls=(URL_A, URL_B), warning="Sitemap nao encontrado"),
+        )
+
+        job = await use_case.execute("j1")
+
+        assert job.warning_message == "Sitemap nao encontrado"
+
+    async def test_auto_select_analisa_as_primeiras_do_limite(self) -> None:
+        """CA-006.4: pula a tela e analisa as primeiras MAX_PAGES_PER_JOB."""
+        jobs = InMemoryJobRepository()
+        pages = InMemoryPageRepository()
+        await jobs.add(Job(id="j1", url=SITE, auto_select=True))
+        urls = tuple(f"https://site.com/p{n}" for n in range(5))
+        use_case, fetcher = _use_case(
+            jobs=jobs,
+            pages=pages,
+            fetched={url: _ok(url) for url in urls},
+            discovered=DiscoveredUrls(urls=urls),
+            settings=_settings(MAX_PAGES_PER_JOB=2),
+        )
+
+        job = await use_case.execute("j1")
+
+        assert job.status is JobStatus.COMPLETED
+        assert job.pages_list == urls[:2], "as primeiras, na ordem de descoberta"
+        assert fetcher.requested == list(urls[:2])
+        assert len(await jobs.list_discovered("j1")) == 5, "a descoberta continua inteira"
+        assert len(await pages.list_for_job("j1")) == 2
+
+    async def test_auto_select_nunca_para_em_awaiting_selection(self) -> None:
+        """CA-006.5: o SSE nao pode mandar o usuario escolher paginas de um job
+        automatico. Status e selecao vao no mesmo save, por isso nao ha janela."""
+        jobs = InMemoryJobRepository()
+        await jobs.add(Job(id="j1", url=SITE, auto_select=True))
+        use_case, _ = _use_case(
+            jobs=jobs,
+            pages=InMemoryPageRepository(),
+            fetched={URL_A: _ok(URL_A)},
+            discovered=DiscoveredUrls(urls=(URL_A,)),
+        )
+
+        await use_case.execute("j1")
+
+        assert _paradas_expostas(jobs) == []
+
+    async def test_descoberta_vazia_nunca_para_em_awaiting_selection(self) -> None:
+        """Mesma janela, no caminho sem nenhuma URL: aqui nao existe selecao
+        para gravar junto do status, entao o `selecting` nao e gravado."""
+        jobs = InMemoryJobRepository()
+        await jobs.add(Job(id="j1", url=SITE))
+        use_case, _ = _use_case(
+            jobs=jobs,
+            pages=InMemoryPageRepository(),
+            fetched={},
+            discovered=DiscoveredUrls(urls=(), warning="Sitemap nao encontrado"),
+        )
+
+        job = await use_case.execute("j1")
+
+        assert job.status is JobStatus.COMPLETED
+        assert _paradas_expostas(jobs) == []
+        assert JobStatus.SELECTING not in jobs.status_history
+
+    async def test_selecao_gravada_e_retomada_sem_redescobrir(self) -> None:
+        """CA-006.3: a segunda passada analisa so o que `pages_list` lista."""
+        jobs = InMemoryJobRepository()
+        pages = InMemoryPageRepository()
+        await jobs.add(Job(id="j1", url=SITE))
+        use_case, fetcher = _use_case(
+            jobs=jobs,
+            pages=pages,
+            fetched={URL_A: _ok(URL_A), URL_B: _ok(URL_B), URL_C: _ok(URL_C)},
+            discovered=DiscoveredUrls(urls=(URL_A, URL_B, URL_C)),
+        )
+        parado = await use_case.execute("j1")
+        assert parado.awaiting_selection is True
+
+        # o que a rota de selecao faz, e depois o que o worker faz
+        await jobs.save(parado.with_selection([URL_C, URL_A], limit=100))
+        assumido = await jobs.claim_next_ready()
+        assert assumido is not None
+        assert assumido.status is JobStatus.CRAWLING
+
+        job = await use_case.execute("j1")
+
+        assert job.status is JobStatus.COMPLETED
+        assert job.total_pages == 2
+        assert job.processed_pages == 2
+        assert fetcher.requested == [URL_C, URL_A]
+        assert {page.url for page in await pages.list_for_job("j1")} == {URL_C, URL_A}
+
+    async def test_aviso_da_descoberta_chega_ao_aviso_final_da_segunda_passada(self) -> None:
+        """O aviso e as ignoradas vem do banco, nao da memoria da primeira passada."""
+        jobs = InMemoryJobRepository()
+        await jobs.add(Job(id="j1", url=SITE))
+        use_case, _ = _use_case(
+            jobs=jobs,
+            pages=InMemoryPageRepository(),
+            fetched={URL_A: _ok(URL_A)},
+            discovered=DiscoveredUrls(
+                urls=(URL_A,),
+                warning="Sitemap nao encontrado",
+                skipped=((f"{SITE}privado", "robots_disallow"),),
+            ),
+        )
+        parado = await use_case.execute("j1")
+        await jobs.save(parado.with_selection([URL_A], limit=100))
+
+        job = await use_case.execute("j1")
+
+        aviso = job.warning_message or ""
+        assert job.status is JobStatus.COMPLETED
+        assert aviso.startswith("Sitemap nao encontrado")
+        assert "robots_disallow (1)" in aviso
+
+    async def test_descoberta_vazia_conclui_sem_pedir_selecao(self) -> None:
+        """Nao ha o que escolher: o job conclui com aviso, como antes."""
+        jobs = InMemoryJobRepository()
+        await jobs.add(Job(id="j1", url=SITE))
+        use_case, _ = _use_case(
+            jobs=jobs,
+            pages=InMemoryPageRepository(),
+            fetched={},
+            discovered=DiscoveredUrls(urls=(), warning="Sitemap nao encontrado"),
+        )
+
+        job = await use_case.execute("j1")
+
+        assert job.status is JobStatus.COMPLETED
+        assert job.pages_list is None
+        assert "Nenhuma URL para analisar." in (job.warning_message or "")
+
+    async def test_redescoberta_de_job_reassumido_nao_duplica(self) -> None:
+        """CA-014.3: a lista descoberta e idempotente por (job_id, url)."""
+        jobs = InMemoryJobRepository()
+        await jobs.add(Job(id="j1", url=SITE))
+        use_case, _ = _use_case(
+            jobs=jobs,
+            pages=InMemoryPageRepository(),
+            fetched={},
+            discovered=DiscoveredUrls(urls=(URL_A, URL_B)),
+        )
+        await use_case.execute("j1")
+
+        # volta para a fila (sem selecao) e e assumido de novo
+        jobs.jobs["j1"] = Job(id="j1", url=SITE)
+        await use_case.execute("j1")
+
+        assert list(await jobs.list_discovered("j1")) == [URL_A, URL_B]
+
+    async def test_urls_explicitas_ignoram_a_selecao(self) -> None:
+        """Chamada direta com URLs nao passa pela tela nem pela descoberta."""
+        jobs = InMemoryJobRepository()
+        await jobs.add(Job(id="j1", url=SITE))
+        use_case, fetcher = _use_case(
+            jobs=jobs,
+            pages=InMemoryPageRepository(),
+            fetched={URL_A: _ok(URL_A)},
+            discovered=DiscoveredUrls(urls=(URL_B,)),
+        )
+
+        job = await use_case.execute("j1", urls=[URL_A])
+
+        assert job.status is JobStatus.COMPLETED
+        assert job.pages_list == (URL_A,)
+        assert fetcher.requested == [URL_A]
+        assert await jobs.list_discovered("j1") == []
+
+
+async def test_limite_zero_conclui_com_aviso_em_vez_de_falhar() -> None:
+    """Configuracao absurda nao vira job `failed` com mensagem de selecao vazia."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j1", url=SITE, auto_select=True))
+    use_case, fetcher = _use_case(
+        jobs=jobs,
+        pages=InMemoryPageRepository(),
+        fetched={URL_A: _ok(URL_A)},
+        discovered=DiscoveredUrls(urls=(URL_A,)),
+        settings=_settings(MAX_PAGES_PER_JOB=0),
+    )
+
+    job = await use_case.execute("j1")
+
+    assert job.status is JobStatus.COMPLETED
+    assert job.error_message is None
+    assert "Nenhuma URL para analisar." in (job.warning_message or "")
+    assert fetcher.requested == []
+    assert len(await jobs.list_discovered("j1")) == 1, "a descoberta continua gravada"
+    assert _paradas_expostas(jobs) == [], "nem aqui o SSE pede uma selecao impossivel"

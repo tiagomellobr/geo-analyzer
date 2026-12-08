@@ -32,6 +32,7 @@ from geo_analyzer.interface.deps import (
     get_page_repository,
     get_pdf_cache,
     get_queue_notifier,
+    get_settings,
 )
 from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
@@ -39,6 +40,17 @@ from tests.builders import settings_with
 from tests.doubles import InMemoryJobRepository, InMemoryPageRepository, StubResolver
 
 SITE = "https://site.com/"
+
+
+def _settings_com(**overrides: object) -> Settings:
+    """Settings do app de teste com um ajuste (ex.: MAX_PAGES_PER_JOB menor)."""
+    return settings_with(
+        Settings(
+            DATABASE_URL="postgresql+asyncpg://geo:geo@127.0.0.1:5433/geo_test",
+            _env_file=None,  # type: ignore[call-arg]
+        ),
+        **overrides,
+    )
 
 
 def _banner(corpo: str, nome: str) -> str:
@@ -225,12 +237,231 @@ async def test_progress_renderiza_stepper(
     response = await web.get("/jobs/j1/progress")
 
     assert response.status_code == 200
-    assert "descobrindo URLs" in response.text
     assert "/jobs/j1/status" in response.text
+    # CA-006.5: cinco passos, nesta ordem; `pending` nao e passo, e rotulo
+    passos = [
+        response.text.index(f'data-step="{status}"')
+        for status in ("discovering", "selecting", "crawling", "analyzing", "completed")
+    ]
+    assert passos == sorted(passos)
+    assert 'data-step="pending"' not in response.text
+    assert ">na fila<" in response.text, "o rotulo do status diz onde o job esta"
+    for rotulo in ("descobrindo", "selecionando", "baixando", "analisando", "pronto"):
+        assert f">{rotulo}<" in response.text, rotulo
 
 
 async def test_progress_de_job_inexistente_da_404(web: AsyncClient) -> None:
     assert (await web.get("/jobs/nao-existe/progress")).status_code == 404
+
+
+# --------------------------------------------------- selecao de paginas
+
+
+async def _em_selecao(
+    jobs: InMemoryJobRepository, *, discovered: int = 3, selection: list[str] | None = None
+) -> list[str]:
+    """Job parado esperando a escolha das paginas (CA-006.3)."""
+    urls = [f"{SITE}p{n}" for n in range(discovered)]
+    job = Job(id="j1", url=SITE, status=JobStatus.SELECTING)
+    if selection is not None:
+        job = job.with_selection(selection, limit=100)
+    await jobs.add(job)
+    await jobs.add_discovered("j1", urls)
+    return urls
+
+
+async def test_select_pages_mostra_todas_as_urls_limite_contador_e_busca(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-006.3 verificada no HTML: lista, badge, contador, botoes e busca."""
+    urls = await _em_selecao(jobs, discovered=4)
+
+    response = await web.get("/jobs/j1/select-pages")
+    corpo = response.text
+
+    assert response.status_code == 200
+    for url in urls:
+        assert f'value="{url}"' in corpo
+    assert corpo.count('name="urls"') == 4
+    assert 'id="limit-badge"' in corpo and "limite de 100 páginas" in corpo
+    assert 'id="selected-count"' in corpo
+    assert 'id="select-all"' in corpo and "Selecionar tudo" in corpo
+    assert 'id="clear-all"' in corpo and "Desmarcar tudo" in corpo
+    assert 'id="search"' in corpo
+    assert 'action="/jobs/j1/select-pages"' in corpo
+
+
+async def test_select_pages_marca_tudo_quando_cabe_no_limite(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    await _em_selecao(jobs, discovered=3)
+
+    corpo = (await web.get("/jobs/j1/select-pages")).text
+
+    assert corpo.count("checked>") == 3
+    assert 'id="selected-count">3</span>/100' in corpo
+
+
+async def test_select_pages_nao_marca_nada_acima_do_limite(
+    web_app: FastAPI, jobs: InMemoryJobRepository
+) -> None:
+    """Acima do limite a escolha e do usuario: nada vem marcado."""
+    web_app.dependency_overrides[get_settings] = lambda: _settings_com(MAX_PAGES_PER_JOB=2)
+    await _em_selecao(jobs, discovered=5)
+
+    transport = ASGITransport(app=web_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        corpo = (await client.get("/jobs/j1/select-pages")).text
+
+    assert "checked>" not in corpo
+    assert 'id="selected-count">0</span>/2' in corpo
+    assert "limite de 2 páginas" in corpo
+    assert "mais do que o limite" in corpo
+    assert "const limite = 2;" in corpo
+
+
+async def test_select_pages_de_job_que_nao_espera_selecao_redireciona(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages, status=JobStatus.CRAWLING)
+
+    response = await web.get("/jobs/j1/select-pages")
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/jobs/j1/progress"
+
+
+async def test_select_pages_de_job_terminado_vai_para_o_resultado(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages, status=JobStatus.COMPLETED)
+
+    response = await web.get("/jobs/j1/select-pages")
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/jobs/j1"
+
+
+async def test_select_pages_de_job_inexistente_da_404(web: AsyncClient) -> None:
+    assert (await web.get("/jobs/nao-existe/select-pages")).status_code == 404
+
+
+async def test_submit_grava_selecao_e_enfileira(
+    web: AsyncClient, jobs: InMemoryJobRepository, queue: SpyQueue
+) -> None:
+    urls = await _em_selecao(jobs, discovered=3)
+
+    response = await web.post("/jobs/j1/select-pages", data={"urls": [urls[2], urls[0]]})
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/jobs/j1/progress"
+    job = jobs.jobs["j1"]
+    assert job.pages_list == (urls[0], urls[2]), "na ordem de descoberta"
+    assert job.total_pages == 2
+    assert job.ready_for_analysis is True
+    assert queue.notified == 1
+
+
+async def test_submit_trunca_cento_e_cinquenta_para_cem(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-006.3: 150 URLs enviadas com limite 100 persistem exatamente 100."""
+    urls = await _em_selecao(jobs, discovered=150)
+
+    response = await web.post("/jobs/j1/select-pages", data={"urls": urls})
+
+    assert response.status_code == 303
+    job = jobs.jobs["j1"]
+    assert job.pages_list is not None
+    assert len(job.pages_list) == 100
+    assert job.total_pages == 100
+
+
+async def test_submit_vazio_mostra_erro_inline_e_nao_enfileira(
+    web: AsyncClient, jobs: InMemoryJobRepository, queue: SpyQueue
+) -> None:
+    """CA-006.3: selecao vazia -> erro inline, sem iniciar analise."""
+    await _em_selecao(jobs, discovered=3)
+
+    response = await web.post("/jobs/j1/select-pages", data={})
+
+    assert response.status_code == 400
+    assert 'id="selection-error"' in response.text
+    assert "selecione ao menos uma pagina" in response.text
+    assert 'name="urls"' in response.text, "a lista continua na tela"
+    assert jobs.jobs["j1"].pages_list is None
+    assert jobs.jobs["j1"].awaiting_selection is True
+    assert queue.notified == 0
+
+
+async def test_submit_so_com_url_nao_descoberta_tambem_e_erro(
+    web: AsyncClient, jobs: InMemoryJobRepository, queue: SpyQueue
+) -> None:
+    """O formulario pode ser montado a mao; o crawler nao baixa o que quiserem."""
+    await _em_selecao(jobs, discovered=2)
+
+    response = await web.post(
+        "/jobs/j1/select-pages", data={"urls": ["http://169.254.169.254/latest/meta-data"]}
+    )
+
+    assert response.status_code == 400
+    assert jobs.jobs["j1"].pages_list is None
+    assert queue.notified == 0
+
+
+async def test_submit_descarta_a_url_estranha_e_mantem_as_descobertas(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    urls = await _em_selecao(jobs, discovered=2)
+
+    response = await web.post(
+        "/jobs/j1/select-pages", data={"urls": [urls[0], "https://ataque.exemplo/x"]}
+    )
+
+    assert response.status_code == 303
+    assert jobs.jobs["j1"].pages_list == (urls[0],)
+
+
+async def test_submit_de_job_que_nao_espera_selecao_redireciona(
+    web: AsyncClient, jobs: InMemoryJobRepository, queue: SpyQueue
+) -> None:
+    """Segundo envio (ou envio apos o worker assumir) nao sobrescreve nada."""
+    urls = await _em_selecao(jobs, discovered=3, selection=[f"{SITE}p0"])
+
+    response = await web.post("/jobs/j1/select-pages", data={"urls": urls})
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/jobs/j1/progress"
+    assert jobs.jobs["j1"].pages_list == (f"{SITE}p0",)
+    assert queue.notified == 0
+
+
+async def test_submit_de_job_inexistente_da_404(web: AsyncClient) -> None:
+    response = await web.post("/jobs/nao-existe/select-pages", data={"urls": ["https://x.com/"]})
+    assert response.status_code == 404
+
+
+async def test_home_leva_job_em_selecao_para_a_tela_de_escolha(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    await _em_selecao(jobs, discovered=2)
+
+    corpo = (await web.get("/")).text
+
+    assert "/jobs/j1/select-pages" in corpo
+    assert "aguardando seleção de páginas" in corpo
+
+
+async def test_progress_de_job_em_selecao_oferece_o_link(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """Sem JavaScript, o link cobre o que o evento de redirect faria."""
+    await _em_selecao(jobs, discovered=2)
+
+    corpo = (await web.get("/jobs/j1/progress")).text
+
+    assert 'id="selection-pending"' in corpo
+    assert "/jobs/j1/select-pages" in corpo
 
 
 # -------------------------------------------------------------- dashboard
@@ -817,10 +1048,21 @@ async def test_sse_entrega_a_sequencia_de_eventos_ate_completed(
 
     O repositorio devolve um estado diferente a cada leitura, simulando o job
     progredindo enquanto o stream esta aberto.
+
+    O job tem `pages_list`: e um job de selecao automatica (CA-006.4), que passa
+    por `selecting` sem parar. Sem isso o stream encerraria ali, com o evento de
+    redirect da CA-006.5 — comportamento verificado em outro teste.
     """
     from geo_analyzer.interface.api import routes as api_routes
 
-    base = Job(id="j1", url=SITE, status=JobStatus.PENDING, total_pages=2)
+    base = Job(
+        id="j1",
+        url=SITE,
+        status=JobStatus.PENDING,
+        total_pages=2,
+        auto_select=True,
+        pages_list=(f"{SITE}a", f"{SITE}b"),
+    )
     sequencia = [
         base,
         base.transition_to(JobStatus.DISCOVERING),
@@ -866,6 +1108,53 @@ async def test_sse_entrega_a_sequencia_de_eventos_ate_completed(
         "completed",
     ]
     assert corpo.count("retry: 3000") == len(status_recebidos)
+
+
+async def test_sse_manda_o_cliente_para_a_selecao_de_paginas(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-006.5 / T-006.7: o cliente de teste recebe o evento de redirect."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.SELECTING))
+
+    async with web.stream("GET", "/jobs/j1/status") as response:
+        corpo = "".join([bloco async for bloco in response.aiter_text()])
+
+    linhas = corpo.splitlines()
+    assert "event: redirect" in linhas
+    destino = next(
+        json.loads(linha.removeprefix("data: "))
+        for linha in linhas[linhas.index("event: redirect") :]
+        if linha.startswith("data: ")
+    )
+    assert destino == {"url": "/jobs/j1/select-pages"}
+    # o estado tambem vai, antes do redirect: a tela fica correta de qualquer jeito
+    primeiro = next(linha for linha in linhas if linha.startswith("data: "))
+    estado = json.loads(primeiro.removeprefix("data: "))
+    assert estado["status"] == "selecting"
+    assert estado["awaiting_selection"] is True
+
+
+async def test_sse_nao_manda_redirect_em_job_de_selecao_automatica(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-006.4: o job automatico passa por `selecting` sem parar."""
+    await jobs.add(
+        Job(
+            id="j1",
+            url=SITE,
+            status=JobStatus.SELECTING,
+            auto_select=True,
+            pages_list=(f"{SITE}a",),
+        )
+        .transition_to(JobStatus.CRAWLING)
+        .transition_to(JobStatus.ANALYZING)
+        .transition_to(JobStatus.COMPLETED)
+    )
+
+    async with web.stream("GET", "/jobs/j1/status") as response:
+        corpo = "".join([bloco async for bloco in response.aiter_text()])
+
+    assert "event: redirect" not in corpo.splitlines()
 
 
 # ------------------------------------------------------- worker ausente

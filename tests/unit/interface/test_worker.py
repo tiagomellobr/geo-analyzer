@@ -119,8 +119,8 @@ async def test_job_ja_assumido_nao_e_pego_de_novo() -> None:
     jobs = InMemoryJobRepository()
     await _enqueue(jobs, 1)
 
-    primeiro = await jobs.claim_next_pending()
-    segundo = await jobs.claim_next_pending()
+    primeiro = await jobs.claim_next_ready()
+    segundo = await jobs.claim_next_ready()
 
     assert primeiro is not None
     assert segundo is None
@@ -171,7 +171,7 @@ async def test_falha_ao_consultar_a_fila_nao_derruba_o_worker() -> None:
     await _enqueue(jobs, 1)
     runner = GatedRunner(jobs)
     runner.gate.set()
-    original = jobs.claim_next_pending
+    original = jobs.claim_next_ready
     falhas = 0
 
     async def instavel() -> Job | None:
@@ -181,7 +181,7 @@ async def test_falha_ao_consultar_a_fila_nao_derruba_o_worker() -> None:
             raise ConnectionError("banco fora")
         return await original()
 
-    jobs.claim_next_pending = instavel  # type: ignore[method-assign]
+    jobs.claim_next_ready = instavel  # type: ignore[method-assign]
     worker = _worker(jobs, runner)
 
     task = asyncio.create_task(worker.run())

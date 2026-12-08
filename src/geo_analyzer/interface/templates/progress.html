@@ -16,11 +16,19 @@
       <div id="bar" class="h-2 bg-slate-900" style="width: {{ job.progress_percent }}%"></div>
     </div>
     <p class="mt-2 text-sm text-slate-600">
-      <span id="status">{{ job.status.value }}</span> &middot;
+      <span id="status">{{ status_labels.get(job.status.value, job.status.value) }}</span> &middot;
       <span id="counts">{{ job.processed_pages }}/{{ job.total_pages }}</span> páginas
     </p>
     {% include "_job_banners.html" %}
   </div>
+
+  {% if job.awaiting_selection %}
+  <p id="selection-pending" class="mt-6 text-sm">
+    <a class="font-medium underline" href="/jobs/{{ job.id }}/select-pages">
+      Escolher quais páginas analisar
+    </a>
+  </p>
+  {% endif %}
 
   <p class="mt-6 text-sm">
     <a id="dashboard-link" class="underline" href="/jobs/{{ job.id }}">Ir para o resultado</a>
@@ -31,6 +39,7 @@
   // CA-001.6: o navegador reconecta sozinho; o servidor manda retry: 3000.
   const source = new EventSource("/jobs/{{ job.id }}/status");
   const ordem = {{ step_order | tojson }};
+  const rotulos = {{ status_labels | tojson }};
 
   function mostrarBanner(id, texto) {
     const banner = document.getElementById(id);
@@ -39,7 +48,7 @@
   }
   source.onmessage = (evento) => {
     const dados = JSON.parse(evento.data);
-    document.getElementById("status").textContent = dados.status;
+    document.getElementById("status").textContent = rotulos[dados.status] || dados.status;
     document.getElementById("counts").textContent =
       dados.processed_pages + "/" + dados.total_pages;
     document.getElementById("bar").style.width = dados.progress_percent + "%";
@@ -63,5 +72,12 @@
       if (dados.status === "completed") window.location.href = "/jobs/{{ job.id }}";
     }
   };
+
+  // CA-006.5: o job parou para a seleção de páginas. O servidor fecha o stream
+  // depois deste evento; sem JavaScript, o link abaixo leva ao mesmo lugar.
+  source.addEventListener("redirect", (evento) => {
+    source.close();
+    window.location.href = JSON.parse(evento.data).url;
+  });
 </script>
 {% endblock %}

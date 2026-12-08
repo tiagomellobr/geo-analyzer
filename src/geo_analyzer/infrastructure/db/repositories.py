@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, delete, func, select
+from sqlalchemy import CursorResult, and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -23,6 +23,7 @@ from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.infrastructure.db import mappers
 from geo_analyzer.infrastructure.db.models import (
     CriterionResultRow,
+    JobDiscoveredUrlRow,
     JobRow,
     JobSkippedUrlRow,
     PageRow,
@@ -122,13 +123,55 @@ class SqlJobRepository:
             rows = (await session.execute(stmt)).scalars().all()
             return [mappers.skipped_to_entity(row) for row in rows]
 
-    async def claim_next_pending(self) -> Job | None:
-        """`SELECT ... FOR UPDATE SKIP LOCKED`: o job mais antigo da fila, que
-        nenhuma outra transacao esta assumindo, sai de `pending` no mesmo commit."""
+    async def add_discovered(self, job_id: str, urls: Sequence[str]) -> None:
+        """INSERT ... ON CONFLICT DO NOTHING: job reassumido nao duplica (CA-014.3).
+
+        A `position` do INSERT nao sobrescreve a de uma URL que ja estava la: a
+        primeira descoberta define a ordem, e e ela que a CA-006.4 usa.
+        """
+        if not urls:
+            return
+        values = [
+            {"id": str(uuid.uuid4()), "job_id": job_id, "url": url, "position": position}
+            for position, url in enumerate(urls)
+        ]
+        stmt = (
+            insert(JobDiscoveredUrlRow)
+            .values(values)
+            .on_conflict_do_nothing(constraint="uq_job_discovered_urls_job_url")
+        )
+        async with self._session_factory() as session, session.begin():
+            await session.execute(stmt)
+
+    async def list_discovered(self, job_id: str) -> Sequence[str]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(JobDiscoveredUrlRow.url)
+                .where(JobDiscoveredUrlRow.job_id == job_id)
+                .order_by(JobDiscoveredUrlRow.position, JobDiscoveredUrlRow.url)
+            )
+            return list((await session.execute(stmt)).scalars().all())
+
+    async def claim_next_ready(self) -> Job | None:
+        """`SELECT ... FOR UPDATE SKIP LOCKED`: o job pronto mais antigo, que
+        nenhuma outra transacao esta assumindo, muda de status no mesmo commit.
+
+        Pronto = `pending` (a descobrir) ou `selecting` com `pages_list` gravado
+        (a analisar, CA-006.3). Um `selecting` sem selecao espera o usuario e
+        nao aparece aqui.
+        """
         async with self._session_factory() as session, session.begin():
             stmt = (
                 select(JobRow)
-                .where(JobRow.status == JobStatus.PENDING.value)
+                .where(
+                    or_(
+                        JobRow.status == JobStatus.PENDING.value,
+                        and_(
+                            JobRow.status == JobStatus.SELECTING.value,
+                            JobRow.pages_list.is_not(None),
+                        ),
+                    )
+                )
                 .order_by(JobRow.created_at, JobRow.id)
                 .limit(1)
                 .with_for_update(skip_locked=True)
@@ -136,7 +179,13 @@ class SqlJobRepository:
             row = (await session.execute(stmt)).scalar_one_or_none()
             if row is None:
                 return None
-            claimed = mappers.job_to_entity(row).claimed(now=datetime.now(UTC))
+            job = mappers.job_to_entity(row)
+            now = datetime.now(UTC)
+            claimed = (
+                job.claimed_for_analysis(now=now)
+                if job.ready_for_analysis
+                else job.claimed(now=now)
+            )
             mappers.apply_job_to_row(claimed, row)
             await session.flush()
             return mappers.job_to_entity(row)

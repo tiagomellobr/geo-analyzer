@@ -4,8 +4,13 @@ Rede mockada com respx; repositorios em memoria. E o unico teste que exercita o
 caminho completo, incluindo o `AnalysisRunner` real, executado pelo `Worker` que consome a fila
 (a rota so enfileira, CA-005.3).
 
-Cobre a Fase 1 (fluxo do MVP) e a Fase 3 (sitemap invalido, 429 e robots.txt
-concluindo o job como `completed` com aviso, nunca `failed`).
+Cobre a Fase 1 (fluxo do MVP), a Fase 3 (sitemap invalido, 429 e robots.txt
+concluindo o job como `completed` com aviso, nunca `failed`) e a Fase 6 (a
+descoberta parando em `selecting`, a tela de selecao e a analise so do que foi
+escolhido).
+
+Os testes que exercitam a analise inteira criam o job com `auto_select=true`
+(CA-006.4); o caminho manual tem teste proprio no fim do arquivo.
 """
 
 from __future__ import annotations
@@ -150,7 +155,9 @@ async def test_fluxo_completo_do_mvp(
     )
     _mock_site()
 
-    criar = await e2e.post("/analyze", data={"url": "https://site-teste.exemplo"})
+    criar = await e2e.post(
+        "/analyze", data={"url": "https://site-teste.exemplo", "auto_select": "true"}
+    )
     assert criar.status_code == 303
     assert await worker.process_next() is True
 
@@ -236,7 +243,9 @@ async def test_sitemap_invalido_robots_e_429_concluem_com_aviso(
         ]
     )
 
-    criar = await e2e.post("/analyze", data={"url": "https://site-teste.exemplo"})
+    criar = await e2e.post(
+        "/analyze", data={"url": "https://site-teste.exemplo", "auto_select": "true"}
+    )
     assert criar.status_code == 303
     assert await worker.process_next() is True
 
@@ -305,3 +314,95 @@ async def test_url_informada_bloqueada_pelo_robots_nao_e_baixada(
 
 async def _resolved() -> tuple[str, ...]:
     return ("93.184.216.34",)
+
+
+@respx.mock
+async def test_fluxo_de_selecao_manual_analisa_so_o_escolhido(
+    e2e: AsyncClient,
+    worker: Worker,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SPEC-006 pelo caminho real: descobre, para, escolhe, analisa.
+
+    O sitemap tem 3 URLs; o usuario escolhe 1. Duas passadas do worker: a
+    primeira descobre e para em `selecting`, a segunda analisa so a escolhida.
+    """
+    from geo_analyzer.infrastructure.http import resolver as resolver_module
+
+    monkeypatch.setattr(
+        resolver_module.SystemHostResolver, "resolve", lambda self, host: _resolved()
+    )
+    _mock_site()
+
+    criar = await e2e.post("/analyze", data={"url": "https://site-teste.exemplo"})
+    assert criar.status_code == 303
+
+    # 1a passada: descoberta ilimitada (CA-006.2) e parada em `selecting`
+    assert await worker.process_next() is True
+    job_id = next(iter(jobs.jobs))
+    parado = jobs.jobs[job_id]
+    assert parado.status is JobStatus.SELECTING
+    assert parado.awaiting_selection is True
+    assert len(await jobs.list_discovered(job_id)) == 3
+    assert await pages.list_for_job(job_id) == [], "nada baixado antes da escolha"
+    assert await worker.process_next() is False, "o job espera o usuario, nao o worker"
+
+    # a tela de selecao lista as 3 URLs (CA-006.3)
+    tela = await e2e.get(f"/jobs/{job_id}/select-pages")
+    assert tela.status_code == 200
+    for sufixo in ("/bom", "/ruim", "/quebrado"):
+        assert f'value="https://site-teste.exemplo{sufixo}"' in tela.text
+
+    # o usuario escolhe uma e envia
+    enviar = await e2e.post(
+        f"/jobs/{job_id}/select-pages",
+        data={"urls": ["https://site-teste.exemplo/bom"]},
+    )
+    assert enviar.status_code == 303
+    assert enviar.headers["location"] == f"/jobs/{job_id}/progress"
+
+    # 2a passada: analisa so a escolhida
+    assert await worker.process_next() is True
+    job = jobs.jobs[job_id]
+    assert job.status is JobStatus.COMPLETED
+    assert job.total_pages == 1
+    assert job.processed_pages == 1
+    analisadas = await pages.list_for_job(job_id)
+    assert [p.url for p in analisadas] == ["https://site-teste.exemplo/bom"]
+    assert analisadas[0].geo_score is not None
+
+    painel = await e2e.get(f"/jobs/{job_id}")
+    assert painel.status_code == 200
+    assert "/bom" in painel.text
+    assert "/ruim" not in painel.text
+
+
+@respx.mock
+async def test_selecao_vazia_nao_inicia_a_analise(
+    e2e: AsyncClient,
+    worker: Worker,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CA-006.3: erro inline e o job continua esperando a escolha."""
+    from geo_analyzer.infrastructure.http import resolver as resolver_module
+
+    monkeypatch.setattr(
+        resolver_module.SystemHostResolver, "resolve", lambda self, host: _resolved()
+    )
+    _mock_site()
+
+    await e2e.post("/analyze", data={"url": "https://site-teste.exemplo"})
+    assert await worker.process_next() is True
+    job_id = next(iter(jobs.jobs))
+
+    enviar = await e2e.post(f"/jobs/{job_id}/select-pages", data={})
+
+    assert enviar.status_code == 400
+    assert "selecione ao menos uma pagina" in enviar.text
+    assert jobs.jobs[job_id].awaiting_selection is True
+    assert await worker.process_next() is False
+    assert await pages.list_for_job(job_id) == []

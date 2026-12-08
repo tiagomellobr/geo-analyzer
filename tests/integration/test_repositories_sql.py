@@ -22,6 +22,7 @@ from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.infrastructure.db.engine import create_session_factory
 from geo_analyzer.infrastructure.db.models import (
     CriterionResultRow,
+    JobDiscoveredUrlRow,
     JobRow,
     JobSkippedUrlRow,
     PageRow,
@@ -45,6 +46,7 @@ async def session_factory(
             PageRow.__table__,
             CriterionResultRow.__table__,
             JobSkippedUrlRow.__table__,
+            JobDiscoveredUrlRow.__table__,
         ):
             await conn.run_sync(table.create, checkfirst=True)
 
@@ -354,3 +356,145 @@ async def test_excluir_job_leva_as_ignoradas_em_cascata(
             .all()
         )
     assert restantes == []
+
+
+# ------------------------------------------------------------ descobertas
+
+
+async def test_descobertas_round_trip_na_ordem(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-006.2: a ordem de descoberta volta do banco, nao a alfabetica.
+
+    `discovered_at` nao serviria: as URLs de um sitemap entram em um unico
+    INSERT e empatam no mesmo instante. Quem ordena e `position`.
+    """
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("dsc1"))
+    urls = [f"{SITE}z-ultima", f"{SITE}a-primeira", f"{SITE}m-meio"]
+
+    await jobs.add_discovered("dsc1", urls)
+
+    assert list(await jobs.list_discovered("dsc1")) == urls
+
+
+async def test_descoberta_ilimitada_persiste_quinhentas_urls(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-006.2: o limite vale para o que se analisa, nao para o que se descobre."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("dsc2"))
+    urls = [f"{SITE}p{n:03d}" for n in range(500)]
+
+    await jobs.add_discovered("dsc2", urls)
+
+    guardadas = await jobs.list_discovered("dsc2")
+    assert len(guardadas) == 500
+    assert list(guardadas) == urls
+
+
+async def test_descobertas_nao_duplicam_quando_o_job_e_reassumido(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-014.3: ON CONFLICT DO NOTHING em (job_id, url), ordem preservada."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("dsc3"))
+    await jobs.add_discovered("dsc3", [f"{SITE}b", f"{SITE}a"])
+
+    await jobs.add_discovered("dsc3", [f"{SITE}b", f"{SITE}a", f"{SITE}c"])
+
+    assert list(await jobs.list_discovered("dsc3")) == [f"{SITE}b", f"{SITE}a", f"{SITE}c"]
+
+
+async def test_descobertas_vazias_nao_tocam_o_banco(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("dsc4"))
+
+    await jobs.add_discovered("dsc4", [])
+
+    assert list(await jobs.list_discovered("dsc4")) == []
+
+
+async def test_excluir_job_leva_as_descobertas_em_cascata(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("dsc5"))
+    await jobs.add_discovered("dsc5", [f"{SITE}a"])
+
+    assert await jobs.delete("dsc5")
+
+    async with session_factory() as session:
+        restantes = (
+            (
+                await session.execute(
+                    select(JobDiscoveredUrlRow).where(JobDiscoveredUrlRow.job_id == "dsc5")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert restantes == []
+
+
+async def test_selecao_de_paginas_persiste_como_jsonb(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-006.3: `jobs.pages_list` volta como tupla, na ordem gravada."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("sel1", status=JobStatus.SELECTING))
+    escolhidas = [f"{SITE}z", f"{SITE}a"]
+
+    await jobs.save(
+        (await jobs.get("sel1") or _job("sel1")).with_selection(escolhidas, limit=100, now=AGORA)
+    )
+
+    guardado = await jobs.get("sel1")
+    assert guardado is not None
+    assert guardado.pages_list == tuple(escolhidas)
+    assert guardado.total_pages == 2
+    assert guardado.ready_for_analysis is True
+
+
+async def test_job_sem_selecao_volta_com_pages_list_none(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """NULL no banco e `None` na entidade — nao `()`, que diria "nenhuma pagina"."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("sel2", status=JobStatus.SELECTING))
+
+    guardado = await jobs.get("sel2")
+    assert guardado is not None
+    assert guardado.pages_list is None
+    assert guardado.awaiting_selection is True
+
+
+async def test_auto_select_persiste(session_factory: async_sessionmaker[AsyncSession]) -> None:
+    """CA-006.4: a rota grava a escolha; o worker, em outro processo, a le."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("sel3", auto_select=True))
+
+    guardado = await jobs.get("sel3")
+    assert guardado is not None
+    assert guardado.auto_select is True
+
+
+async def test_todo_status_do_dominio_cabe_na_coluna(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """T-006.2: `discovering`, `selecting` e `queued_domain_limit` no banco.
+
+    `jobs.status` e `varchar(32)`, nao um ENUM do PostgreSQL: nenhum status novo
+    exige DDL, mas um valor maior que 32 caracteres (ou um que o mapper nao
+    soubesse ler de volta) quebraria em producao e nao nos testes de dominio.
+    """
+    jobs = SqlJobRepository(session_factory)
+
+    for n, status in enumerate(JobStatus):
+        job_id = f"st{n}"
+        await jobs.add(_job(job_id, status=status))
+        guardado = await jobs.get(job_id)
+        assert guardado is not None, status
+        assert guardado.status is status

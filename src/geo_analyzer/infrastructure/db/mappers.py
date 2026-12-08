@@ -25,6 +25,8 @@ def job_to_entity(row: JobRow) -> Job:
         url=row.url,
         status=JobStatus(row.status),
         weight_profile=row.weight_profile,
+        auto_select=row.auto_select,
+        pages_list=tuple(row.pages_list) if row.pages_list is not None else None,
         total_pages=row.total_pages,
         processed_pages=row.processed_pages,
         attempts=row.attempts,
@@ -48,6 +50,8 @@ def apply_job_to_row(job: Job, row: JobRow) -> JobRow:
     row.url = job.url
     row.status = job.status.value
     row.weight_profile = job.weight_profile
+    row.auto_select = job.auto_select
+    row.pages_list = list(job.pages_list) if job.pages_list is not None else None
     row.total_pages = job.total_pages
     row.processed_pages = job.processed_pages
     row.attempts = job.attempts

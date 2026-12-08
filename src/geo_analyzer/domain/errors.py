@@ -33,3 +33,11 @@ class BlockedHost(UrlPolicyError):
 
 class UnknownWeightProfile(DomainError, ValueError):
     """Perfil de pesos inexistente."""
+
+
+class EmptySelection(DomainError):
+    """Selecao de paginas sem nenhuma URL (CA-006.3).
+
+    Um job sem pagina alguma nao e uma analise: ou a selecao chegou vazia, ou
+    nenhuma das URLs enviadas estava entre as descobertas.
+    """

@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% block title %}Selecionar páginas de {{ view.job.url }}{% endblock %}
+{% block content %}
+{#
+  CA-006.3: todas as URLs descobertas, com badge do limite, contador,
+  "Selecionar tudo" / "Desmarcar tudo" e busca por substring. As caixas além do
+  limite ficam desabilitadas no navegador; o back-end trunca de novo
+  (`Job.with_selection`), porque este formulário pode ser montado à mão.
+#}
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div class="min-w-0">
+      <h1 class="text-xl font-semibold">Selecionar páginas</h1>
+      <p class="mt-1 truncate text-sm text-slate-600">{{ view.job.url }}</p>
+    </div>
+    <span id="limit-badge"
+          class="shrink-0 rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 ring-1 ring-slate-300">
+      limite de {{ view.limit }} páginas por análise
+    </span>
+  </div>
+
+  <p class="mt-4 text-sm text-slate-600">
+    A descoberta encontrou <strong id="discovered-count">{{ view.discovered_count }}</strong>
+    URL(s){% if view.over_limit %}, mais do que o limite desta instalação{% endif %}.
+    Escolha quais analisar.
+  </p>
+
+  {% if view.job.warning_message %}
+  <p class="mt-4 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+    <span aria-hidden="true">⚠️</span>
+    <span><strong>Aviso:</strong> {{ view.job.warning_message }}</span>
+  </p>
+  {% endif %}
+
+  {% if view.error %}
+  <p id="selection-error" role="alert"
+     class="mt-4 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-900">
+    {{ view.error }}
+  </p>
+  {% endif %}
+
+  <form id="select-form" method="post" action="/jobs/{{ view.job.id }}/select-pages" class="mt-6">
+    <div class="flex flex-wrap items-center gap-3 border-b border-slate-200 pb-4">
+      <label class="flex-1 min-w-48">
+        <span class="sr-only">Buscar por trecho da URL</span>
+        <input id="search" type="search" autocomplete="off"
+               placeholder="Filtrar por trecho da URL (ex.: /blog)"
+               class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+      </label>
+      <button id="select-all" type="button"
+              class="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700">
+        Selecionar tudo
+      </button>
+      <button id="clear-all" type="button"
+              class="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700">
+        Desmarcar tudo
+      </button>
+      <p class="text-sm text-slate-600">
+        <strong><span id="selected-count">{{ view.selected_count }}</span>/{{ view.limit }}</strong>
+        selecionadas
+        <span id="visible-note" class="text-xs text-slate-500" hidden></span>
+      </p>
+    </div>
+
+    <ul id="url-list" class="mt-4 max-h-[28rem] divide-y divide-slate-100 overflow-y-auto">
+      {% for page in view.pages %}
+      <li data-url="{{ page.url | lower }}" class="py-2">
+        <label class="flex items-start gap-3 text-sm">
+          <input class="url-checkbox mt-0.5" type="checkbox" name="urls" value="{{ page.url }}"
+                 {% if page.checked %}checked{% endif %}>
+          <span class="min-w-0 break-all">{{ page.url }}</span>
+        </label>
+      </li>
+      {% endfor %}
+    </ul>
+
+    <div class="mt-6 flex flex-wrap items-center gap-3 border-t border-slate-200 pt-4">
+      <button type="submit" class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white">
+        Analisar selecionadas
+      </button>
+      <a class="text-sm underline" href="/">Cancelar e voltar</a>
+    </div>
+  </form>
+</section>
+
+<script>
+  // Limite do job: o mesmo MAX_PAGES_PER_JOB que o back-end aplica de novo.
+  const limite = {{ view.limit }};
+  const caixas = Array.from(document.querySelectorAll(".url-checkbox"));
+  const itens = Array.from(document.querySelectorAll("#url-list li"));
+  const contador = document.getElementById("selected-count");
+  const aviso = document.getElementById("visible-note");
+  const busca = document.getElementById("search");
+
+  const marcadas = () => caixas.filter((caixa) => caixa.checked);
+  const visiveis = () => itens.filter((item) => !item.hidden);
+
+  function atualizar() {
+    const total = marcadas().length;
+    contador.textContent = total;
+    // Atingido o limite, as caixas ainda vazias saem de jogo: desmarcar uma
+    // libera a vaga. A caixa já marcada nunca é desabilitada, senão não haveria
+    // como trocar a escolha.
+    for (const caixa of caixas) {
+      caixa.disabled = !caixa.checked && total >= limite;
+    }
+    const ocultas = itens.length - visiveis().length;
+    aviso.hidden = ocultas === 0;
+    aviso.textContent = ocultas ? `· ${ocultas} oculta(s) pelo filtro` : "";
+  }
+
+  for (const caixa of caixas) {
+    caixa.addEventListener("change", atualizar);
+  }
+
+  document.getElementById("select-all").addEventListener("click", () => {
+    // Marca na ordem da lista até o limite, só entre as visíveis: com mais URLs
+    // que o limite, "tudo" é o máximo que cabe.
+    let total = marcadas().length;
+    for (const item of visiveis()) {
+      const caixa = item.querySelector(".url-checkbox");
+      if (!caixa.checked && total < limite) {
+        caixa.checked = true;
+        total += 1;
+      }
+    }
+    atualizar();
+  });
+
+  document.getElementById("clear-all").addEventListener("click", () => {
+    for (const item of visiveis()) {
+      item.querySelector(".url-checkbox").checked = false;
+    }
+    atualizar();
+  });
+
+  busca.addEventListener("input", () => {
+    const termo = busca.value.trim().toLowerCase();
+    for (const item of itens) {
+      item.hidden = termo !== "" && !item.dataset.url.includes(termo);
+    }
+    atualizar();
+  });
+
+  atualizar();
+</script>
+{% endblock %}

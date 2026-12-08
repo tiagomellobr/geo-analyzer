@@ -2,8 +2,9 @@
 
 Analisador de conteúdo para **Generative Engine Optimization (GEO)**, baseado no paper
 [_GEO: Generative Engine Optimization_](https://arxiv.org/abs/2311.09735) (Aggarwal et al., KDD '24).
-Você informa um site; o app descobre as páginas pelo sitemap, baixa cada uma, avalia os critérios
-do estudo e mostra um GEO Score por página, com exportação em CSV, JSON e PDF.
+Você informa um site; o app descobre as páginas pelo sitemap, você escolhe quais analisar, e ele
+baixa cada uma, avalia os critérios do estudo e mostra um GEO Score por página, com exportação em
+CSV, JSON e PDF.
 
 Aplicação **self-hosted e single-user**: roda na sua máquina ou no seu servidor.
 Sem login, sem contas, sem planos — você instala e roda tudo.
@@ -13,6 +14,7 @@ Sem login, sem contas, sem planos — você instala e roda tudo.
 
 **Sumário:** [Pré-requisitos](#pré-requisitos) · [Instalação com Docker](#instalação-com-docker) ·
 [Instalação nativa](#instalação-nativa) · [Configuração](#configuração) ·
+[Escolhendo as páginas](#escolhendo-as-páginas) ·
 [Rodando em um servidor](#rodando-em-um-servidor) · [Expondo em um servidor](#expondo-em-um-servidor) ·
 [Usando pela linha de comando](#usando-pela-linha-de-comando-curl) · [Health check](#health-check) ·
 [Backup e restauração](#backup-e-restauração) · [Atualizando](#atualizando) ·
@@ -140,7 +142,7 @@ deve querer mexer:
 | `DATABASE_URL` | — (obrigatória) | Conexão com o PostgreSQL |
 | `OPENROUTER_API_KEY` | vazia | Liga a análise por IA. Vazia = modo heurístico |
 | `OPENROUTER_MODEL` | `google/gemini-2.0-flash-001` | Modelo usado. Conferido na subida; se não existir para a sua chave, a IA é desligada com aviso |
-| `MAX_PAGES_PER_JOB` | `100` | Páginas analisadas por site |
+| `MAX_PAGES_PER_JOB` | `100` | Páginas **analisadas** por job; a descoberta não tem limite ([escolhendo as páginas](#escolhendo-as-páginas)) |
 | `WEIGHT_PROFILE` | `geral` | Perfil de pesos padrão do score |
 | `RUN_EMBEDDED_WORKER` | `true` | `true`: o servidor web também processa análises. `false`: rode `make worker` |
 | `WORKER_CONCURRENCY` | `2` | Análises simultâneas por processo worker |
@@ -281,6 +283,37 @@ dado de análise nenhum.
 
 ---
 
+## Escolhendo as páginas
+
+A descoberta e a análise são etapas separadas. Depois de ler o sitemap, o app **para** e mostra
+todas as URLs que encontrou para você marcar quais analisar:
+
+```
+na fila → descobrindo → selecionando → baixando → analisando → pronto
+                              ↑
+                     você escolhe aqui
+```
+
+A descoberta não tem limite: se o sitemap tem 5.000 URLs, as 5.000 são listadas. O limite é de
+**análise** — `MAX_PAGES_PER_JOB` (default: 100). Na tela de seleção:
+
+- um badge mostra o limite e um contador, quantas você já marcou;
+- cabendo tudo no limite, tudo vem marcado e um clique basta; passando dele, nada vem marcado e a
+  escolha é sua;
+- atingido o limite, as caixas ainda vazias ficam desabilitadas — desmarcar uma libera a vaga;
+- o campo de busca filtra por trecho da URL (ex.: `/blog`), e "Selecionar tudo" marca o que cabe
+  entre as URLs visíveis.
+
+Marcando **"Analisar automaticamente, sem escolher as páginas"** no formulário inicial, o app pula
+essa tela e analisa as primeiras `MAX_PAGES_PER_JOB` URLs na ordem de descoberta. É o modo para
+scripts e para quando você só quer um retrato rápido do site.
+
+A análise só começa depois do envio da seleção, então um job pode ficar em `selecting`
+indefinidamente — ele aparece na lista da página inicial como "aguardando seleção de páginas",
+com link para a tela de escolha.
+
+---
+
 ## Usando pela linha de comando (curl)
 
 A API REST `/api/v1` chega na Fase 13. Até lá, as mesmas rotas da interface servem para scripts:
@@ -288,16 +321,44 @@ A API REST `/api/v1` chega na Fase 13. Até lá, as mesmas rotas da interface se
 ```bash
 APP=http://127.0.0.1:8000
 
-# cria uma análise; a resposta é um redirect para /jobs/<id>/progress
+# cria uma análise já em modo automático (sem a tela de seleção);
+# a resposta é um redirect para /jobs/<id>/progress
 JOB=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST \
         --data-urlencode 'url=https://exemplo.com' \
         --data-urlencode 'weight_profile=geral' \
+        --data-urlencode 'auto_select=true' \
         "$APP/analyze" | cut -d/ -f5)
 echo "$JOB"
 
 # acompanha o progresso (Server-Sent Events); o stream fecha quando a análise termina
 curl -N "$APP/jobs/$JOB/status"
+```
 
+Para escolher as páginas por script, **omita** `auto_select`. O job para em `selecting` e o
+stream do progresso fecha com um evento `redirect`:
+
+```bash
+JOB=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST \
+        --data-urlencode 'url=https://exemplo.com' "$APP/analyze" | cut -d/ -f5)
+
+# as URLs descobertas, em HTML (uma por checkbox) — o stream fecha em `event: redirect`
+curl -N "$APP/jobs/$JOB/status"
+curl -s "$APP/jobs/$JOB/select-pages" | grep -o 'value="http[^"]*"'
+
+# envia a seleção: um `urls=` por página. Fora do limite, o servidor trunca;
+# URL que não foi descoberta é descartada; seleção vazia devolve 400
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+     --data-urlencode 'urls=https://exemplo.com/a' \
+     --data-urlencode 'urls=https://exemplo.com/b' \
+     "$APP/jobs/$JOB/select-pages"
+
+# daqui em diante é igual: o worker baixa e avalia só o que foi escolhido
+curl -N "$APP/jobs/$JOB/status"
+```
+
+Pronta a análise, o resultado sai nos três formatos:
+
+```bash
 # baixa o resultado
 curl -o resultado.json "$APP/jobs/$JOB/export?format=json"
 curl -o resultado.csv  "$APP/jobs/$JOB/export?format=csv"
@@ -367,8 +428,10 @@ container `app`, que migra sozinho).
 **Recomeçar do zero:** `make reset-db` apaga **todos** os dados e recria as tabelas. Ele mostra o
 banco que vai apagar e só continua se você digitar `apagar`.
 
-**Limpeza:** `make cleanup` remove agora o cache de IA mais velho que `LLM_CACHE_TTL_DAYS` e os PDFs
-expirados do cache. Não toca em análises, páginas nem resultados.
+**Limpeza:** `make cleanup` remove o cache de IA mais velho que `LLM_CACHE_TTL_DAYS`, os PDFs
+expirados do cache e as URLs descobertas de análises **já terminadas** há mais de
+`DISCOVERED_URLS_TTL_DAYS` (a lista de páginas que você escolheu fica). Não toca em análises,
+páginas nem resultados.
 
 ---
 
@@ -410,6 +473,13 @@ Testes de domínio e de caso de uso não tocam rede nem banco. Os que precisam d
 marca `@pytest.mark.db`, usam o banco `geo_analyzer_test` (crie com
 `docker compose exec postgres createdb -U geo geo_analyzer_test`, ou aponte `TEST_DATABASE_URL`)
 e são pulados quando o banco não está no ar.
+
+O único JavaScript do projeto — o da tela de seleção de páginas — é **executado** pelos testes, não
+só inspecionado: `tests/integration/test_select_pages_js.py` pede a tela ao app, recorta dela o
+`<script>` e a lista de URLs e entrega os dois a `tests/js/select_pages_driver.mjs`, que monta um
+DOM mínimo em `node` e devolve o estado após cada interação. O script testado é sempre o de
+produção, com o `const limite` que o Jinja2 escreveu. Não há npm nem jsdom; sem `node` no PATH
+esses testes são pulados.
 
 ## Licença
 

@@ -17,3 +17,7 @@ class JobNotFound(ApplicationError):
 
 class JobAlreadyFinished(ApplicationError):
     """Job em estado terminal: nao ha o que executar."""
+
+
+class JobNotAwaitingSelection(ApplicationError):
+    """Job que nao espera selecao de paginas: ja seguiu, foi cancelado ou terminou."""
