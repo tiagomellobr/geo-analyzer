@@ -327,7 +327,7 @@ Sites reais respondem com rate limit, erros transitórios e sitemaps malformados
 
 **CA-004.2 — Exportação PDF nativa**
 - `GET /jobs/{job_id}/export?format=pdf[&detail=true]` → download do PDF (`geo-analyzer-{job_id}.pdf`, ou `geo-analyzer-{job_id}-detalhado.pdf` com `detail=true`); job inexistente → 404
-- Estrutura: capa (URL, data da análise em UTC, GEO Score médio, badge, contadores, aviso/falha do job) + tabela de páginas (score decrescente, falhas de download no fim) + uma seção por página quando `?detail=true` (score, card de resumo da IA quando houver, critérios agrupados como no detalhe da UI). Uma seção pode ocupar mais de uma folha
+- Estrutura: capa (URL, data da análise em UTC, GEO Score médio, badge, contadores, aviso/falha do job) + a seção de metodologia quando `?detail=true` (CA-004.3) + tabela de páginas (score decrescente, falhas de download no fim) + uma seção por página quando `?detail=true` (score, card de resumo da IA quando houver, critérios agrupados como no detalhe da UI). Uma seção pode ocupar mais de uma folha
 - Rótulo de proxy (CA-001.5b) na capa, ao fim da tabela e no rodapé de toda folha
 - Gerado com **ReportLab** (sem browser, Chrome ou Puppeteer)
 - Fonte com suporte a acentuação registrada explicitamente: DejaVu Sans (regular e negrito) embutida no pacote, com a licença ao lado. É a **única** fonte do PDF: nenhuma fonte padrão (Helvetica etc.) é referenciada, nem nas células de tabela
@@ -338,8 +338,16 @@ Sites reais respondem com rate limit, erros transitórios e sitemaps malformados
 - Geração e acesso ao disco executados em thread separada (`asyncio.to_thread`) para não bloquear o event loop
 - Dashboard: botões "Exportar PDF" e "PDF detalhado" ao lado de CSV/JSON
 
+**CA-004.3 — Metodologia no PDF detalhado**
+- O PDF detalhado (`?detail=true`) abre com a seção **"Como funciona a análise"**, logo depois da capa e **antes** da tabela de páginas: quem lê o detalhe lê a metodologia antes dos números. O PDF curto não a traz
+- Conteúdo, equivalente às §4 e §5 do `plan.md` e à página "Sobre o GEO Score" da UI: o que o estudo mediu (9 estratégias, uma fonte entre as 5 primeiras do Google, PAWC com a referência de 19,5 sem otimização); tabela dos 8 critérios pontuáveis com Δ PAWC e peso; a fórmula do peso (`Δ ÷ 182,1`, soma 1,00) com a ressalva de que a agregação em um número único é construção do produto; as ressalvas que o paper faz sobre `authoritative_tone` e `unique_words`; o anti-padrão de keyword stuffing com a fórmula da penalidade; os 4 critérios de SEO clássico fora do score e por quê; as faixas de badge; e o que o score **não** é
+- Os pesos exibidos são os **do perfil do job** (CA-001.5c), não os pesos base: com perfil diferente de `geral`, os critérios reforçados são marcados e o texto explica a renormalização
+- Nenhum percentual é reescrito na seção: rótulos, deltas, pesos, soma dos deltas, baseline do PAWC e fator da penalidade vêm do catálogo de critérios e do módulo de score (premissa global 9)
+- Cada subseção é mantida junto do seu título (`KeepTogether`): nenhum título fica órfão no pé da folha
+
 #### Restrições Técnicas
 - Dependências: `reportlab`; fonte TTF versionada em `src/geo_analyzer/infrastructure/pdf/fonts/`. Só para desenvolvimento: `pypdf` (os testes leem o PDF de volta para conferir texto, acentos e número de folhas) e `types-reportlab` (mypy strict)
+- A metodologia também chega ao gerador pelo DTO (`ReportMethodology`, montado por `build_methodology` em `application/queries/report.py`): o módulo do PDF não importa o catálogo nem o cálculo de score
 - A montagem do PDF recebe um DTO já pronto da camada de aplicação (`JobReport`, em `application/queries/report.py`) e não consulta banco
 - A migração `0003_llm_summary` encadeia depois de `0015_skipped_urls` (head da Fase 3): o número é o reservado, a ordem é a da cadeia
 

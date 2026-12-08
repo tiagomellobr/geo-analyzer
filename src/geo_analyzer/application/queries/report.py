@@ -15,11 +15,15 @@ from datetime import datetime
 
 from geo_analyzer.domain.criteria.catalog import (
     CATALOG,
+    PAPER_BASELINE_PAWC,
+    PAPER_DELTA_SUM,
     antipattern_names,
+    default_paper_note,
     informative_names,
     scored_names,
 )
-from geo_analyzer.domain.criteria.score import PROXY_LABEL
+from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, PROFILE_BOOSTS, weights_for
+from geo_analyzer.domain.criteria.score import PROXY_LABEL, STUFFING_PENALTY_FACTOR
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job
 from geo_analyzer.domain.entities.page import Badge, Page
@@ -33,6 +37,91 @@ CRITERION_GROUPS: tuple[tuple[str, tuple[CriterionName, ...]], ...] = (
     ("SEO clássico (fora do GEO Score)", informative_names()),
 )
 """Mesmos grupos e titulos do detalhe da pagina na UI."""
+
+
+@dataclass(frozen=True, slots=True)
+class MethodologyCriterion:
+    """Uma linha da tabela de metodologia: procedencia e peso de um criterio."""
+
+    label: str
+    paper_delta: float | None
+    """Delta de PAWC medido na Tabela 1; `None` nas heuristicas fora do estudo."""
+
+    weight: float
+    """Peso efetivo no job (o do perfil usado), nao o peso base."""
+
+    boosted: bool
+    """O perfil do job reforcou este criterio."""
+
+    note: str
+    """Ressalva do paper sobre o criterio; vazio quando so ha o delta da Tabela 1."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReportMethodology:
+    """Como a analise funciona, com todos os numeros vindos do catalogo.
+
+    O PDF detalhado abre com isto (CA-004.3): sem a procedencia dos pesos, o
+    leitor nao distingue o que o estudo mediu do que o produto construiu.
+    Nenhum percentual e reescrito aqui — premissa global 9 das specs.
+    """
+
+    scored: tuple[MethodologyCriterion, ...]
+    antipattern: tuple[MethodologyCriterion, ...]
+    informative: tuple[MethodologyCriterion, ...]
+    profile: str
+    profile_is_default: bool
+    paper_delta_sum: float = PAPER_DELTA_SUM
+    paper_baseline_pawc: float = PAPER_BASELINE_PAWC
+    stuffing_penalty_factor: float = STUFFING_PENALTY_FACTOR
+    proxy_label: str = PROXY_LABEL
+
+    @property
+    def method_count(self) -> int:
+        """Quantas estrategias do paper o produto reproduz (8 + o anti-padrao)."""
+        return len(self.scored) + len(self.antipattern)
+
+
+def build_methodology(profile: str) -> ReportMethodology:
+    """Monta a secao de metodologia com os pesos realmente usados no job."""
+    weights = weights_for(profile)
+    boosts = PROFILE_BOOSTS[profile]
+    return ReportMethodology(
+        scored=tuple(
+            MethodologyCriterion(
+                label=CATALOG[name].label,
+                paper_delta=CATALOG[name].paper_delta,
+                weight=weights[name],
+                boosted=name in boosts,
+                note=_caveat(name),
+            )
+            for name in scored_names()
+        ),
+        antipattern=tuple(_static_criterion(name) for name in antipattern_names()),
+        informative=tuple(_static_criterion(name) for name in informative_names()),
+        profile=profile,
+        profile_is_default=profile == DEFAULT_PROFILE,
+    )
+
+
+def _caveat(name: CriterionName) -> str:
+    """So a ressalva: a nota generica de Tabela 1 ja esta na coluna de delta."""
+    spec = CATALOG[name]
+    if spec.paper_delta is not None and spec.paper_note == default_paper_note(spec.paper_delta):
+        return ""
+    return spec.paper_note
+
+
+def _static_criterion(name: CriterionName) -> MethodologyCriterion:
+    """Criterio sem peso: o anti-padrao e as heuristicas informativas."""
+    spec = CATALOG[name]
+    return MethodologyCriterion(
+        label=spec.label,
+        paper_delta=spec.paper_delta,
+        weight=0.0,
+        boosted=False,
+        note=_caveat(name),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +173,9 @@ class JobReport:
     detail: bool
     """Com `?detail=true`, uma secao por pagina depois da tabela."""
 
+    methodology: ReportMethodology
+    """Explicacao da analise; o PDF so a desenha quando `detail` e verdadeiro."""
+
     proxy_label: str = PROXY_LABEL
 
 
@@ -124,6 +216,7 @@ def build_report(
             _report_page(page, results.get(page.id, {}) if detail else {}) for page in ordered
         ),
         detail=detail,
+        methodology=build_methodology(job.weight_profile),
     )
 
 

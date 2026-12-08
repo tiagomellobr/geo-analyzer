@@ -6,8 +6,12 @@ Estrutura:
 
 1. **Capa** — URL do site, data da analise, GEO Score medio com badge,
    contadores e o rotulo de proxy (CA-001.5b: nenhum export sai sem ele);
-2. **Tabela de paginas** — uma linha por pagina, score decrescente, falhas no fim;
-3. **Uma secao por pagina** (so com `?detail=true`) — score, resumo da IA
+2. **Como funciona a analise** (so com `?detail=true`) — o que o estudo mediu,
+   de onde sai cada peso, a penalidade do anti-padrao e o que o score nao e
+   (CA-004.3). Vem logo depois da capa: quem le o detalhe le a metodologia
+   antes dos numeros;
+3. **Tabela de paginas** — uma linha por pagina, score decrescente, falhas no fim;
+4. **Uma secao por pagina** (so com `?detail=true`) — score, resumo da IA
    (CA-004.1) e os criterios agrupados como no detalhe da UI.
 
 A fonte DejaVu Sans vai embutida no pacote (`fonts/`) e e registrada
@@ -21,6 +25,7 @@ Este modulo recebe o `JobReport` pronto e nao consulta nada. A funcao
 from __future__ import annotations
 
 import io
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -46,7 +51,12 @@ from reportlab.platypus import (
 )
 from reportlab.platypus.flowables import Flowable
 
-from geo_analyzer.application.queries.report import JobReport, ReportPage
+from geo_analyzer.application.queries.report import (
+    JobReport,
+    MethodologyCriterion,
+    ReportMethodology,
+    ReportPage,
+)
 from geo_analyzer.domain.entities.page import Badge
 
 FONTS_DIR: Final = Path(__file__).parent / "fonts"
@@ -104,7 +114,11 @@ def render_job_report(report: JobReport) -> bytes:
         initialFontName=FONT,
     )
 
-    story: list[Flowable] = [*_cover(report, styles), PageBreak(), *_pages_table(report, styles)]
+    story: list[Flowable] = [*_cover(report, styles), PageBreak()]
+    if report.detail:
+        story.extend(_methodology(report.methodology, styles))
+        story.append(PageBreak())
+    story.extend(_pages_table(report, styles))
     if report.detail:
         for page in report.pages:
             story.append(PageBreak())
@@ -196,6 +210,210 @@ def _facts_table(report: JobReport, styles: dict[str, ParagraphStyle]) -> Table:
         )
     )
     return table
+
+
+def _methodology(about: ReportMethodology, styles: dict[str, ParagraphStyle]) -> list[Flowable]:
+    """Secao "Como funciona a analise" (CA-004.3), com os numeros do catalogo.
+
+    Replica no PDF o que a pagina "Sobre o GEO Score" explica na UI: o que o
+    estudo mediu, de onde sai cada peso, por que o anti-padrao penaliza e por
+    que quatro criterios ficam fora do score.
+    """
+    flow: list[Flowable] = [
+        Paragraph("Como funciona a análise", styles["h1"]),
+        Spacer(1, 3 * mm),
+        Paragraph(
+            "Esta análise aplica os métodos do estudo <i>GEO: Generative Engine "
+            "Optimization</i> (Aggarwal et al., KDD '24). O paper testou "
+            f"{about.method_count} estratégias de otimização de conteúdo: cada uma foi "
+            "aplicada por um LLM a uma única fonte entre as cinco primeiras do Google "
+            "para uma consulta, e o ganho foi medido pelo quanto aquela fonte passou a "
+            "ser citada na resposta de um motor generativo.",
+            styles["body"],
+        ),
+        Spacer(1, 2.5 * mm),
+        Paragraph(
+            "A métrica do estudo é o <b>Position-Adjusted Word Count (PAWC)</b>: quanto "
+            "do texto da fonte aparece na resposta gerada, com peso maior para o que "
+            "aparece mais no início. A fonte sem otimização marca "
+            f"{_num(about.paper_baseline_pawc)}; a coluna <b>Δ PAWC</b> abaixo é o ganho "
+            "de cada método sobre essa referência.",
+            styles["body"],
+        ),
+        Spacer(1, 5 * mm),
+    ]
+    flow += _block(
+        f"Os {len(about.scored)} critérios que compõem o GEO Score",
+        styles,
+        _methodology_table(about, styles),
+        Spacer(1, 2 * mm),
+        Paragraph(
+            "Peso de cada critério = Δ PAWC do método ÷ "
+            f"{_num(about.paper_delta_sum)} (soma dos ganhos positivos da Tabela 1), "
+            "renormalizado para somar 1,00. Os pesos saem do estudo; a agregação em um "
+            "número único de 0 a 100 é construção deste produto, não do paper. "
+            + _profile_sentence(about),
+            styles["small"],
+        ),
+    )
+    flow += _caveats(about, styles)
+    flow += _block(
+        "Anti-padrão: o que piora a visibilidade",
+        styles,
+        *(
+            # A nota do catalogo ja traz o delta medido: repetir aqui diria o
+            # mesmo numero duas vezes na mesma frase.
+            Paragraph(
+                f"<b>{_text(criterion.label)}</b> — {_text(criterion.note)} Nunca aparece "
+                "como recomendação: quando detectado, desconta do score.",
+                styles["body"],
+            )
+            for criterion in about.antipattern
+        ),
+        Spacer(1, 2 * mm),
+        Paragraph(
+            "GEO Score = soma ponderada × (1 − "
+            f"{_num(about.stuffing_penalty_factor, 2)} × severidade do stuffing), com "
+            "severidade entre 0 e 1: desconto máximo de "
+            f"{_num(about.stuffing_penalty_factor * 100)}% do score.",
+            styles["small"],
+        ),
+    )
+    flow += _block(
+        "SEO clássico: fora do GEO Score",
+        styles,
+        Paragraph(
+            f"{_join(criterion.label for criterion in about.informative)} são heurísticas "
+            "de SEO tradicional que o estudo <b>não avaliou</b>. Aparecem no relatório como "
+            "diagnóstico informativo e nunca somam ao score: a única técnica de SEO clássico "
+            "que o paper testou — keyword stuffing — foi justamente a que reduziu a "
+            "visibilidade, então incluir as outras no score seria apresentar palpite como "
+            "resultado medido.",
+            styles["body"],
+        ),
+    )
+    flow += _block(
+        "Como ler os números",
+        styles,
+        Paragraph(
+            f"Cada página recebe um GEO Score de 0 a 100: {_band(Badge.GREEN, '80 a 100')} · "
+            f"{_band(Badge.YELLOW, '50 a 79')} · {_band(Badge.RED, '0 a 49')}. A capa traz a "
+            "média das páginas analisadas; páginas que não baixaram não entram na média.",
+            styles["body"],
+        ),
+    )
+    flow += _block(
+        "O que este score não é",
+        styles,
+        Paragraph(
+            f"O GEO Score é um <b>{_text(about.proxy_label)}</b>: ele mede o quanto o "
+            "conteúdo da página aplica os métodos que o estudo mediu como eficazes. Medir "
+            "PAWC exigiria executar consultas em um motor generativo e inspecionar as "
+            "respostas, o que esta análise não faz. Score alto não garante citação por "
+            "nenhum motor generativo.",
+            styles["body"],
+        ),
+    )
+    return flow
+
+
+def _block(heading: str, styles: dict[str, ParagraphStyle], *content: Flowable) -> list[Flowable]:
+    """Subsecao da metodologia: o titulo nunca fica orfao no pe da folha."""
+    return [KeepTogether([Paragraph(heading, styles["h2"]), *content]), Spacer(1, 5 * mm)]
+
+
+def _methodology_table(about: ReportMethodology, styles: dict[str, ParagraphStyle]) -> Table:
+    header = [Paragraph(h, styles["cell_head"]) for h in ("Critério", "Δ PAWC", "Peso no score")]
+    body = [
+        [
+            Paragraph(_criterion_cell(criterion), styles["cell"]),
+            Paragraph(_delta(criterion.paper_delta), styles["cell_num"]),
+            Paragraph(f"{_num(criterion.weight * 100)}%", styles["cell_num"]),
+        ]
+        for criterion in about.scored
+    ]
+    width = A4[0] - 2 * MARGIN
+    table = Table([header, *body], colWidths=[width - 60 * mm, 28 * mm, 32 * mm], repeatRows=1)
+    table.setStyle(
+        TableStyle(
+            [
+                # sem isto, a Table seleciona Helvetica na celula (nao embutida)
+                ("FONTNAME", (0, 0), (-1, -1), FONT),
+                ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG),
+                ("LINEBELOW", (0, 0), (-1, -1), 0.25, BORDER),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    return table
+
+
+def _criterion_cell(criterion: MethodologyCriterion) -> str:
+    label = _text(criterion.label)
+    if criterion.note:
+        label += " <font color='#b45309'>⚠</font>"
+    if criterion.boosted:
+        label += "<br/><font size='7' color='#64748b'>reforçado pelo perfil de peso</font>"
+    return label
+
+
+def _caveats(about: ReportMethodology, styles: dict[str, ParagraphStyle]) -> list[Flowable]:
+    """As ressalvas que o proprio paper faz sobre alguns metodos."""
+    flagged = [criterion for criterion in about.scored if criterion.note]
+    if not flagged:
+        return []
+    flow: list[Flowable] = [
+        Spacer(1, 3 * mm),
+        Paragraph("⚠ Ressalvas do próprio estudo", styles["h2"]),
+    ]
+    flow += [
+        Paragraph(f"<b>{_text(criterion.label)}</b> — {_text(criterion.note)}", styles["detail"])
+        for criterion in flagged
+    ]
+    return flow
+
+
+def _profile_sentence(about: ReportMethodology) -> str:
+    if about.profile_is_default:
+        return (
+            f"Perfil de peso deste relatório: <b>{_text(about.profile)}</b> "
+            "(pesos puros do PAWC, sem reforço)."
+        )
+    return (
+        f"Perfil de peso deste relatório: <b>{_text(about.profile)}</b> — os critérios "
+        "marcados acima foram reforçados antes de os pesos serem renormalizados, porque a "
+        "seção 5.1 do estudo mostra que o método mais eficaz varia com o tipo de conteúdo."
+    )
+
+
+def _band(badge: Badge, interval: str) -> str:
+    color = BADGE_COLORS[badge].hexval().replace("0x", "#")
+    return f"<font color='{color}'>● <b>{BADGE_LABELS[badge]}</b> {interval}</font>"
+
+
+def _join(labels: Iterable[str]) -> str:
+    """Lista em portugues: "a, b, c e d"."""
+    items = [_text(label) for label in labels]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return f"{', '.join(items[:-1])} e {items[-1]}"
+
+
+def _num(value: float, places: int = 1) -> str:
+    """Numero com virgula decimal e sem zero final inutil (23,0% -> 23%)."""
+    text = f"{value:.{places}f}".rstrip("0").rstrip(".")
+    return (text or "0").replace(".", ",")
+
+
+def _delta(value: float | None) -> str:
+    """Ganho de PAWC com sinal explicito e sinal de menos tipografico."""
+    if value is None:
+        return "—"
+    return f"{'+' if value > 0 else '−'}{_num(abs(value))}%"
 
 
 def _pages_table(report: JobReport, styles: dict[str, ParagraphStyle]) -> list[Flowable]:

@@ -403,6 +403,12 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - Botões "Exportar PDF" e "PDF detalhado" no dashboard ao lado de CSV/JSON
   - _Critério:_ segunda requisição em menos de 10 min não regenera o arquivo (verificado por mtime)
 
+- [x] **T-004.6** Abrir o PDF detalhado com a metodologia da análise
+  - `ReportMethodology` + `build_methodology(profile)` no DTO (`application/queries/report.py`): rótulos, Δ PAWC, pesos **do perfil do job**, ressalvas, soma dos deltas, baseline do PAWC e fator da penalidade, todos lidos do catálogo e do módulo de score — nada reescrito (premissa global 9)
+  - `catalog.default_paper_note(delta)` extraída para distinguir o critério com ressalva própria (`authoritative_tone`, `unique_words`) daquele que só tem o delta da Tabela 1; `PAPER_BASELINE_PAWC = 19.5` passou a ser constante do catálogo
+  - `_methodology` em `infrastructure/pdf/report.py`: seção "Como funciona a análise" depois da capa e antes da tabela, só com `?detail=true`; subseções em `KeepTogether` para o título não ficar órfão; `PageBreak` antes da tabela de páginas
+  - _Critério:_ CA-004.3 — a folha 2 do PDF detalhado traz a metodologia (lida de volta com `pypdf`, espaços normalizados porque o PDF quebra as frases em linhas); o PDF curto não a traz; com perfil `factual` os critérios reforçados aparecem marcados
+
 > **Fase 4 concluída** — verificada em 2026-12-07: 503 testes passando (451 → 503), `ruff` e
 > `mypy --strict` limpos em 77 arquivos, `alembic check` sem drift, head único `0003_llm_summary`
 > (upgrade → downgrade → upgrade testado no banco de desenvolvimento). O round-trip de
@@ -1078,7 +1084,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | T-001.1 – T-001.18 (inclui 4b, 4c, 5b, 5c) | SPEC-001 | 1 | CA-001.1 – CA-001.10, CA-001.5b, CA-001.5c |
 | T-002.1 – T-002.6 | SPEC-002 | 2 | CA-002.1 – CA-002.7 |
 | T-003.1 – T-003.4 | SPEC-003 | 3 | CA-003.1 – CA-003.4 |
-| T-004.1 – T-004.5 | SPEC-004 | 4 | CA-004.1 – CA-004.2 |
+| T-004.1 – T-004.6 | SPEC-004 | 4 | CA-004.1 – CA-004.3 |
 | T-005.1 – T-005.8 | SPEC-005 | 5 | CA-005.1 – CA-005.9 |
 | T-006.1 – T-006.7 | SPEC-006 | 6 | CA-006.1 – CA-006.5 |
 | T-007.1 – T-007.6 | SPEC-007 | 7 | CA-007.1 – CA-007.4 |

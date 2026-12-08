@@ -371,7 +371,8 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-003](specs.md#spec-003--resiliência-de-crawling-e-ux-de-erros)
 
 ### Fase 4 — Resumos de IA e Exportação PDF
-**Status:** `concluída` ✔ — resumo de 3–5 frases por página gravado em `pages.llm_summary` (card no detalhe, campo no JSON, coluna no CSV) e PDF nativo via ReportLab com capa, tabela e seção por página (`?detail=true`), DejaVu embutida e cache de 10 min em `PDF_CACHE_DIR`. Verificada contra a API real e de ponta a ponta pela rota `POST /analyze`
+**Status:** `concluída` ✔ — resumo de 3–5 frases por página gravado em `pages.llm_summary` (card no detalhe, campo no JSON, coluna no CSV) e PDF nativo via ReportLab com capa, seção de metodologia no detalhado, tabela e seção por página (`?detail=true`), DejaVu embutida e cache de 10 min em `PDF_CACHE_DIR`. Verificada contra a API real e de ponta a ponta pela rota `POST /analyze`
+**Nota de metodologia:** o PDF detalhado abre com "Como funciona a análise" (CA-004.3), a §4 e a §5 deste plano resumidas para o leitor do relatório. Todos os números dela saem do catálogo de critérios e do módulo de score, pelo DTO: mudar um peso ou um delta aqui muda o texto do PDF, nunca o contrário
 **Nota de schema:** `0003_llm_summary` leva o número reservado mas encadeia depois de `0015_skipped_urls`, o head da Fase 3. A ordem real de aplicação é `0002` → `0001` → `0015` → `0003`; as próximas reservadas apontam para o head da vez
 **Nota de cache:** só job terminal entra no cache de PDF, e excluir o job remove os PDFs dele (`PdfCache.invalidate`). Qualquer operação que venha a alterar um job já concluído usa o mesmo `invalidate`
 **Objetivo:** resumo por página gerado pelo LLM e PDF nativo via ReportLab.

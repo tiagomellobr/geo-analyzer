@@ -19,6 +19,9 @@ from geo_analyzer.domain.entities.criterion import CriterionKind, CriterionName
 PAPER_DELTA_SUM = 182.1
 """Soma dos deltas positivos de PAWC: 42,6 + 32,8 + 28,7 + 27,7 + 18,5 + 13,8 + 11,8 + 6,2."""
 
+PAPER_BASELINE_PAWC = 19.5
+"""PAWC da fonte sem otimizacao na Tabela 1 do paper: a referencia de todos os deltas."""
+
 NOT_EVALUATED = "Heuristica de SEO classico: nao avaliada pelo estudo GEO."
 
 
@@ -36,6 +39,16 @@ class CriterionSpec:
     """Esforco estimado de implementacao pelo usuario: baixo, medio ou alto (CA-008.1)."""
 
 
+def default_paper_note(delta: float) -> str:
+    """Procedencia de um criterio sem ressalva: so o delta da Tabela 1.
+
+    Comparar o `paper_note` com isto diz se o criterio tem ressalva propria
+    (significancia contestada, classificacao de nao-performante), sem duplicar
+    essa informacao em um segundo campo.
+    """
+    return f"Tabela 1 do paper: {delta:+.1f}% em Position-Adjusted Word Count."
+
+
 def _scored(
     name: CriterionName,
     label: str,
@@ -50,7 +63,7 @@ def _scored(
         label=label,
         weight=weight,
         paper_delta=delta,
-        paper_note=note or f"Tabela 1 do paper: {delta:+.1f}% em Position-Adjusted Word Count.",
+        paper_note=note or default_paper_note(delta),
         effort=effort,
     )
 

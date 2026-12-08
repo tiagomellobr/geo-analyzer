@@ -1,4 +1,4 @@
-"""T-004.4 — gerador de PDF com ReportLab (CA-004.2).
+"""T-004.4 — gerador de PDF com ReportLab (CA-004.2, CA-004.3).
 
 Criterio da task: o PDF abre sem erro, contem acentos corretos e o numero
 esperado de paginas. O texto e lido de volta com `pypdf`, que decodifica pelo
@@ -9,6 +9,7 @@ nao voltariam iguais.
 from __future__ import annotations
 
 import io
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from pypdf import PdfReader
@@ -63,8 +64,8 @@ RESULTADOS = {
 }
 
 
-def _pdf(*, detail: bool, pages: tuple[Page, ...] = PAGINAS) -> PdfReader:
-    report = build_report(JOB, pages, RESULTADOS, detail=detail, generated_at=AGORA)
+def _pdf(*, detail: bool, pages: tuple[Page, ...] = PAGINAS, job: Job = JOB) -> PdfReader:
+    report = build_report(job, pages, RESULTADOS, detail=detail, generated_at=AGORA)
     data = render_job_report(report)
     assert data.startswith(b"%PDF-")
     return PdfReader(io.BytesIO(data))
@@ -74,16 +75,28 @@ def _texto(reader: PdfReader) -> str:
     return "\n".join(page.extract_text() for page in reader.pages)
 
 
+def _corrido(*paginas: str) -> str:
+    """Texto com os espacos normalizados: o PDF quebra as frases em linhas."""
+    return " ".join(" ".join(paginas).split())
+
+
+FOLHAS_FIXAS_SEM_DETAIL = 2
+"""Capa + tabela de paginas."""
+
+FOLHAS_FIXAS_COM_DETAIL = 4
+"""Capa + a metodologia (duas folhas de texto corrido) + tabela de paginas."""
+
+
 def test_sem_detail_tem_capa_e_tabela() -> None:
     reader = _pdf(detail=False)
 
-    assert len(reader.pages) == 2
+    assert len(reader.pages) == FOLHAS_FIXAS_SEM_DETAIL
 
 
 def test_com_detail_tem_uma_secao_por_pagina() -> None:
     reader = _pdf(detail=True)
 
-    assert len(reader.pages) == 2 + len(PAGINAS)
+    assert len(reader.pages) == FOLHAS_FIXAS_COM_DETAIL + len(PAGINAS)
 
 
 def test_acentos_saem_corretos() -> None:
@@ -132,8 +145,56 @@ def test_sem_resumo_nao_ha_card_de_ia() -> None:
 def test_job_vazio_gera_pdf_valido() -> None:
     reader = _pdf(detail=True, pages=())
 
-    assert len(reader.pages) == 2
+    assert len(reader.pages) == FOLHAS_FIXAS_COM_DETAIL
     assert "Nenhuma página neste job." in _texto(reader)
+
+
+def test_metodologia_abre_o_detalhe_logo_depois_da_capa() -> None:
+    """CA-004.3: quem le o PDF detalhado le como a analise funciona antes dos numeros."""
+    reader = _pdf(detail=True)
+    metodologia = _corrido(*(page.extract_text() for page in reader.pages[1:3]))
+
+    assert "Como funciona a análise" in reader.pages[1].extract_text()
+    assert "Páginas analisadas" not in metodologia  # a tabela vem depois
+    for trecho in (
+        "9 estratégias de otimização de conteúdo",  # 8 pontuaveis + o anti-padrao
+        "Position-Adjusted Word Count (PAWC)",
+        "otimização marca 19,5",
+        "Os 8 critérios que compõem o GEO Score",
+        "Δ PAWC",
+        "÷ 182,1",
+        "Ressalvas do próprio estudo",
+        "Anti-padrão",
+        "SEO clássico: fora do GEO Score",
+        "× severidade do stuffing",
+        "desconto máximo de 9% do score",
+        "Bom 80 a 100",
+        "O que este score não é",
+    ):
+        assert trecho in metodologia, trecho
+
+
+def test_metodologia_mostra_delta_e_peso_de_cada_criterio() -> None:
+    metodologia = _corrido(_pdf(detail=True).pages[1].extract_text())
+
+    for trecho in ("+42,6%", "23%", "+6,2%", "3%", "Citacoes diretas (aspas com fonte)"):
+        assert trecho in metodologia, trecho
+    assert "−8,7%" in metodologia or "-8,7%" in metodologia
+
+
+def test_metodologia_nomeia_o_perfil_de_peso_do_job() -> None:
+    geral = _corrido(_texto(_pdf(detail=True)))
+    factual = _corrido(_texto(_pdf(detail=True, job=replace(JOB, weight_profile="factual"))))
+
+    assert "Perfil de peso deste relatório: geral" in geral
+    assert "reforçado pelo perfil de peso" not in geral
+    assert "Perfil de peso deste relatório: factual" in factual
+    assert "reforçado pelo perfil de peso" in factual
+
+
+def test_sem_detail_nao_ha_metodologia() -> None:
+    """O PDF curto e um retrato: a explicacao longa fica no detalhado."""
+    assert "Como funciona a análise" not in _texto(_pdf(detail=False))
 
 
 def test_fonte_dejavu_versionada_no_pacote_e_embutida() -> None:
