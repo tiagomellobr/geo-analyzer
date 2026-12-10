@@ -15,6 +15,7 @@ from geo_analyzer.domain.ports.fetcher import HostResolver
 from geo_analyzer.domain.ports.repositories import (
     JobRepository,
     PageRepository,
+    ScheduleRepository,
     WorkerHeartbeats,
 )
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
@@ -33,6 +34,12 @@ def get_job_repository(request: Request) -> JobRepository:
 
 def get_page_repository(request: Request) -> PageRepository:
     repository: PageRepository = request.app.state.page_repository
+    return repository
+
+
+def get_schedule_repository(request: Request) -> ScheduleRepository:
+    """Agendamentos de reanalise (CA-007.4)."""
+    repository: ScheduleRepository = request.app.state.schedule_repository
     return repository
 
 
@@ -67,6 +74,7 @@ def get_pdf_cache(request: Request) -> PdfCache:
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 JobRepositoryDep = Annotated[JobRepository, Depends(get_job_repository)]
 PageRepositoryDep = Annotated[PageRepository, Depends(get_page_repository)]
+ScheduleRepositoryDep = Annotated[ScheduleRepository, Depends(get_schedule_repository)]
 QueueNotifierDep = Annotated[QueueNotifier | None, Depends(get_queue_notifier)]
 WorkerHeartbeatsDep = Annotated[WorkerHeartbeats | None, Depends(get_worker_heartbeats)]
 HostResolverDep = Annotated[HostResolver, Depends(get_host_resolver)]

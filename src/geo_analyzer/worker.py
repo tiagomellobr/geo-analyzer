@@ -18,6 +18,11 @@ andamento por ate `SHUTDOWN_GRACE_SECS` e devolve para a fila os que nao
 terminaram. O proximo worker os retoma sem baixar de novo as paginas ja
 gravadas (CA-014.3).
 
+O mesmo processo roda o agendador da CA-007.4: um laco paralelo que, a cada
+`SCHEDULER_INTERVAL_SECS`, enfileira um job para cada agendamento vencido. A
+primeira verificacao acontece na subida, e nao cinco minutos depois, porque e
+exatamente ela que recupera o horario perdido enquanto o app esteve desligado.
+
 Lease por job, reassuncao de job de worker morto e limite de tentativas sao a
 Fase 11 (SPEC-011).
 """
@@ -31,10 +36,12 @@ import os
 import signal
 import socket
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 
+from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
 from geo_analyzer.bootstrap import configure_logging, log_config, open_runtime
+from geo_analyzer.domain.entities.job import Job
 from geo_analyzer.domain.ports.repositories import JobRepository, WorkerHeartbeats
 from geo_analyzer.settings import Settings, load_settings
 
@@ -46,12 +53,20 @@ HEARTBEAT_INTERVAL_SECS = 30.0
 """Intervalo do sinal de vida; o worker vira `stale` apos 60s sem sinal."""
 SHUTDOWN_GRACE_SECS = 5.0
 """Tempo que um job em andamento tem para terminar quando o worker para."""
+SCHEDULER_INTERVAL_SECS = 300.0
+"""Intervalo entre verificacoes de agendamento (CA-007.4: a cada 5 minutos)."""
 DEAD_WORKER_RETENTION_SECS = 24 * 3600.0
 """Registro de worker morto ha mais que isto e apagado na subida de outro."""
 
 
 class JobRunner(Protocol):
     async def run(self, job_id: str) -> None: ...
+
+
+class ScheduleTicker(Protocol):
+    """O que o laco do agendador precisa saber fazer (`RunDueSchedulesUseCase`)."""
+
+    async def execute(self) -> Sequence[Job]: ...
 
 
 class Worker:
@@ -64,14 +79,18 @@ class Worker:
         runner: JobRunner,
         heartbeats: WorkerHeartbeats,
         concurrency: int,
+        scheduler: ScheduleTicker | None = None,
         worker_id: str | None = None,
         poll_interval: float = POLL_INTERVAL_SECS,
         heartbeat_interval: float = HEARTBEAT_INTERVAL_SECS,
         shutdown_grace: float = SHUTDOWN_GRACE_SECS,
+        scheduler_interval: float = SCHEDULER_INTERVAL_SECS,
     ) -> None:
         self._jobs = jobs
         self._runner = runner
         self._heartbeats = heartbeats
+        self._scheduler = scheduler
+        self._scheduler_interval = scheduler_interval
         self._concurrency = max(1, concurrency)
         self.worker_id = worker_id or default_worker_id()
         self._poll_interval = poll_interval
@@ -103,7 +122,9 @@ class Worker:
         """Consome a fila ate `stop()`. Nunca levanta por falha de um job ou do banco."""
         if not self._announced:
             await self.announce()
-        heartbeat = asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat")
+        background = [asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat")]
+        if self._scheduler is not None:
+            background.append(asyncio.create_task(self._scheduler_loop(), name="worker-scheduler"))
         consumers = [
             asyncio.create_task(self._consume(), name=f"worker-consumer-{n}")
             for n in range(self._concurrency)
@@ -113,8 +134,9 @@ class Worker:
         finally:
             self.stop()
             await self._drain(consumers)
-            heartbeat.cancel()
-            await asyncio.gather(heartbeat, return_exceptions=True)
+            for task in background:
+                task.cancel()
+            await asyncio.gather(*background, return_exceptions=True)
             await self._safely(self._heartbeats.remove(self.worker_id))
             logger.info("worker %s: encerrado", self.worker_id)
 
@@ -175,6 +197,34 @@ class Worker:
             task.cancel()
         await asyncio.gather(*consumers, return_exceptions=True)
 
+    async def tick_schedules(self) -> int:
+        """Enfileira as reanalises vencidas agora; devolve quantas (CA-007.4).
+
+        Publico para que o teste exerca uma verificacao sem esperar o laco, e
+        nunca levanta: o agendador e uma conveniencia e nao pode derrubar o
+        worker que processa a fila.
+        """
+        if self._scheduler is None:
+            return 0
+        created = await self._safely(self._scheduler.execute()) or ()
+        if created:
+            self.notify()
+        return len(created)
+
+    async def _scheduler_loop(self) -> None:
+        """Verifica os agendamentos na subida e a cada `scheduler_interval`.
+
+        A verificacao na subida e o nucleo da recuperacao da CA-007.4: o app
+        desligado por tres dias volta, encontra o horario vencido e roda uma
+        vez, sem esperar o primeiro intervalo e sem acumular as execucoes
+        perdidas (quem garante a unica execucao e o reagendamento dentro de
+        `claim_due`).
+        """
+        while not self._stopping.is_set():
+            await self.tick_schedules()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stopping.wait(), timeout=self._scheduler_interval)
+
     async def _heartbeat_loop(self) -> None:
         while True:
             await asyncio.sleep(self._heartbeat_interval)
@@ -203,6 +253,11 @@ async def serve(settings: Settings, *, install_signals: Callable[[Worker], None]
             runner=runtime.runner,
             heartbeats=runtime.heartbeats,
             concurrency=settings.WORKER_CONCURRENCY,
+            scheduler=RunDueSchedulesUseCase(
+                schedules=runtime.schedules,
+                jobs=runtime.jobs,
+                weight_profile=settings.WEIGHT_PROFILE,
+            ),
         )
         install_signals(worker)
         await worker.run()

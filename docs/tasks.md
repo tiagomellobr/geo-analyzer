@@ -24,7 +24,7 @@
 | Fase 4 | Resumos de IA e Exportação PDF | **5/5** | `concluída` ✔ |
 | Fase 5 | Instalação e Execução Local | **8/8** | `concluída` ✔ |
 | Fase 6 | Seleção de Páginas | **7/7** | `concluída` ✔ |
-| Fase 7 | Histórico, Comparação e Agendamentos | 0/6 | `não iniciada` |
+| Fase 7 | Histórico, Comparação e Agendamentos | **6/6** | `concluída` ✔ |
 | Fase 8 | Plano de Ação | 0/8 | `não iniciada` |
 | Fase 9 | Benchmark Competitivo | 0/7 | `não iniciada` |
 | Fase 10 | Anotações e Acompanhamento | 0/5 | `não iniciada` |
@@ -33,7 +33,7 @@
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 2/20 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **56/145** | — |
+| **Total** | — | **62/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -647,30 +647,117 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-007 — Histórico por Domínio, Comparação e Agendamentos
 
-- [ ] **T-007.1** Criar migração `0005_history_schedules`
+- [x] **T-007.1** Criar migração `0005_history_schedules`
   - `scheduled_analyses(id, site_url UNIQUE, frequency, next_run_at, active, auto_select, created_at)` + `jobs.regression_note JSONB`
-  - _Critério:_ migração sem erro
+  - Encadeia depois de `0004_discovered_pages`, o head da vez; `last_run_at` entrou além da lista (ver "Nota de schema" no plano)
+  - _Critério:_ migração sem erro — `alembic upgrade head`, `downgrade -1` e `alembic check` ("No new upgrade operations detected") em banco limpo
 
-- [ ] **T-007.2** Implementar `GET /history?url=<site>`
-  - Tabela de execuções com data, score médio e delta consecutivo
+- [x] **T-007.2** Implementar `GET /history?url=<site>`
+  - Tabela das 100 execuções mais recentes com data, score médio, perfil de peso e delta consecutivo
+  - `build_history` (função pura) + `PageRepository.average_scores`, um `GROUP BY` para todas as execuções
+  - Só job `completed` pontua, e a tela avisa quando truncou a lista ou quando a série mistura perfis
   - _Critério:_ CA-007.1 — delta correto entre execuções, inclusive com apenas 1 execução (delta vazio)
 
-- [ ] **T-007.3** Implementar gerador de sparkline SVG server-side
+- [x] **T-007.3** Implementar gerador de sparkline SVG server-side
   - Função pura que recebe lista de scores e devolve string SVG com pontos coloridos por badge
-  - _Critério (TDD):_ SVG válido para 1, 2 e N pontos; sem dependência de JS
+  - `infrastructure/svg/sparkline.py`, domínio fixo 0–100 (série constante não divide por zero)
+  - _Critério (TDD):_ SVG válido para 1, 2 e N pontos; sem dependência de JS — o markup é parseado com `xml.etree`, não checado por substring
 
-- [ ] **T-007.4** Implementar `CompareJobsUseCase` e `GET /jobs/{id}/compare`
+- [x] **T-007.4** Implementar `CompareJobsUseCase` e `GET /jobs/{id}/compare`
   - Top 5 melhoras, top 5 regressões, tabela completa com deltas (novas, removidas, alteradas)
+  - `ChangeKind` classifica cada URL: `changed`, `new`, `removed` e `unmeasured` (falha de download não é regressão)
+  - `JobRepository.previous_completed` acha o vizinho no banco (consulta dirigida); só job `completed` compara, e perfis diferentes são marcados como não comparáveis
   - _Critério (TDD):_ CA-007.2 com conjuntos de páginas divergentes entre os dois jobs
 
-- [ ] **T-007.5** Implementar detecção de regressão no worker
+- [x] **T-007.5** Implementar detecção de regressão no worker
   - Compara score médio com o job anterior do mesmo site; queda ≥ `REGRESSION_THRESHOLD` grava `regression_note`
+  - `DetectRegressionUseCase` roda dentro do `RunAnalysisUseCase`; status final e alerta vão no mesmo `save`
   - _Critério:_ CA-007.3 — banner 📉 aparece no dashboard com link para a comparação
 
-- [ ] **T-007.6** Implementar agendamentos
+- [x] **T-007.6** Implementar agendamentos
   - Rotas `GET /schedules`, `POST /schedules`, `POST /schedules/{id}/delete`, `POST /schedules/{id}/toggle` + template
   - Loop no worker a cada 5 min enfileira jobs com `next_run_at <= now()` e `auto_select=true`; horários perdidos não acumulam
+  - `claim_due` reagenda no mesmo commit do `FOR UPDATE SKIP LOCKED`; o laço verifica também na subida
   - _Critério:_ CA-007.4 verificado, incluindo o caso de app desligado por 3 dias (uma única execução na volta)
+
+> **Fase 7 concluída** — verificada em 2026-12-10: 897 testes passando (698 → 897), `ruff` e
+> `mypy --strict` limpos em 94 arquivos, `alembic check` sem drift, head único
+> `0005_history_schedules` (upgrade → downgrade → upgrade em banco limpo, com inspeção do
+> `\d scheduled_analyses`). Os testes de `scheduled_analyses`, de `claim_due`, de
+> `jobs.regression_note` e de `average_scores` rodam contra o PostgreSQL real.
+>
+> **Verificado fora dos testes** — com o app real servindo um site local de 2 páginas, em duas
+> versões (uma boa, uma de keyword stuffing): a primeira análise fechou com score médio 76,4; o
+> `POST /schedules` gravou o agendamento diário com a primeira execução **um dia à frente** e a
+> tela mostrou "diária / ativo"; `next_run_at` forçado para 2 dias atrás no banco e o app
+> reiniciado — a verificação **da subida** enfileirou **um** job (`auto_select=true`), o worker o
+> assumiu na hora pelo `notify` e o log registrou "regressao de 56.7 ponto(s)"; a segunda
+> verificação não disparou nada (2 jobs no banco, não 3 nem 4), e `next_run_at` passou a contar do
+> disparo, não do horário perdido. Na UI: banner 📉 com "caiu 56.7 ponto(s)" e link para a
+> comparação; `/jobs/{id}/compare` com `-56.7` no score médio e as duas páginas como `changed`;
+> `/history` com as 2 execuções, delta `-56.7` e a sparkline SVG com ponto âmbar → vermelho;
+> pausar/retomar/excluir devolveram 303 e o estado correto, excluir duas vezes deu 404; segundo
+> agendamento do mesmo site e `frequency=hourly` voltaram 400 com o erro inline.
+>
+> **Decisões tomadas na fase:**
+>
+> 1. **`scheduled_analyses.last_run_at` além da lista da CA-007.4.** A tela precisa mostrar a
+>    última execução de cada agendamento, e isso não se deduz de `jobs`: as análises manuais do
+>    mesmo site ficam lado a lado com as agendadas e nada as distingue lá.
+> 2. **O alerta é gravado, não recalculado na tela.** O job anterior pode ser excluído depois, e o
+>    aviso tem de continuar dizendo o que foi observado quando a comparação era possível. É também
+>    o que vai permitir o webhook `regression.detected` da Fase 13 sem refazer a conta.
+> 3. **Status final e `regression_note` no mesmo `save`.** Detectar depois de concluir abriria um
+>    instante em que o dashboard mostra o job pronto e sem aviso. A detecção roda antes da
+>    transição e vai anexada a ela.
+> 4. **Nenhuma falha de detecção reprova o job.** `DetectRegressionUseCase` engole a exceção e
+>    devolve `None`: o alerta é uma conveniência e o pior caso aceitável é job sem aviso. Mesma
+>    regra do resumo de IA da Fase 4.
+> 5. **Falha de download é `unmeasured`, não regressão.** Uma página que caiu em timeout entraria
+>    no "top 5 regressões" com a queda inteira do score, culpando o conteúdo por um problema de
+>    rede. `ChangeKind` separa os quatro casos explicitamente.
+> 6. **Domínio fixo 0–100 na sparkline.** Normalizar pelo min/max da série faria uma variação de 2
+>    pontos parecer um despencamento, e empataria em divisão por zero quando todos os scores são
+>    iguais. De graça, a altura de um score passa a significar o mesmo em qualquer série.
+> 7. **A primeira execução de um agendamento fica um período à frente.** Criar um agendamento
+>    diário não é pedir uma análise imediata; quem quer resultado agora tem o botão "Analisar".
+> 8. **Retomar um agendamento pausado reagenda para a frente.** A recuperação da CA-007.4 existe
+>    porque o app ficou fora do ar, não porque alguém desligou o agendamento de propósito —
+>    retomar não deve disparar um crawl no mesmo segundo.
+> 9. **`claim_due` reagenda no mesmo commit do claim.** É isso que garante as duas metades da
+>    CA-007.4 ao mesmo tempo: dois workers não enfileiram a mesma reanálise, e horários perdidos
+>    não acumulam. A mesma forma do `claim_next_ready` da fila.
+> 10. **O laço do agendador verifica na subida, não só após 5 minutos.** A verificação da subida
+>    **é** a recuperação do horário perdido; esperar o primeiro intervalo deixaria a CA-007.4 sem
+>    efeito justamente no caso que ela descreve.
+> 11. **`POST /schedules` passa pela checagem de SSRF da CA-001.2.** O agendamento dispara um crawl
+>    sozinho, sem ninguém olhando: a hora de descobrir que o endereço é proibido é a do cadastro.
+> 12. **A chave única decide o agendamento duplicado, não um `SELECT` antes do `INSERT`.** Entre a
+>    consulta e a gravação cabe outra inserção do mesmo site; só o banco resolve isso sem corrida.
+> 13. **`/history` normaliza a URL e não faz checagem de SSRF.** Ela não emite requisição nenhuma
+>    para o site — é leitura de banco. A normalização existe porque o endereço pode ser digitado,
+>    não só vir do botão 📈.
+> 14. **A execução anterior vem de uma consulta dirigida (`previous_completed`), não do recorte do
+>    histórico.** Filtrar as 100 mais recentes em memória achava o vizinho do job mais novo e
+>    devolvia "sem anterior" para qualquer job fora dessas 100 — um site com agendamento diário
+>    passa de 100 execuções em pouco mais de três meses. O dublê em memória também passou a
+>    ordenar por `created_at DESC, id DESC`, como o SQL: ordenado por inserção, ele respondia
+>    "certo" onde o banco respondia outra coisa, e **mascarava** o bug.
+> 15. **Só job `completed` pontua no histórico.** Um job interrompido deixa gravadas as páginas que
+>    já analisou, e a média desse pedaço é um número real sobre meio site. Usá-la como base fazia
+>    o histórico dizer `+18.0` onde a comparação — que só olha job `completed` — dizia `-2.0` para
+>    a mesma execução. As duas telas agora respondem a mesma coisa.
+> 16. **Score de perfis de peso diferentes não se compara.** A amplitude medida entre os perfis é
+>    de 6,57 pontos, acima do `REGRESSION_THRESHOLD` default (5): trocar o perfil no formulário
+>    bastava para levantar um 📉 sem o site ter mudado nada. A detecção suprime o alerta nesse
+>    caso, a comparação avisa, o histórico marca a série misturada e o botão "Analisar agora"
+>    repete o perfil da última execução pontuada em vez de cair no default.
+> 17. **O botão "↔ Comparar" só aparece em job `completed`.** Num job em andamento as páginas
+>    ainda não foram gravadas, e a comparação listava o site anterior inteiro como "removido" —
+>    dizendo que o site perdeu páginas quando o crawl apenas não chegou nelas.
+> 18. **`ScheduleAlreadyExists` só para a constraint `uq_scheduled_analyses_site_url`.** O `except
+>    IntegrityError` aberto traduzia qualquer violação — um NOT NULL, uma FK — em "já existe um
+>    agendamento para este site": mensagem falsa para o usuário e bug real escondido.
 
 ---
 
@@ -1133,7 +1220,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | `0002_llm_cache` | SPEC-002 | `llm_cache` |
 | `0003_llm_summary` | SPEC-004 | `pages.llm_summary` — **criada**, encadeada após `0015_skipped_urls` |
 | `0004_discovered_pages` | SPEC-006 | `job_discovered_urls`, `jobs.pages_list`, `jobs.auto_select` — **criada** na Fase 6, encadeada após `0016_worker_heartbeats` |
-| `0005_history_schedules` | SPEC-007 | `scheduled_analyses`, `jobs.regression_note` |
+| `0005_history_schedules` | SPEC-007 | `scheduled_analyses` (+ `last_run_at`), `jobs.regression_note` — **criada** na Fase 7, encadeada após `0004_discovered_pages` |
 | `0006_action_plan` | SPEC-008 | `rewrite_suggestions`, `pages.current_rank` |
 | `0007_benchmarks` | SPEC-009 | `benchmarks`, `benchmark_competitors` |
 | `0008_notes_status_activity` | SPEC-010 | `page_notes`, `recommendation_status`, `activity_log` |
@@ -1146,6 +1233,6 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | `0015_skipped_urls` | SPEC-003 | `job_skipped_urls` — criada na Fase 3 com o próximo número livre, encadeada após `0001_initial` |
 | `0016_worker_heartbeats` | SPEC-005 | `worker_heartbeats` — criada na Fase 5 com o próximo número livre, encadeada após `0003_llm_summary` |
 
-Ordem real de aplicação hoje: `0002_llm_cache` → `0001_initial` → `0015_skipped_urls` → `0003_llm_summary` → `0016_worker_heartbeats` → `0004_discovered_pages` (head). O número identifica a spec; quem define a ordem é o `down_revision`, e cada revisão reservada, ao ser criada, aponta para o head da vez.
+Ordem real de aplicação hoje: `0002_llm_cache` → `0001_initial` → `0015_skipped_urls` → `0003_llm_summary` → `0016_worker_heartbeats` → `0004_discovered_pages` → `0005_history_schedules` (head). O número identifica a spec; quem define a ordem é o `down_revision`, e cada revisão reservada, ao ser criada, aponta para o head da vez.
 
 Nenhuma migração cria tabelas de usuários, sessões, organizações, assinaturas, uso por plano ou tokens de API.

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from geo_analyzer.domain.entities.job import Job
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 
 PAGE_SIZE = 25
@@ -45,10 +46,18 @@ class DashboardView:
     filtered_count: int
     skipped: tuple[SkippedUrl, ...] = ()
     """URLs ignoradas na descoberta, com o motivo (CA-003.3)."""
+    previous_job_id: str | None = None
+    """Execucao anterior do mesmo site, quando ha uma: o botao "Comparar" da
+    CA-007.2 so aparece com ela."""
 
     @property
     def is_filtered(self) -> bool:
         return self.badge_filter != DEFAULT_FILTER
+
+    @property
+    def regression(self) -> RegressionNote | None:
+        """Alerta da CA-007.3 gravado no job, se houve regressao."""
+        return self.job.regression_note
 
 
 def build_dashboard(
@@ -59,6 +68,7 @@ def build_dashboard(
     sort: str = DEFAULT_SORT,
     page: int = 1,
     skipped: Sequence[SkippedUrl] = (),
+    previous_job_id: str | None = None,
 ) -> DashboardView:
     """Monta a view. Filtro e ordenacao desconhecidos caem no default."""
     badge_filter = badge_filter if badge_filter in BADGE_FILTERS else DEFAULT_FILTER
@@ -87,6 +97,7 @@ def build_dashboard(
         page_count=page_count,
         filtered_count=len(selected),
         skipped=tuple(skipped),
+        previous_job_id=previous_job_id,
     )
 
 

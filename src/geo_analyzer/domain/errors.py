@@ -41,3 +41,16 @@ class EmptySelection(DomainError):
     Um job sem pagina alguma nao e uma analise: ou a selecao chegou vazia, ou
     nenhuma das URLs enviadas estava entre as descobertas.
     """
+
+
+class ScheduleAlreadyExists(DomainError):
+    """Ja existe um agendamento para este site (CA-007.4).
+
+    A chave unica e o `site_url`: dois agendamentos para o mesmo site
+    disparariam duas analises identicas e dobrariam a carga sobre ele, sem
+    acrescentar informacao nenhuma.
+    """
+
+
+class UnknownFrequency(DomainError, ValueError):
+    """Periodicidade de agendamento inexistente."""

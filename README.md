@@ -146,6 +146,7 @@ deve querer mexer:
 | `WEIGHT_PROFILE` | `geral` | Perfil de pesos padrão do score |
 | `RUN_EMBEDDED_WORKER` | `true` | `true`: o servidor web também processa análises. `false`: rode `make worker` |
 | `WORKER_CONCURRENCY` | `2` | Análises simultâneas por processo worker |
+| `REGRESSION_THRESHOLD` | `5` | Queda em pontos que dispara o alerta 📉 ([acompanhando a evolução](#acompanhando-a-evolução-de-um-site)). `0` desliga |
 | `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | Endereço do `make run` |
 | `API_KEY` | vazia | Chave exigida pela API `/api/v1` (Fase 13) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warning` ou `error` |
@@ -314,6 +315,58 @@ com link para a tela de escolha.
 
 ---
 
+## Acompanhando a evolução de um site
+
+Uma análise diz como o site está; duas dizem para onde ele foi. O botão **📈 histórico**, na lista
+da página inicial e no resultado, abre `/history?url=<site>` com as 100 execuções mais recentes
+daquele domínio: data, GEO Score médio, perfil de peso, a variação em relação à execução anterior e
+uma sparkline das duas pontas. Execução em andamento ou que falhou aparece na tabela sem score — e
+sem quebrar a sequência de variações: a próxima compara com a última **concluída**.
+
+Score de perfis de peso diferentes não se compara — os pesos dos critérios mudam, e o mesmo
+conteúdo pontua diferente em `geral` e em `factual`. Por isso o histórico avisa quando a série
+mistura perfis, a comparação mostra o perfil dos dois lados, e o botão **Analisar agora** do
+histórico repete o perfil da última execução em vez de voltar ao default.
+
+O botão **↔ Comparar**, no resultado, abre a comparação com a execução concluída imediatamente
+anterior do mesmo site: as 5 páginas que mais melhoraram, as 5 que mais regrediram e a tabela
+completa por URL. Entre duas execuções o site muda, então cada página vem rotulada — *alterada*
+(está nas duas), *nova*, *removida* ou *sem medida* (está nas duas, mas o download falhou em uma).
+A última categoria existe de propósito: um timeout não é queda de qualidade e não deve aparecer no
+topo das regressões.
+
+Quando o score médio cai **5 pontos ou mais** (`REGRESSION_THRESHOLD`) em relação à execução
+anterior, o resultado abre com um banner 📉 e link direto para a comparação. O aviso é gravado no
+job no momento em que a análise termina, então continua lá mesmo que a execução anterior seja
+excluída depois. Trocar o perfil de peso entre duas execuções **não** levanta o alerta: a queda
+seria da régua, não do site. Para desligar o alerta, use `REGRESSION_THRESHOLD=0`.
+
+---
+
+## Reanálises agendadas
+
+O link **Agendamentos**, no topo de qualquer página, abre `/schedules`. Um agendamento por site,
+com periodicidade **diária**, **semanal** ou **mensal** (mês de calendário, não 30 dias). A primeira
+execução fica um período à frente — agendar não é pedir uma análise agora; para isso há o
+formulário da página inicial.
+
+O agendamento roda em modo automático: o app escolhe as páginas sozinho, sem passar pela tela de
+seleção. Na tabela você vê a próxima e a última execução, pausa, retoma ou exclui. Pausar não perde
+o agendamento, e retomar **não** dispara uma análise imediata, mesmo que o horário tenha vencido
+durante a pausa.
+
+Quem dispara é o worker, que verifica os agendamentos a cada 5 minutos — e também ao subir. Isso
+importa em duas situações:
+
+- **com `RUN_EMBEDDED_WORKER=false`**, os agendamentos só rodam enquanto um `make worker` estiver no
+  ar; a tela avisa;
+- **se o app ficou desligado** e o horário passou, a reanálise roda **uma vez** quando ele volta,
+  não uma vez por horário perdido. O próximo horário é contado do momento do disparo.
+
+Excluir um agendamento não mexe nas análises que ele já criou.
+
+---
+
 ## Usando pela linha de comando (curl)
 
 A API REST `/api/v1` chega na Fase 13. Até lá, as mesmas rotas da interface servem para scripts:
@@ -366,6 +419,28 @@ curl -o relatorio.pdf  "$APP/jobs/$JOB/export?format=pdf&detail=true"
 
 # apaga a análise (páginas e resultados vão junto)
 curl -X POST "$APP/jobs/$JOB/delete"
+```
+
+Histórico, comparação e agendamentos pelas mesmas rotas:
+
+```bash
+# histórico do domínio (HTML, com a sparkline embutida)
+curl -s --get --data-urlencode "url=https://exemplo.com/" "$APP/history"
+
+# comparação com a execução anterior; 200 com aviso se não houver anterior
+curl -s "$APP/jobs/$JOB/compare"
+
+# agenda uma reanálise semanal (frequency: daily | weekly | monthly)
+curl -X POST "$APP/schedules" \
+     -d "url=https://exemplo.com" -d "frequency=weekly"
+
+# lista os agendamentos e pega o id de cada um
+curl -s "$APP/schedules" | grep -o 'data-schedule="[^"]*"'
+
+# pausa/retoma e exclui
+SCH="<id do agendamento>"
+curl -X POST "$APP/schedules/$SCH/toggle"
+curl -X POST "$APP/schedules/$SCH/delete"
 ```
 
 ---

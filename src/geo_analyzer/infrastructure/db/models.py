@@ -68,6 +68,11 @@ class JobRow(Base):
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     warning_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    regression_note: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    """Alerta de regressao da CA-007.3: queda do score medio em relacao a
+    execucao anterior do mesmo site. NULL = nenhuma regressao observada."""
 
 
 class PageRow(Base):
@@ -198,3 +203,38 @@ class WorkerHeartbeatRow(Base):
     last_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )
+
+
+class ScheduledAnalysisRow(Base):
+    """Reanalise agendada de um site (CA-007.4).
+
+    `site_url` e unico: um agendamento por site. O `next_run_at` indexado e o
+    que o laco do worker consulta a cada 5 minutos.
+    """
+
+    __tablename__ = "scheduled_analyses"
+    __table_args__ = (UniqueConstraint("site_url", name="uq_scheduled_analyses_site_url"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    site_url: Mapped[str] = mapped_column(Text, nullable=False)
+    frequency: Mapped[str] = mapped_column(String(16), nullable=False)
+    next_run_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+    active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    auto_select: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    """CA-007.4: o agendamento roda sem intervencao humana."""
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    """Quando o agendamento enfileirou um job pela ultima vez.
+
+    Vai alem da lista da CA-007.4 porque a tela de agendamentos precisa dizer
+    "ultima execucao", e isso nao se deduz de `jobs`: as execucoes manuais do
+    mesmo site estao lado a lado com as agendadas e nada as distingue la.
+    """

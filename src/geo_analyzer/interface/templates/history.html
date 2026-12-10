@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}Histórico — {{ view.site_url }}{% endblock %}
+{% block content %}
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <div class="flex flex-wrap items-start justify-between gap-4">
+    <div class="min-w-0">
+      <h1 class="text-xl font-semibold">Histórico de {{ view.site_url }}</h1>
+      <p class="text-xs text-slate-500">
+        {{ view.runs }} execução(ões){% if view.truncated %} mais recentes{% endif %}
+        registrada(s), {{ view.scored_runs }} concluída(s) com GEO Score médio.
+      </p>
+      {% if view.truncated %}
+      <p id="history-truncated" class="mt-1 text-xs text-slate-400">
+        Este site tem mais execuções do que a tela mostra; as mais antigas ficaram de fora.
+      </p>
+      {% endif %}
+      {% if view.mixed_profiles %}
+      <p id="history-mixed-profiles" class="mt-1 text-xs text-amber-700">
+        ⚠️ Série com perfis de peso diferentes ({{ view.profiles | join(", ") }}):
+        parte da variação é mudança de régua, não de conteúdo.
+      </p>
+      {% endif %}
+    </div>
+    {# O perfil de peso vai explícito: reanalisar no perfil default quebraria a
+       série desta tela, porque score de perfis diferentes não se compara. #}
+    <form method="post" action="/analyze" class="shrink-0">
+      <input type="hidden" name="url" value="{{ view.site_url }}">
+      <input type="hidden" name="auto_select" value="true">
+      {% if view.latest_profile %}
+      <input type="hidden" name="weight_profile" value="{{ view.latest_profile }}">
+      {% endif %}
+      <button class="rounded-md border border-slate-300 px-3 py-2 text-xs" type="submit">
+        Analisar agora{% if view.latest_profile %} ({{ view.latest_profile }}){% endif %}
+      </button>
+    </form>
+  </div>
+
+  {# CA-007.1: sparkline montada como SVG no servidor, sem Chart.js e sem JS. #}
+  <div id="sparkline" class="mt-6">{{ sparkline | safe }}</div>
+
+  <dl class="mt-6 grid grid-cols-2 gap-4 sm:grid-cols-4">
+    <div class="rounded-md bg-slate-100 px-3 py-2">
+      <dt class="text-xs text-slate-500">Execuções</dt>
+      <dd id="history-runs" class="text-lg font-semibold">{{ view.runs }}</dd>
+    </div>
+    <div class="rounded-md bg-slate-100 px-3 py-2">
+      <dt class="text-xs text-slate-500">Score atual</dt>
+      <dd id="history-latest" class="text-lg font-semibold">
+        {% if view.latest_score is not none %}{{ "%.1f"|format(view.latest_score) }}{% else %}—{% endif %}
+      </dd>
+    </div>
+    <div class="rounded-md bg-slate-100 px-3 py-2">
+      <dt class="text-xs text-slate-500">Melhor</dt>
+      <dd class="text-lg font-semibold">
+        {% if view.best_score is not none %}{{ "%.1f"|format(view.best_score) }}{% else %}—{% endif %}
+      </dd>
+    </div>
+    <div class="rounded-md bg-slate-100 px-3 py-2">
+      <dt class="text-xs text-slate-500">Pior</dt>
+      <dd class="text-lg font-semibold">
+        {% if view.worst_score is not none %}{{ "%.1f"|format(view.worst_score) }}{% else %}—{% endif %}
+      </dd>
+    </div>
+  </dl>
+</section>
+
+<section class="mt-8">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">Execuções</h2>
+  <table id="history-table" class="mt-3 w-full overflow-hidden rounded-lg border border-slate-200 bg-white text-sm">
+    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr>
+        <th class="px-4 py-2">Data</th>
+        <th class="px-4 py-2">Status</th>
+        <th class="px-4 py-2">Score médio</th>
+        <th class="px-4 py-2">Perfil</th>
+        <th class="px-4 py-2">Δ</th>
+        <th class="px-4 py-2">Páginas</th>
+        <th class="px-4 py-2"></th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-200">
+      {% for entry in view.entries %}
+      <tr data-job="{{ entry.job.id }}">
+        <td class="whitespace-nowrap px-4 py-2">{{ format_moment(entry.job.created_at) }}</td>
+        <td class="px-4 py-2">
+          {% if entry.job.status.value == "failed" %}
+          <span class="text-rose-700" title="{{ entry.job.error_message or '' }}">🔴 falhou</span>
+          {% elif entry.job.warning_message %}
+          <span class="text-amber-700" title="{{ entry.job.warning_message }}">⚠️ {{ entry.job.status.value }}</span>
+          {% else %}
+          {{ entry.job.status.value }}
+          {% endif %}
+        </td>
+        <td class="px-4 py-2">
+          {% if entry.average_score is not none %}
+          <span class="rounded-full px-2 py-0.5 text-xs ring-1 {{ BADGE_CLASSES[entry.badge.value] }}">
+            {{ "%.1f"|format(entry.average_score) }}
+          </span>
+          {% else %}—{% endif %}
+        </td>
+        <td class="px-4 py-2 text-xs text-slate-500">{{ entry.job.weight_profile }}</td>
+        <td class="px-4 py-2 font-medium {% if entry.regressed %}text-rose-700{% elif entry.improved %}text-emerald-700{% else %}text-slate-500{% endif %}">
+          {{ format_delta(entry.delta) }}
+        </td>
+        <td class="px-4 py-2">{{ entry.job.processed_pages }}/{{ entry.job.total_pages }}</td>
+        <td class="whitespace-nowrap px-4 py-2 text-xs">
+          <a class="underline" href="/jobs/{{ entry.job.id }}">ver</a>
+          {% if entry.previous_job_id %}
+          <a class="ml-2 underline" href="/jobs/{{ entry.job.id }}/compare">↔ comparar</a>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td class="px-4 py-6 text-slate-500" colspan="7">Nenhuma execução para este site ainda.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

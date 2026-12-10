@@ -8,11 +8,13 @@ testar os casos de uso com dublês em memoria.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Protocol
 
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 
 
@@ -64,6 +66,16 @@ class JobRepository(Protocol):
 
     async def list_discovered(self, job_id: str) -> Sequence[str]:
         """URLs descobertas do job, na ordem de descoberta (CA-006.4)."""
+        ...
+
+    async def previous_completed(self, site_url: str, *, before: datetime) -> Job | None:
+        """O job `completed` mais recente do site, anterior a `before` (CA-007.2).
+
+        Consulta dirigida, nao uma pagina de historico filtrada em memoria: o
+        site pode ter centenas de execucoes, e o vizinho de um job antigo nao
+        estaria entre as mais recentes. Devolve None quando nao ha execucao
+        concluida antes dessa data.
+        """
         ...
 
     async def claim_next_ready(self) -> Job | None:
@@ -131,4 +143,45 @@ class PageRepository(Protocol):
 
     async def exists(self, job_id: str, url: str) -> bool:
         """Evita reanalisar pagina ja processada quando um job e reassumido (CA-014.3)."""
+        ...
+
+    async def average_scores(self, job_ids: Sequence[str]) -> dict[str, float]:
+        """GEO Score medio de cada job, so das paginas analisadas (CA-007.1).
+
+        Uma consulta para todos os jobs, nao uma por job: o historico de um
+        dominio pode ter dezenas de execucoes. Job sem nenhuma pagina
+        analisada fica **fora** do resultado, em vez de aparecer com zero —
+        um job que falhou no download nao tem score medio igual a zero, nao
+        tem score medio nenhum.
+        """
+        ...
+
+
+class ScheduleRepository(Protocol):
+    """Reanalises agendadas (CA-007.4)."""
+
+    async def add(self, schedule: ScheduledAnalysis) -> ScheduledAnalysis:
+        """Cria o agendamento. Levanta `ScheduleAlreadyExists` se o site ja tem um."""
+        ...
+
+    async def get(self, schedule_id: str) -> ScheduledAnalysis | None: ...
+
+    async def save(self, schedule: ScheduledAnalysis) -> ScheduledAnalysis: ...
+
+    async def list_all(self) -> Sequence[ScheduledAnalysis]:
+        """Todos os agendamentos, do proximo a rodar para o mais distante."""
+        ...
+
+    async def delete(self, schedule_id: str) -> bool:
+        """True se existia."""
+        ...
+
+    async def claim_due(self, *, now: datetime) -> Sequence[ScheduledAnalysis]:
+        """Assume os agendamentos vencidos e ja os reagenda (CA-007.4).
+
+        Atomico como o claim da fila: o `next_run_at` avanca no mesmo commit em
+        que o agendamento e selecionado, de modo que dois workers nunca
+        enfileiram a mesma reanalise. Devolve o estado **anterior** ao avanco,
+        que e o que descreve a execucao a disparar.
+        """
         ...

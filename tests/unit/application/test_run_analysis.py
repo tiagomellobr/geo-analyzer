@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from geo_analyzer.application.errors import JobNotFound
+from geo_analyzer.application.use_cases.detect_regression import DetectRegressionUseCase
 from geo_analyzer.application.use_cases.evaluate_page import (
     SUBJECTIVE_CRITERIA,
     EvaluatePageUseCase,
@@ -87,6 +88,7 @@ def _use_case(
     settings: Settings | None = None,
     evaluate: EvaluatePageUseCase | None = None,
     summarize: GenerateLlmSummaryUseCase | None = None,
+    detect_regression: DetectRegressionUseCase | None = None,
 ) -> tuple[RunAnalysisUseCase, StubFetcher]:
     fetcher = StubFetcher(fetched)
     config = settings or _settings()
@@ -109,6 +111,7 @@ def _use_case(
         settings=config,
         discover=discover,
         summarize=summarize,
+        detect_regression=detect_regression,
     )
     return use_case, fetcher
 
@@ -943,3 +946,111 @@ async def test_limite_zero_conclui_com_aviso_em_vez_de_falhar() -> None:
     assert fetcher.requested == []
     assert len(await jobs.list_discovered("j1")) == 1, "a descoberta continua gravada"
     assert _paradas_expostas(jobs) == [], "nem aqui o SSE pede uma selecao impossivel"
+
+
+class TestRegressao:
+    """CA-007.3 — o alerta nasce no fim do job, no mesmo `save` da conclusao."""
+
+    async def _execucao_anterior(
+        self, jobs: InMemoryJobRepository, pages: InMemoryPageRepository, score: float
+    ) -> None:
+        from datetime import UTC, datetime
+
+        from geo_analyzer.domain.entities.page import Badge, Page
+
+        await jobs.add(
+            Job(
+                id="anterior",
+                url=SITE,
+                status=JobStatus.COMPLETED,
+                created_at=datetime(2020, 1, 1, tzinfo=UTC),
+            )
+        )
+        await pages.add(
+            Page(
+                id="anterior-p",
+                job_id="anterior",
+                url=URL_A,
+                geo_score=score,
+                badge=Badge.from_score(score),
+            )
+        )
+
+    async def _rodar(
+        self,
+        jobs: InMemoryJobRepository,
+        pages: InMemoryPageRepository,
+        *,
+        limite: float = 5.0,
+    ) -> Job:
+        from datetime import UTC, datetime
+
+        await jobs.add(
+            Job(
+                id="j1",
+                url=SITE,
+                auto_select=True,
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        )
+        use_case, _ = _use_case(
+            jobs=jobs,
+            pages=pages,
+            fetched={URL_A: _ok(URL_A)},
+            discovered=DiscoveredUrls(urls=(URL_A,)),
+            detect_regression=DetectRegressionUseCase(jobs=jobs, pages=pages, threshold=limite),
+        )
+        return await use_case.execute("j1")
+
+    async def test_queda_grava_a_nota_no_job_concluido(self) -> None:
+        jobs = InMemoryJobRepository()
+        pages = InMemoryPageRepository()
+        await self._execucao_anterior(jobs, pages, 100.0)
+
+        job = await self._rodar(jobs, pages)
+
+        assert job.status is JobStatus.COMPLETED
+        assert job.regression_note is not None
+        assert job.regression_note.previous_job_id == "anterior"
+
+    async def test_status_final_e_alerta_chegam_no_mesmo_estado_persistido(self) -> None:
+        """Um dashboard aberto no intervalo veria job pronto e sem aviso."""
+        jobs = InMemoryJobRepository()
+        pages = InMemoryPageRepository()
+        await self._execucao_anterior(jobs, pages, 100.0)
+
+        await self._rodar(jobs, pages)
+
+        concluidos = [
+            estado
+            for estado in jobs.persisted
+            if estado.id == "j1" and estado.status is JobStatus.COMPLETED
+        ]
+        assert concluidos
+        assert all(estado.regression_note is not None for estado in concluidos)
+
+    async def test_sem_execucao_anterior_o_job_conclui_sem_nota(self) -> None:
+        jobs = InMemoryJobRepository()
+        pages = InMemoryPageRepository()
+
+        job = await self._rodar(jobs, pages)
+
+        assert job.status is JobStatus.COMPLETED
+        assert job.regression_note is None
+
+    async def test_sem_detector_o_job_conclui_igual(self) -> None:
+        """A Fase 1 nao conhecia regressao: o fluxo nao depende do detector."""
+        jobs = InMemoryJobRepository()
+        pages = InMemoryPageRepository()
+        await jobs.add(Job(id="j1", url=SITE, auto_select=True))
+        use_case, _ = _use_case(
+            jobs=jobs,
+            pages=pages,
+            fetched={URL_A: _ok(URL_A)},
+            discovered=DiscoveredUrls(urls=(URL_A,)),
+        )
+
+        job = await use_case.execute("j1")
+
+        assert job.status is JobStatus.COMPLETED
+        assert job.regression_note is None

@@ -75,9 +75,14 @@
           &middot; perfil {{ job.weight_profile }}
         </p>
       </div>
-      <form method="post" action="/jobs/{{ job.id }}/delete">
-        <button class="text-xs text-rose-700 underline" type="submit">excluir</button>
-      </form>
+      <div class="flex shrink-0 items-center gap-3 text-xs">
+        {# CA-007.1: histórico do domínio, não deste job. #}
+        <a class="underline" href="/history?url={{ job.url | urlencode }}"
+           title="Histórico deste domínio">📈 histórico</a>
+        <form method="post" action="/jobs/{{ job.id }}/delete">
+          <button class="text-rose-700 underline" type="submit">excluir</button>
+        </form>
+      </div>
     </li>
     {% endfor %}
   </ul>

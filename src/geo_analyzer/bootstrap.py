@@ -22,6 +22,7 @@ from geo_analyzer.infrastructure.db.engine import create_engine, create_session_
 from geo_analyzer.infrastructure.db.repositories import (
     SqlJobRepository,
     SqlPageRepository,
+    SqlScheduleRepository,
     SqlWorkerHeartbeats,
 )
 from geo_analyzer.infrastructure.llm.availability import ModelCheck, check_model
@@ -52,6 +53,7 @@ class Runtime:
     session_factory: async_sessionmaker[AsyncSession]
     jobs: SqlJobRepository
     pages: SqlPageRepository
+    schedules: SqlScheduleRepository
     heartbeats: SqlWorkerHeartbeats
     llm_gateway: LlmGateway
     model_check: ModelCheck
@@ -83,6 +85,7 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
             session_factory=session_factory,
             jobs=jobs,
             pages=pages,
+            schedules=SqlScheduleRepository(session_factory),
             heartbeats=SqlWorkerHeartbeats(session_factory),
             llm_gateway=llm_gateway,
             model_check=model_check,

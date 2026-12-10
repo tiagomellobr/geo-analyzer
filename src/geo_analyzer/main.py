@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
+from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
 from geo_analyzer.bootstrap import configure_logging, log_config, open_runtime, warn_if_exposed
 from geo_analyzer.domain.ports.repositories import WorkerHeartbeats
 from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
@@ -55,6 +56,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.model_check = runtime.model_check
         app.state.job_repository = runtime.jobs
         app.state.page_repository = runtime.pages
+        app.state.schedule_repository = runtime.schedules
         app.state.worker_heartbeats = runtime.heartbeats
         app.state.analysis_runner = runtime.runner
         app.state.host_resolver = SystemHostResolver()
@@ -66,6 +68,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 runner=runtime.runner,
                 heartbeats=runtime.heartbeats,
                 concurrency=settings.WORKER_CONCURRENCY,
+                scheduler=RunDueSchedulesUseCase(
+                    schedules=runtime.schedules,
+                    jobs=runtime.jobs,
+                    weight_profile=settings.WEIGHT_PROFILE,
+                ),
             )
             app.state.worker = worker
             await worker.announce()
@@ -99,6 +106,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.pdf_cache = PdfCache.from_settings(settings)
     app.state.worker = None
     app.state.worker_heartbeats = None
+    app.state.schedule_repository = None
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> JSONResponse:

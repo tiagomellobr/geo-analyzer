@@ -14,6 +14,7 @@ from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
 
+from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.errors import EmptySelection, InvalidStatusTransition
 
 
@@ -91,6 +92,8 @@ class Job:
     cancelled_at: datetime | None = None
     warning_message: str | None = None
     error_message: str | None = None
+    regression_note: RegressionNote | None = None
+    """Queda de score em relacao a execucao anterior do site (CA-007.3)."""
 
     @property
     def awaiting_selection(self) -> bool:
@@ -170,6 +173,15 @@ class Job:
         if not chosen:
             raise EmptySelection("selecione ao menos uma pagina para analisar")
         return replace(self, pages_list=chosen, total_pages=len(chosen), updated_at=now)
+
+    def with_regression(self, note: RegressionNote | None) -> Job:
+        """Anexa (ou limpa) o alerta de regressao da CA-007.3.
+
+        Separado de `transition_to` de proposito: a deteccao e uma consulta ao
+        historico do site, nao uma regra do ciclo de vida, e um job pode
+        concluir sem que ela tenha sido possivel.
+        """
+        return replace(self, regression_note=note)
 
     def returned_to_queue(self, *, now: datetime | None = None) -> Job:
         """Devolve o job em andamento para `pending`.

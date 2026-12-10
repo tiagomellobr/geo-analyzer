@@ -21,8 +21,11 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from geo_analyzer.application.errors import JobNotAwaitingSelection, JobNotFound
 from geo_analyzer.application.queries.dashboard import build_dashboard
+from geo_analyzer.application.queries.history import build_history
 from geo_analyzer.application.queries.select_pages import build_select_pages
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
+from geo_analyzer.application.use_cases.compare_jobs import CompareJobsUseCase, is_comparable
+from geo_analyzer.application.use_cases.schedules import CreateScheduleUseCase
 from geo_analyzer.application.use_cases.select_pages import SelectPagesUseCase
 from geo_analyzer.domain.criteria.catalog import (
     PAPER_DELTA_SUM,
@@ -32,7 +35,14 @@ from geo_analyzer.domain.criteria.catalog import (
 )
 from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, available_profiles
 from geo_analyzer.domain.entities.job import Job, JobStatus
-from geo_analyzer.domain.errors import EmptySelection, UrlPolicyError
+from geo_analyzer.domain.entities.schedule import Frequency, parse_frequency
+from geo_analyzer.domain.errors import (
+    EmptySelection,
+    ScheduleAlreadyExists,
+    UnknownFrequency,
+    UrlPolicyError,
+)
+from geo_analyzer.infrastructure.svg.sparkline import render_sparkline
 from geo_analyzer.interface.deadline import within
 from geo_analyzer.interface.deps import (
     HostResolverDep,
@@ -40,6 +50,7 @@ from geo_analyzer.interface.deps import (
     PageRepositoryDep,
     PdfCacheDep,
     QueueNotifierDep,
+    ScheduleRepositoryDep,
     SettingsDep,
     WorkerHeartbeatsDep,
 )
@@ -107,6 +118,14 @@ SORT_LABELS: tuple[tuple[str, str], ...] = (
     ("score_desc", "maior score"),
     ("score_asc", "menor score"),
     ("url", "URL"),
+)
+
+HISTORY_LIMIT = 100
+"""Execucoes mostradas no historico de um dominio (CA-007.1). Alem disso a
+tabela deixa de ser legivel e a sparkline, de ter forma."""
+
+FREQUENCY_LABELS: tuple[tuple[str, str], ...] = tuple(
+    (item.value, item.label) for item in Frequency
 )
 
 
@@ -282,8 +301,16 @@ async def dashboard(
     sort: Annotated[str, Query()] = "score_desc",
     page: Annotated[int, Query(ge=1)] = 1,
 ) -> HTMLResponse:
-    """CA-001.7. Contadores e top 5 vem da query, calculados antes do filtro."""
+    """CA-001.7. Contadores e top 5 vem da query, calculados antes do filtro.
+
+    A execucao anterior e consultada aqui, e nao no template, porque e ela que
+    decide se o botao "Comparar" da CA-007.2 existe. So job concluido tem
+    anterior: num job em andamento a comparacao mostraria o site anterior
+    inteiro como "removido", porque as paginas deste ainda nao existem.
+    """
     job = await _require_job(jobs, job_id)
+    comparison = CompareJobsUseCase(jobs=jobs, pages=pages)
+    previous = await comparison.previous_of(job) if is_comparable(job) else None
     view = build_dashboard(
         job,
         await pages.list_for_job(job_id),
@@ -291,6 +318,7 @@ async def dashboard(
         sort=sort,
         page=page,
         skipped=await jobs.list_skipped(job_id),
+        previous_job_id=previous.id if previous else None,
     )
     return templates.TemplateResponse(
         request,
@@ -327,6 +355,130 @@ async def page_detail(
     )
 
 
+@router.get("/history")
+async def history(
+    request: Request,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    url: Annotated[str, Query()],
+) -> HTMLResponse:
+    """CA-007.1: as execucoes do dominio, com delta e sparkline.
+
+    A tela mostra as `HISTORY_LIMIT` mais recentes, nao a vida toda do site: um
+    site reanalisado diariamente passa de mil execucoes em tres anos, e a tabela
+    inteira nem caberia na pagina. A view sabe que bateu no teto e avisa.
+
+    A URL e normalizada antes da consulta (o botao 📈 manda a do job, mas o
+    endereco pode ser digitado) e **nao** passa pela checagem de SSRF: aqui
+    nao sai requisicao nenhuma para o site, so uma leitura do banco.
+    """
+    from geo_analyzer.domain import url_policy
+
+    try:
+        site_url = url_policy.normalize_url(url)
+    except UrlPolicyError:
+        site_url = url
+
+    found = list(await jobs.list_by_site(site_url, limit=HISTORY_LIMIT))
+    view = build_history(
+        site_url,
+        found,
+        await pages.average_scores([job.id for job in found]),
+        limit=HISTORY_LIMIT,
+    )
+    return templates.TemplateResponse(
+        request,
+        "history.html",
+        {"view": view, "sparkline": render_sparkline(view.scores)},
+    )
+
+
+@router.get("/jobs/{job_id}/compare")
+async def compare(
+    request: Request,
+    job_id: str,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+) -> HTMLResponse:
+    """CA-007.2: comparacao com a execucao `completed` imediatamente anterior.
+
+    Sem execucao anterior a resposta e 200 com a tela explicando, nao 404: o
+    job existe, e "ainda nao ha com que comparar" e uma informacao, nao um erro.
+    """
+    job = await _require_job(jobs, job_id)
+    view = await CompareJobsUseCase(jobs=jobs, pages=pages).execute(job_id)
+    return templates.TemplateResponse(request, "compare.html", {"view": view, "job": job})
+
+
+@router.get("/schedules")
+async def schedules_page(
+    request: Request,
+    schedules: ScheduleRepositoryDep,
+    settings: SettingsDep,
+) -> HTMLResponse:
+    """CA-007.4: lista os agendamentos e o formulario de criacao."""
+    return templates.TemplateResponse(
+        request,
+        "schedules.html",
+        {
+            "schedules": await schedules.list_all(),
+            "frequencies": FREQUENCY_LABELS,
+            "embedded_worker": settings.RUN_EMBEDDED_WORKER,
+        },
+    )
+
+
+@router.post("/schedules", response_model=None)
+async def create_schedule(
+    request: Request,
+    schedules: ScheduleRepositoryDep,
+    settings: SettingsDep,
+    resolver: HostResolverDep,
+    url: Annotated[str, Form()],
+    frequency: Annotated[str, Form()] = Frequency.WEEKLY.value,
+) -> HTMLResponse | RedirectResponse:
+    """CA-007.4: cria o agendamento de um site.
+
+    A URL passa pela mesma checagem de SSRF da `POST /analyze`: o agendamento
+    vai disparar um crawl sozinho, de madrugada, sem ninguem olhando — e a
+    ultima hora de descobrir que o endereco e proibido.
+    """
+    try:
+        normalized = await _validate(url, resolver=resolver, settings=settings)
+        chosen = parse_frequency(frequency)
+    except (UrlPolicyError, UnknownFrequency) as exc:
+        return await _schedules_with_error(
+            request, schedules, settings, str(exc), url=url, frequency=frequency
+        )
+
+    try:
+        await CreateScheduleUseCase(schedules=schedules).execute(normalized, chosen)
+    except ScheduleAlreadyExists as exc:
+        return await _schedules_with_error(
+            request, schedules, settings, str(exc), url=url, frequency=chosen.value
+        )
+
+    return RedirectResponse("/schedules", status_code=303)
+
+
+@router.post("/schedules/{schedule_id}/delete")
+async def delete_schedule(schedule_id: str, schedules: ScheduleRepositoryDep) -> RedirectResponse:
+    """CA-007.4. Excluir o agendamento nao toca nos jobs que ele criou."""
+    if not await schedules.delete(schedule_id):
+        raise HTTPException(status_code=404, detail="agendamento nao encontrado")
+    return RedirectResponse("/schedules", status_code=303)
+
+
+@router.post("/schedules/{schedule_id}/toggle")
+async def toggle_schedule(schedule_id: str, schedules: ScheduleRepositoryDep) -> RedirectResponse:
+    """CA-007.4: pausa ou retoma o agendamento (`ScheduledAnalysis.toggled`)."""
+    schedule = await schedules.get(schedule_id)
+    if schedule is None:
+        raise HTTPException(status_code=404, detail="agendamento nao encontrado")
+    await schedules.save(schedule.toggled(now=datetime.now(UTC)))
+    return RedirectResponse("/schedules", status_code=303)
+
+
 @router.post("/jobs/{job_id}/delete")
 async def delete_job(
     job_id: str, jobs: JobRepositoryDep, pdf_cache: PdfCacheDep
@@ -361,6 +513,35 @@ async def _validate(raw: str, *, resolver: HostResolverDep, settings: SettingsDe
         allow_private_hosts=settings.ALLOW_PRIVATE_HOSTS,
     )
     return normalized
+
+
+async def _schedules_with_error(
+    request: Request,
+    schedules: ScheduleRepositoryDep,
+    settings: SettingsDep,
+    error: str,
+    *,
+    url: str,
+    frequency: str,
+) -> HTMLResponse:
+    """Reexibe a tela de agendamentos com a mensagem inline e 400.
+
+    Devolve a URL **e** a periodicidade escolhidas: quem errou o endereco nao
+    tem por que reescolher "mensal" no `select`.
+    """
+    return templates.TemplateResponse(
+        request,
+        "schedules.html",
+        {
+            "schedules": await schedules.list_all(),
+            "frequencies": FREQUENCY_LABELS,
+            "embedded_worker": settings.RUN_EMBEDDED_WORKER,
+            "error": error,
+            "url": url,
+            "frequency": frequency,
+        },
+        status_code=400,
+    )
 
 
 def _elsewhere(job: Job) -> RedirectResponse:

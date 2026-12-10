@@ -13,6 +13,7 @@ import io
 import json
 import os
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,8 @@ from geo_analyzer.domain.criteria.score import PROXY_LABEL
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.regression import RegressionNote
+from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.infrastructure.pdf import report as pdf_report
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
@@ -32,12 +35,19 @@ from geo_analyzer.interface.deps import (
     get_page_repository,
     get_pdf_cache,
     get_queue_notifier,
+    get_schedule_repository,
     get_settings,
 )
+from geo_analyzer.interface.web import routes
 from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
 from tests.builders import settings_with
-from tests.doubles import InMemoryJobRepository, InMemoryPageRepository, StubResolver
+from tests.doubles import (
+    InMemoryJobRepository,
+    InMemoryPageRepository,
+    InMemoryScheduleRepository,
+    StubResolver,
+)
 
 SITE = "https://site.com/"
 
@@ -90,6 +100,11 @@ def queue() -> SpyQueue:
 
 
 @pytest.fixture
+def schedules() -> InMemoryScheduleRepository:
+    return InMemoryScheduleRepository()
+
+
+@pytest.fixture
 def pdf_cache(tmp_path: Path) -> PdfCache:
     """Cache de PDF isolado por teste: nada vai para o temporario do sistema."""
     return PdfCache(tmp_path / "pdf-cache")
@@ -99,6 +114,7 @@ def pdf_cache(tmp_path: Path) -> PdfCache:
 def web_app(
     jobs: InMemoryJobRepository,
     pages: InMemoryPageRepository,
+    schedules: InMemoryScheduleRepository,
     queue: SpyQueue,
     pdf_cache: PdfCache,
 ) -> FastAPI:
@@ -111,6 +127,7 @@ def web_app(
     )
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
+    app.dependency_overrides[get_schedule_repository] = lambda: schedules
     app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     # resolver dublado por padrao: nenhum teste faz DNS de verdade
@@ -1039,6 +1056,7 @@ async def test_allow_private_hosts_libera_a_intranet_no_analyze(
     )
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
+    app.dependency_overrides[get_schedule_repository] = lambda: schedules
     app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     app.dependency_overrides[get_host_resolver] = lambda: StubResolver(
@@ -1222,3 +1240,532 @@ async def test_banner_de_worker_ausente(
         for pagina in ("/", "/jobs/j1/progress", "/sobre-o-score"):
             corpo = (await client.get(pagina)).text
             assert ('id="worker-missing"' in corpo) is aviso, pagina
+
+
+# ------------------------------------------------------- historico (CA-007.1)
+
+
+async def _execucao(
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    job_id: str,
+    *,
+    dia: int,
+    score: float | None,
+    url: str = SITE,
+    profile: str = "geral",
+) -> Job:
+    job = await jobs.add(
+        Job(
+            id=job_id,
+            url=url,
+            status=JobStatus.COMPLETED,
+            weight_profile=profile,
+            total_pages=1,
+            processed_pages=1,
+            created_at=datetime(2026, 12, dia, 9, 0, tzinfo=UTC),
+        )
+    )
+    if score is not None:
+        await pages.add(
+            Page(
+                id=f"{job_id}-p",
+                job_id=job_id,
+                url=f"{url}a",
+                geo_score=score,
+                badge=Badge.from_score(score),
+            )
+        )
+    return job
+
+
+async def test_historico_lista_execucoes_com_delta_e_sparkline(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _execucao(jobs, pages, "h1", dia=1, score=60.0)
+    await _execucao(jobs, pages, "h2", dia=2, score=72.0)
+
+    response = await web.get("/history", params={"url": SITE})
+    corpo = response.text
+
+    assert response.status_code == 200
+    assert "+12.0" in corpo
+    assert "<svg" in corpo
+    assert 'data-job="h2"' in corpo
+    assert 'data-job="h1"' in corpo
+
+
+async def test_historico_de_uma_execucao_nao_mostra_delta(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _execucao(jobs, pages, "h1", dia=1, score=60.0)
+
+    corpo = (await web.get("/history", params={"url": SITE})).text
+
+    assert "+" not in _celula_delta(corpo, "h1")
+
+
+async def test_historico_normaliza_a_url_pedida(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """O botao 📈 manda a URL do job, mas o endereco pode ser digitado."""
+    await _execucao(jobs, pages, "h1", dia=1, score=60.0)
+
+    response = await web.get("/history", params={"url": "https://SITE.com"})
+
+    assert response.status_code == 200
+    assert 'data-job="h1"' in response.text
+
+
+async def test_historico_de_site_sem_execucao_responde_200(web: AsyncClient) -> None:
+    response = await web.get("/history", params={"url": "https://vazio.com/"})
+
+    assert response.status_code == 200
+    assert "Nenhuma execução para este site ainda." in response.text
+
+
+async def test_historico_exige_a_url(web: AsyncClient) -> None:
+    assert (await web.get("/history")).status_code == 422
+
+
+async def test_lista_de_recentes_tem_botao_de_historico(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-007.1: botao 📈 na lista de analises recentes."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.COMPLETED))
+
+    corpo = (await web.get("/")).text
+
+    assert "📈" in corpo
+    assert "/history?url=" in corpo
+
+
+def _celula_delta(corpo: str, job_id: str) -> str:
+    """A linha da tabela de historico do job, para olhar so a coluna Δ."""
+    inicio = corpo.index(f'data-job="{job_id}"')
+    return corpo[inicio : corpo.index("</tr>", inicio)]
+
+
+# ------------------------------------------------------- comparacao (CA-007.2)
+
+
+async def test_comparacao_mostra_melhoras_regressoes_e_tabela(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await jobs.add(
+        Job(
+            id="ant",
+            url=SITE,
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 12, 1, 9, 0, tzinfo=UTC),
+        )
+    )
+    await jobs.add(
+        Job(
+            id="atual",
+            url=SITE,
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 12, 2, 9, 0, tzinfo=UTC),
+        )
+    )
+    for job_id, melhor, pior in (("ant", 50.0, 90.0), ("atual", 80.0, 40.0)):
+        await pages.add(
+            Page(
+                id=f"{job_id}-m",
+                job_id=job_id,
+                url=f"{SITE}melhorou",
+                geo_score=melhor,
+                badge=Badge.from_score(melhor),
+            )
+        )
+        await pages.add(
+            Page(
+                id=f"{job_id}-p",
+                job_id=job_id,
+                url=f"{SITE}piorou",
+                geo_score=pior,
+                badge=Badge.from_score(pior),
+            )
+        )
+
+    response = await web.get("/jobs/atual/compare")
+    corpo = response.text
+
+    assert response.status_code == 200
+    assert "+30.0" in corpo
+    assert "-50.0" in corpo
+    assert 'data-kind="changed"' in corpo
+    assert "/jobs/ant" in corpo
+
+
+async def test_comparacao_classifica_pagina_nova_e_removida(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _execucao(jobs, pages, "ant", dia=1, score=60.0)
+    await jobs.add(
+        Job(
+            id="atual",
+            url=SITE,
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 12, 2, 9, 0, tzinfo=UTC),
+        )
+    )
+    await pages.add(
+        Page(
+            id="atual-nova",
+            job_id="atual",
+            url=f"{SITE}nova",
+            geo_score=70.0,
+            badge=Badge.YELLOW,
+        )
+    )
+
+    corpo = (await web.get("/jobs/atual/compare")).text
+
+    assert 'data-kind="new"' in corpo
+    assert 'data-kind="removed"' in corpo
+
+
+async def test_comparacao_sem_execucao_anterior_explica_em_200(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """O job existe: "nao ha com que comparar" e informacao, nao erro."""
+    await _execucao(jobs, pages, "so-esse", dia=1, score=60.0)
+
+    response = await web.get("/jobs/so-esse/compare")
+
+    assert response.status_code == 200
+    assert 'id="no-previous"' in response.text
+
+
+async def test_comparacao_de_job_inexistente_e_404(web: AsyncClient) -> None:
+    assert (await web.get("/jobs/fantasma/compare")).status_code == 404
+
+
+async def test_dashboard_de_job_em_andamento_nao_oferece_comparacao(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """Job em andamento ainda nao gravou as paginas dele: a comparacao
+    apresentaria o site anterior inteiro como "removido"."""
+    await _execucao(jobs, pages, "concluido", dia=1, score=60.0)
+    await jobs.add(
+        Job(
+            id="rodando",
+            url=SITE,
+            status=JobStatus.CRAWLING,
+            created_at=datetime(2026, 12, 2, 9, 0, tzinfo=UTC),
+        )
+    )
+
+    corpo = (await web.get("/jobs/rodando")).text
+
+    assert 'id="compare-link"' not in corpo
+
+
+async def test_dashboard_mostra_comparar_so_com_execucao_anterior(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-007.2: o botao "↔ Comparar" aparece quando ha execucao anterior."""
+    await _execucao(jobs, pages, "primeiro", dia=1, score=60.0)
+
+    sozinho = (await web.get("/jobs/primeiro")).text
+    assert 'id="compare-link"' not in sozinho
+
+    await _execucao(jobs, pages, "segundo", dia=2, score=70.0)
+    acompanhado = (await web.get("/jobs/segundo")).text
+    assert 'id="compare-link"' in acompanhado
+    assert "/jobs/segundo/compare" in acompanhado
+
+
+# -------------------------------------------------------- regressao (CA-007.3)
+
+
+async def test_dashboard_mostra_banner_de_regressao_com_link_para_a_comparacao(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _execucao(jobs, pages, "ant", dia=1, score=80.0)
+    await jobs.add(
+        Job(
+            id="atual",
+            url=SITE,
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 12, 2, 9, 0, tzinfo=UTC),
+            regression_note=RegressionNote(
+                previous_job_id="ant", previous_score=80.0, current_score=60.0
+            ),
+        )
+    )
+
+    corpo = (await web.get("/jobs/atual")).text
+    banner = _banner(corpo, "regression")
+
+    assert "📉" in banner
+    assert "20.0" in banner
+    assert "/jobs/atual/compare" in banner
+
+
+async def test_dashboard_sem_regressao_nao_mostra_o_banner(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages)
+
+    assert 'id="regression"' not in (await web.get("/jobs/j1")).text
+
+
+# ------------------------------------------------------ agendamentos (CA-007.4)
+
+
+def _agendamento(
+    schedule_id: str = "s1",
+    *,
+    site: str = SITE,
+    frequency: Frequency = Frequency.WEEKLY,
+    active: bool = True,
+) -> ScheduledAnalysis:
+    return ScheduledAnalysis(
+        id=schedule_id,
+        site_url=site,
+        frequency=frequency,
+        next_run_at=datetime(2026, 12, 20, 3, 0, tzinfo=UTC),
+        active=active,
+        created_at=datetime(2026, 12, 10, 3, 0, tzinfo=UTC),
+    )
+
+
+async def test_tela_de_agendamentos_lista_e_oferece_as_frequencias(
+    web: AsyncClient, schedules: InMemoryScheduleRepository
+) -> None:
+    await schedules.add(_agendamento())
+
+    response = await web.get("/schedules")
+    corpo = response.text
+
+    assert response.status_code == 200
+    assert 'data-schedule="s1"' in corpo
+    for frequency in Frequency:
+        assert f'value="{frequency.value}"' in corpo
+
+
+async def test_tela_de_agendamentos_sem_nenhum(web: AsyncClient) -> None:
+    assert "Nenhum agendamento ainda." in (await web.get("/schedules")).text
+
+
+async def test_criar_agendamento_grava_e_redireciona(
+    web: AsyncClient, schedules: InMemoryScheduleRepository
+) -> None:
+    response = await web.post(
+        "/schedules", data={"url": "https://exemplo.com", "frequency": "daily"}
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/schedules"
+    criado = next(iter(schedules.schedules.values()))
+    assert criado.site_url == "https://exemplo.com/"
+    assert criado.frequency is Frequency.DAILY
+    assert criado.auto_select is True
+
+
+async def test_criar_agendamento_rejeita_host_privado(
+    web_app: FastAPI, web: AsyncClient, schedules: InMemoryScheduleRepository
+) -> None:
+    """CA-001.2: o agendamento dispara crawl sozinho; validar depois seria tarde."""
+    web_app.dependency_overrides[get_host_resolver] = lambda: StubResolver(
+        {"interno": ("127.0.0.1",)}
+    )
+
+    response = await web.post("/schedules", data={"url": "http://interno/", "frequency": "daily"})
+
+    assert response.status_code == 400
+    assert 'id="schedule-error"' in response.text
+    assert schedules.schedules == {}
+
+
+async def test_criar_agendamento_rejeita_frequencia_invalida(
+    web: AsyncClient, schedules: InMemoryScheduleRepository
+) -> None:
+    response = await web.post(
+        "/schedules", data={"url": "https://exemplo.com", "frequency": "hourly"}
+    )
+
+    assert response.status_code == 400
+    assert 'id="schedule-error"' in response.text
+    assert schedules.schedules == {}
+
+
+async def test_segundo_agendamento_do_mesmo_site_volta_com_erro_inline(
+    web: AsyncClient, schedules: InMemoryScheduleRepository
+) -> None:
+    await schedules.add(_agendamento(site="https://exemplo.com/"))
+
+    response = await web.post(
+        "/schedules", data={"url": "https://exemplo.com", "frequency": "daily"}
+    )
+
+    assert response.status_code == 400
+    assert 'id="schedule-error"' in response.text
+    assert len(schedules.schedules) == 1
+
+
+async def test_pausar_e_retomar_agendamento(
+    web: AsyncClient, schedules: InMemoryScheduleRepository
+) -> None:
+    await schedules.add(_agendamento())
+
+    pausa = await web.post("/schedules/s1/toggle")
+    assert pausa.status_code == 303
+    assert schedules.schedules["s1"].active is False
+
+    await web.post("/schedules/s1/toggle")
+    assert schedules.schedules["s1"].active is True
+
+
+async def test_excluir_agendamento(web: AsyncClient, schedules: InMemoryScheduleRepository) -> None:
+    await schedules.add(_agendamento())
+
+    response = await web.post("/schedules/s1/delete")
+
+    assert response.status_code == 303
+    assert schedules.schedules == {}
+
+
+async def test_excluir_agendamento_inexistente_e_404(web: AsyncClient) -> None:
+    assert (await web.post("/schedules/fantasma/delete")).status_code == 404
+
+
+async def test_pausar_agendamento_inexistente_e_404(web: AsyncClient) -> None:
+    assert (await web.post("/schedules/fantasma/toggle")).status_code == 404
+
+
+async def test_toda_pagina_leva_ao_agendamento(web: AsyncClient) -> None:
+    assert 'href="/schedules"' in (await web.get("/")).text
+
+
+# ------------------------------------------- perfil de peso nas telas da fase 7
+
+
+async def test_historico_repete_o_perfil_da_ultima_execucao_ao_reanalisar(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """Reanalisar no perfil default quebraria a serie da propria tela."""
+    await _execucao(jobs, pages, "hp1", dia=1, score=60.0, profile="factual")
+
+    corpo = (await web.get("/history", params={"url": SITE})).text
+
+    assert '<input type="hidden" name="weight_profile" value="factual">' in corpo
+
+
+async def test_historico_avisa_quando_a_serie_mistura_perfis(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _execucao(jobs, pages, "hp2", dia=1, score=60.0, profile="geral")
+    await _execucao(jobs, pages, "hp3", dia=2, score=70.0, profile="factual")
+
+    corpo = (await web.get("/history", params={"url": SITE})).text
+
+    assert 'id="history-mixed-profiles"' in corpo
+
+
+async def test_historico_de_perfil_unico_nao_avisa_nada(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _execucao(jobs, pages, "hp4", dia=1, score=60.0)
+    await _execucao(jobs, pages, "hp5", dia=2, score=70.0)
+
+    corpo = (await web.get("/history", params={"url": SITE})).text
+
+    assert 'id="history-mixed-profiles"' not in corpo
+    assert 'id="history-truncated"' not in corpo
+
+
+async def test_comparacao_avisa_quando_os_perfis_diferem(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _execucao(jobs, pages, "cp1", dia=1, score=60.0, profile="geral")
+    await _execucao(jobs, pages, "cp2", dia=2, score=70.0, profile="factual")
+
+    corpo = (await web.get("/jobs/cp2/compare")).text
+
+    assert 'id="profile-mismatch"' in corpo
+
+
+async def test_comparacao_do_mesmo_perfil_nao_avisa(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _execucao(jobs, pages, "cp3", dia=1, score=60.0)
+    await _execucao(jobs, pages, "cp4", dia=2, score=70.0)
+
+    corpo = (await web.get("/jobs/cp4/compare")).text
+
+    assert 'id="profile-mismatch"' not in corpo
+
+
+async def test_historico_truncado_avisa_que_ha_execucoes_de_fora(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CA-007.1 mostra as mais recentes, nao a vida toda do site."""
+    monkeypatch.setattr(routes, "HISTORY_LIMIT", 2)
+    for indice in range(3):
+        await _execucao(jobs, pages, f"ht{indice}", dia=indice + 1, score=60.0)
+
+    corpo = (await web.get("/history", params={"url": SITE})).text
+
+    assert 'id="history-truncated"' in corpo
+    assert corpo.count("data-job=") == 2
+
+
+async def test_erro_ao_agendar_preserva_a_periodicidade_escolhida(
+    web: AsyncClient, schedules: InMemoryScheduleRepository
+) -> None:
+    """Quem errou o endereco nao tem por que reescolher "mensal" no select."""
+    await schedules.add(_agendamento(site="https://exemplo.com/"))
+
+    response = await web.post(
+        "/schedules", data={"url": "https://exemplo.com", "frequency": "monthly"}
+    )
+
+    assert response.status_code == 400
+    assert '<option value="monthly" selected>' in response.text
+
+
+async def test_erro_de_periodicidade_invalida_nao_marca_opcao_nenhuma(
+    web: AsyncClient, schedules: InMemoryScheduleRepository
+) -> None:
+    response = await web.post(
+        "/schedules", data={"url": "https://exemplo.com", "frequency": "hourly"}
+    )
+
+    assert response.status_code == 400
+    assert "selected" not in response.text
+
+
+async def test_historico_e_comparacao_concordam_sobre_o_mesmo_job(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-007.1 e CA-007.2 nao podem dar deltas de sinais opostos.
+
+    Com um job interrompido no meio da serie, o historico ja pontuou a media
+    parcial dele e dizia "+18.0" onde a comparacao — que so olha job
+    `completed` — dizia "-2.0" para a mesma execucao.
+    """
+    await _execucao(jobs, pages, "hc1", dia=1, score=60.0)
+    await jobs.add(
+        Job(
+            id="hc2",
+            url=SITE,
+            status=JobStatus.CRAWLING,
+            created_at=datetime(2026, 12, 2, 9, 0, tzinfo=UTC),
+        )
+    )
+    await pages.add(Page(id="hc2-p", job_id="hc2", url=f"{SITE}a", geo_score=40.0, badge=Badge.RED))
+    await _execucao(jobs, pages, "hc3", dia=3, score=58.0)
+
+    historico = (await web.get("/history", params={"url": SITE})).text
+    comparacao = (await web.get("/jobs/hc3/compare")).text
+
+    assert "-2.0" in historico
+    assert "+18.0" not in historico
+    assert "-2.0" in comparacao
+    assert "/jobs/hc1" in comparacao

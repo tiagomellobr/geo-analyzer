@@ -86,10 +86,11 @@ O sistema é organizado em círculos concêntricos onde as dependências apontam
    - **Zero dependências externas** (apenas stdlib: `dataclasses`, `datetime`, `uuid`, `enum`).
 
 2. **Application (casos de uso) — `src/geo_analyzer/application/`**
-   - Orquestração do fluxo (`DiscoverUrlsUseCase`, `RunAnalysisUseCase`, `EvaluatePageUseCase`, `GenerateLlmSummaryUseCase`, `CompareJobsUseCase`).
+   - Orquestração do fluxo (`DiscoverUrlsUseCase`, `RunAnalysisUseCase`, `EvaluatePageUseCase`, `GenerateLlmSummaryUseCase`, `SelectPagesUseCase`, `CompareJobsUseCase`, `DetectRegressionUseCase`, `RunDueSchedulesUseCase`).
    - Depende **apenas** do domínio. Recebe as portas por injeção no construtor.
-   - Consultas de leitura são funções puras em `application/queries/` (`build_dashboard`, `build_csv`/`build_json`, `build_report`): recebem entidades e devolvem view model ou DTO. O PDF da Fase 4 nasce assim — `build_report` monta o `JobReport` e o gerador em `infrastructure/pdf/` só desenha, sem consultar banco.
+   - Consultas de leitura são funções puras em `application/queries/` (`build_dashboard`, `build_csv`/`build_json`, `build_report`, `build_history`, `build_comparison`): recebem entidades e devolvem view model ou DTO. O PDF da Fase 4 nasce assim — `build_report` monta o `JobReport` e o gerador em `infrastructure/pdf/` só desenha, sem consultar banco. A sparkline da Fase 7 segue o mesmo par: `build_history` resolve deltas e série, e `render_sparkline` em `infrastructure/svg/` só desenha.
    - `GenerateLlmSummaryUseCase` (Fase 4) roda ao fim da análise de cada página, chamado pelo `RunAnalysisUseCase`; como a avaliação, devolve `None` em vez de falhar quando a IA falta.
+   - `DetectRegressionUseCase` (Fase 7) roda ao fim do job, também pelo `RunAnalysisUseCase`, e obedece à mesma regra: falha ao consultar o histórico devolve `None` e o job conclui sem alerta, nunca com erro.
    - `EvaluatePageUseCase` (implementado na Fase 2, previsto aqui como `AnalyzePageUseCase`) é onde o LLM entra e, principalmente, onde ele pode faltar: avalia os 13 critérios pela heurística e substitui os 4 subjetivos pelo veredito do LLM quando ele responde. Nenhuma falha de LLM reprova uma página.
 
 3. **Infrastructure (adaptadores técnicos) — `src/geo_analyzer/infrastructure/`**
@@ -138,12 +139,15 @@ geo-analyzer/
 │   │   ├── entities/ · criteria/ · ports/ · errors.py
 │   ├── application/
 │   │   ├── use_cases/           # discover_urls · evaluate_page · run_analysis · generate_summary
+│   │   │                        # · select_pages · compare_jobs · detect_regression · schedules
 │   │   └── queries/             # dashboard · export (CSV/JSON) · report (DTO do PDF) · worker_health
+│   │                            # · select_pages · history (delta + série) · compare
 │   ├── infrastructure/
 │   │   ├── db/                  # base · engine · models (DBOs) · repositories
 │   │   ├── llm/                 # openrouter · prompts · parsing · cache · sql_cache
 │   │   │                        # · availability (check do modelo) · factory (montagem)
 │   │   ├── pdf/                 # report (ReportLab) · cache (PDF_CACHE_DIR) · fonts/ (DejaVu + LICENSE)
+│   │   ├── svg/                 # sparkline (string SVG do histórico, sem JS)
 │   │   ├── maintenance/         # cleanup (`make cleanup`: llm_cache vencido + PDFs expirados)
 │   │   ├── http/ · webhooks/
 │   └── interface/
@@ -161,7 +165,7 @@ geo-analyzer/
 |---|---|---|
 | **web** | `make dev` / `make run` (`uvicorn geo_analyzer.main:app`) | Serve HTML, SSE e export; só **enfileira** jobs (`pending`, e `selecting` ao receber a seleção de páginas) |
 | **worker** | `make worker` (`python -m geo_analyzer.worker`) | Assume jobs da fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`), faz crawl + análise; heartbeat a cada 30s |
-| **scheduler** | embutido no worker | Dispara reanálises agendadas e rotinas de limpeza (Fases 7 e 14) |
+| **scheduler** | embutido no worker | Laço paralelo ao de heartbeat: a cada 5 min (e na subida) enfileira as reanálises agendadas vencidas (Fase 7); as rotinas de limpeza agendadas são a Fase 14 |
 
 Para uso simples em `localhost`, `RUN_EMBEDDED_WORKER=true` (default) sobe o mesmo `Worker` como task asyncio dentro do processo web (uma única linha de comando). Em servidor, `false` separa os processos; sem heartbeat de worker nos últimos 60s a UI avisa. Encerramento gracioso nos dois modos: o worker para de assumir jobs, espera 5s e devolve para a fila o que não terminou (`Job.returned_to_queue`); o próximo worker retoma sem baixar de novo as páginas gravadas. Lease por job e reassunção de worker morto são a Fase 11.
 
@@ -350,7 +354,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-07):** Fases 0, 1, 2, 3, 4 e 5 concluídas; a Fase 5 adiantou 3 tasks da Fase 11 e 1 da Fase 14 (56/145 tasks), por isso as Fases 11 e 14 estão `em andamento`; as demais `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-10):** Fases 0, 1, 2, 3, 4, 5, 6 e 7 concluídas; a Fase 5 adiantou 3 tasks da Fase 11 e 1 da Fase 14 (62/145 tasks), por isso as Fases 11 e 14 estão `em andamento`; as demais `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
 **Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Na Fase 1 o job rodava em `BackgroundTasks`; desde a Fase 5 a rota só enfileira e o worker (embutido ou separado) processa
@@ -397,7 +401,12 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-006](specs.md#spec-006--seleção-de-páginas-para-análise)
 
 ### Fase 7 — Histórico, Comparação e Agendamentos
-**Status:** `não iniciada`
+**Status:** `concluída` ✔ — histórico por domínio com delta por execução e sparkline SVG montada no servidor, comparação com a execução anterior (top 5 melhoras, top 5 regressões e tabela por URL), alerta 📉 de regressão gravado em `jobs.regression_note` e reanálise agendada (`daily`/`weekly`/`monthly`) disparada pelo laço do worker. Verificada de ponta a ponta no app real, com site local em duas versões e o agendamento vencido recuperado na subida
+**Nota de agendador:** o laço roda **no worker**, junto com o de heartbeat, e verifica os agendamentos na subida antes do primeiro intervalo de 5 minutos — é essa verificação que recupera o horário perdido enquanto o app esteve desligado (CA-007.4). O agendamento não analisa nada por conta própria: enfileira um job `pending` com `auto_select=true`, idêntico ao que `POST /analyze` cria, e a Fase 6 e a resiliência da Fase 3 passam a valer sem uma linha a mais. Quem garante a execução **única** é o `claim_due`, que avança o `next_run_at` no mesmo commit do `FOR UPDATE SKIP LOCKED` — contado do instante do disparo, nunca do horário vencido
+**Nota de regressão:** o alerta é **gravado** ao fim do job, no mesmo `save` que o conclui, e não recalculado quando o dashboard é desenhado. Dois motivos: o job anterior pode ser excluído depois, e o aviso tem de continuar contando o que foi observado quando a comparação era possível; e é o registro que a Fase 13 vai usar para o webhook `regression.detected`, sem refazer a conta. Nenhuma falha da detecção reprova o job — vale a mesma regra do resumo de IA da Fase 4
+**Nota de comparação:** entre duas execuções o site publica, remove e o usuário muda a seleção de páginas (CA-006.3), então cada URL recebe uma classificação explícita — `changed`, `new`, `removed` e `unmeasured`. A última existe para que uma página que caiu em timeout não entre no "top 5 regressões" com a queda inteira do score: erro de rede não é queda de qualidade. **Quem é a execução anterior** sai de uma consulta dirigida ao banco (`JobRepository.previous_completed`), não de um recorte da página de histórico: as N mais recentes filtradas em memória acham o vizinho do job mais novo e perdem o de qualquer job fora das N
+**Nota de comparabilidade:** três telas da fase respondem sobre a mesma série, e elas têm de concordar. Duas regras garantem isso: **só job `completed` pontua** (um job interrompido deixa gravada a média de meio site, e usá-la fazia o histórico dizer `+18.0` onde a comparação dizia `-2.0` para a mesma execução) e **score de perfis de peso diferentes não se compara** — a amplitude medida entre os perfis é de 6,57 pontos, acima do `REGRESSION_THRESHOLD` default, então trocar o perfil bastava para levantar um 📉 sem o site ter mudado nada. A detecção suprime o alerta entre perfis, a comparação e o histórico avisam, e o "Analisar agora" do histórico repete o perfil da última execução pontuada
+**Nota de schema:** `0005_history_schedules` leva o número reservado e, desta vez, coincide com a posição na cadeia (o head da vez era a `0004_discovered_pages`). `scheduled_analyses.last_run_at` vai além da lista da CA-007.4: a tela precisa mostrar a última execução de cada agendamento, e isso não se deduz de `jobs`, onde as análises manuais do mesmo site ficam lado a lado com as agendadas. `jobs.regression_note` usa `JSONB(none_as_null=True)` pelo mesmo motivo de `jobs.pages_list`
 **Objetivo:** histórico por domínio com sparkline, comparação entre execuções, alerta de regressão e reanálise agendada.
 **Specs:** [SPEC-007](specs.md#spec-007--histórico-por-domínio-comparação-e-agendamentos)
 

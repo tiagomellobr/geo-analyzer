@@ -6,6 +6,7 @@ score tem o texto a mao, e o `base.html` o exibe no rodape de toda pagina.
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from fastapi.templating import Jinja2Templates
@@ -46,6 +47,25 @@ def criterion_kind(name: str) -> str:
     return CriterionKind.INFORMATIVE.value
 
 
+def format_moment(moment: datetime | None) -> str:
+    """Data e hora legiveis, ou travessao.
+
+    Os instantes sao gravados em UTC e exibidos em UTC, com o sufixo explicito:
+    o app e self-hosted e o fuso do navegador nao chega ao servidor, entao
+    inventar um horario local seria pior que mostrar o verdadeiro.
+    """
+    if moment is None:
+        return "—"
+    return moment.strftime("%d/%m/%Y %H:%M UTC")
+
+
+def format_delta(delta: float | None) -> str:
+    """Variacao com sinal explicito (`+3.2` / `-5.0`), ou travessao."""
+    if delta is None:
+        return "—"
+    return f"{delta:+.1f}"
+
+
 def build_templates() -> Jinja2Templates:
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.globals.update(
@@ -55,5 +75,7 @@ def build_templates() -> Jinja2Templates:
         BADGE_LABELS=BADGE_LABELS,
         criterion_label=criterion_label,
         criterion_kind=criterion_kind,
+        format_moment=format_moment,
+        format_delta=format_delta,
     )
     return templates

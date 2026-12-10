@@ -10,15 +10,20 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import pytest
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.regression import RegressionNote
+from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
+from geo_analyzer.domain.errors import ScheduleAlreadyExists
 from geo_analyzer.infrastructure.db.engine import create_session_factory
 from geo_analyzer.infrastructure.db.models import (
     CriterionResultRow,
@@ -26,8 +31,13 @@ from geo_analyzer.infrastructure.db.models import (
     JobRow,
     JobSkippedUrlRow,
     PageRow,
+    ScheduledAnalysisRow,
 )
-from geo_analyzer.infrastructure.db.repositories import SqlJobRepository, SqlPageRepository
+from geo_analyzer.infrastructure.db.repositories import (
+    SqlJobRepository,
+    SqlPageRepository,
+    SqlScheduleRepository,
+)
 
 pytestmark = pytest.mark.db
 
@@ -47,6 +57,7 @@ async def session_factory(
             CriterionResultRow.__table__,
             JobSkippedUrlRow.__table__,
             JobDiscoveredUrlRow.__table__,
+            ScheduledAnalysisRow.__table__,
         ):
             await conn.run_sync(table.create, checkfirst=True)
 
@@ -55,6 +66,11 @@ async def session_factory(
 
     async with factory() as session:
         await session.execute(delete(JobRow).where(JobRow.url.like("https://repo-test%")))
+        await session.execute(
+            delete(ScheduledAnalysisRow).where(
+                ScheduledAnalysisRow.site_url.like("https://repo-test%")
+            )
+        )
         await session.commit()
 
 
@@ -498,3 +514,325 @@ async def test_todo_status_do_dominio_cabe_na_coluna(
         guardado = await jobs.get(job_id)
         assert guardado is not None, status
         assert guardado.status is status
+
+
+# ------------------------------------------------------------------ historico (CA-007.1)
+
+
+async def test_average_scores_de_varios_jobs_em_uma_consulta(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    jobs = SqlJobRepository(session_factory)
+    pages = SqlPageRepository(session_factory)
+    await jobs.add(_job("avg-1"))
+    await jobs.add(_job("avg-2"))
+    await pages.add(_page("avg-1-a", "avg-1", score=60.0))
+    await pages.add(_page("avg-1-b", "avg-1", score=80.0))
+    await pages.add(_page("avg-2-a", "avg-2", score=30.0))
+
+    medias = await pages.average_scores(["avg-1", "avg-2"])
+
+    assert medias["avg-1"] == pytest.approx(70.0)
+    assert medias["avg-2"] == pytest.approx(30.0)
+
+
+async def test_average_scores_ignora_pagina_com_erro_de_download(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Mesmo criterio de `Page.analyzed`: falha de rede nao abaixa a media."""
+    jobs = SqlJobRepository(session_factory)
+    pages = SqlPageRepository(session_factory)
+    await jobs.add(_job("avg-3"))
+    await pages.add(_page("avg-3-a", "avg-3", score=90.0))
+    await pages.add(replace(_page("avg-3-b", "avg-3", score=10.0), fetch_error="HTTP 500"))
+
+    assert (await pages.average_scores(["avg-3"]))["avg-3"] == pytest.approx(90.0)
+
+
+async def test_average_scores_omite_job_sem_pagina_analisada(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Media inexistente nao e zero: o job fica fora do dicionario."""
+    jobs = SqlJobRepository(session_factory)
+    pages = SqlPageRepository(session_factory)
+    await jobs.add(_job("avg-4"))
+    await pages.add(replace(_page("avg-4-a", "avg-4"), fetch_error="timeout"))
+
+    assert await pages.average_scores(["avg-4"]) == {}
+
+
+async def test_average_scores_sem_ids_nao_consulta(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    assert await SqlPageRepository(session_factory).average_scores([]) == {}
+
+
+# ------------------------------------------------------------------ regressao (CA-007.3)
+
+
+async def test_regression_note_persiste_como_jsonb(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("reg-1"))
+    nota = RegressionNote(
+        previous_job_id="reg-0",
+        previous_score=81.5,
+        current_score=60.25,
+        detected_at=AGORA,
+    )
+
+    guardado = await jobs.save((await jobs.get("reg-1") or _job("reg-1")).with_regression(nota))
+
+    assert guardado.regression_note == nota
+    relido = await jobs.get("reg-1")
+    assert relido is not None
+    assert relido.regression_note is not None
+    assert relido.regression_note.drop == pytest.approx(21.25)
+
+
+async def test_job_sem_regressao_volta_com_nota_none(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """`none_as_null=True`: NULL de verdade, nao o JSON `'null'`."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("reg-2"))
+
+    recuperado = await jobs.get("reg-2")
+    assert recuperado is not None
+    assert recuperado.regression_note is None
+
+    async with session_factory() as session:
+        linha = (
+            await session.execute(select(JobRow.regression_note).where(JobRow.id == "reg-2"))
+        ).scalar_one()
+    assert linha is None
+
+
+# ------------------------------------------------------------------ agendamentos (CA-007.4)
+
+
+def _schedule(
+    schedule_id: str,
+    *,
+    site: str = SITE,
+    frequency: Frequency = Frequency.DAILY,
+    next_run_at: datetime = AGORA,
+    active: bool = True,
+) -> ScheduledAnalysis:
+    return ScheduledAnalysis(
+        id=schedule_id,
+        site_url=site,
+        frequency=frequency,
+        next_run_at=next_run_at,
+        active=active,
+        created_at=AGORA,
+    )
+
+
+async def test_agendamento_round_trip(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlScheduleRepository(session_factory)
+
+    await repo.add(_schedule("sch-1", frequency=Frequency.MONTHLY))
+    recuperado = await repo.get("sch-1")
+
+    assert recuperado is not None
+    assert recuperado.site_url == SITE
+    assert recuperado.frequency is Frequency.MONTHLY
+    assert recuperado.next_run_at == AGORA
+    assert recuperado.active is True
+    assert recuperado.auto_select is True
+    assert recuperado.last_run_at is None
+
+
+async def test_dois_agendamentos_do_mesmo_site_sao_rejeitados_pelo_banco(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A chave unica e quem decide: entre um SELECT e o INSERT cabe uma corrida."""
+    repo = SqlScheduleRepository(session_factory)
+    await repo.add(_schedule("sch-2"))
+
+    with pytest.raises(ScheduleAlreadyExists):
+        await repo.add(_schedule("sch-3"))
+
+
+async def test_list_all_poe_os_ativos_primeiro_e_pelo_proximo_horario(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlScheduleRepository(session_factory)
+    await repo.add(_schedule("sch-tarde", site=f"{SITE}c", next_run_at=AGORA + timedelta(days=2)))
+    await repo.add(_schedule("sch-cedo", site=f"{SITE}a", next_run_at=AGORA))
+    await repo.add(_schedule("sch-pausado", site=f"{SITE}b", next_run_at=AGORA, active=False))
+
+    ordem = [item.id for item in await repo.list_all()]
+
+    assert ordem.index("sch-cedo") < ordem.index("sch-tarde")
+    assert ordem[-1] == "sch-pausado"
+
+
+async def test_delete_devolve_false_para_agendamento_inexistente(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    assert await SqlScheduleRepository(session_factory).delete("nao-existe") is False
+
+
+async def test_claim_due_devolve_o_vencido_e_reagenda_no_mesmo_commit(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlScheduleRepository(session_factory)
+    await repo.add(_schedule("sch-4", next_run_at=AGORA - timedelta(days=3)))
+
+    assumidos = await repo.claim_due(now=AGORA)
+
+    assert [item.id for item in assumidos] == ["sch-4"]
+    depois = await repo.get("sch-4")
+    assert depois is not None
+    assert depois.next_run_at == AGORA + timedelta(days=1)
+    assert depois.last_run_at == AGORA
+
+
+async def test_claim_due_nao_devolve_o_mesmo_agendamento_duas_vezes(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-007.4: horarios perdidos nao acumulam execucoes."""
+    repo = SqlScheduleRepository(session_factory)
+    await repo.add(_schedule("sch-5", next_run_at=AGORA - timedelta(days=3)))
+
+    primeira = await repo.claim_due(now=AGORA)
+    segunda = await repo.claim_due(now=AGORA)
+
+    assert len(primeira) == 1
+    assert segunda == []
+
+
+async def test_claim_due_ignora_futuro_e_pausado(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlScheduleRepository(session_factory)
+    await repo.add(_schedule("sch-6", site=f"{SITE}f", next_run_at=AGORA + timedelta(days=1)))
+    await repo.add(_schedule("sch-7", site=f"{SITE}p", active=False))
+
+    assert await repo.claim_due(now=AGORA) == []
+
+
+async def test_save_persiste_pausa(session_factory: async_sessionmaker[AsyncSession]) -> None:
+    repo = SqlScheduleRepository(session_factory)
+    await repo.add(_schedule("sch-8"))
+    agendado = await repo.get("sch-8")
+    assert agendado is not None
+
+    await repo.save(agendado.toggled(now=AGORA))
+
+    depois = await repo.get("sch-8")
+    assert depois is not None
+    assert depois.active is False
+
+
+async def test_toda_frequencia_do_dominio_cabe_na_coluna(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """`frequency` e `varchar(16)`: uma periodicidade nova nao exige DDL, mas um
+    valor longo (ou ilegivel na volta) quebraria em producao, nao nos testes."""
+    repo = SqlScheduleRepository(session_factory)
+
+    for n, frequency in enumerate(Frequency):
+        await repo.add(_schedule(f"sf{n}", site=f"{SITE}f{n}", frequency=frequency))
+        guardado = await repo.get(f"sf{n}")
+        assert guardado is not None, frequency
+        assert guardado.frequency is frequency
+
+
+# --------------------------------------------- previous_completed (CA-007.2)
+
+
+def _completo(
+    job_id: str,
+    created_at: datetime,
+    *,
+    url: str = SITE,
+    status: JobStatus = JobStatus.COMPLETED,
+) -> Job:
+    """Job com data propria: `_job` fixa `created_at` em AGORA, e aqui a ordem
+    temporal e o objeto do teste."""
+    return Job(id=job_id, url=url, status=status, created_at=created_at)
+
+
+async def test_previous_completed_pega_o_vizinho_concluido_anterior(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlJobRepository(session_factory)
+    await repo.add(_completo("pc-1", AGORA - timedelta(days=3)))
+    await repo.add(_completo("pc-2", AGORA - timedelta(days=2)))
+    await repo.add(_completo("pc-3", AGORA))
+
+    anterior = await repo.previous_completed(SITE, before=AGORA)
+
+    assert anterior is not None
+    assert anterior.id == "pc-2"
+
+
+async def test_previous_completed_ignora_job_nao_concluido(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Comparar com um job interrompido mostraria uma queda que nao houve."""
+    repo = SqlJobRepository(session_factory)
+    await repo.add(_completo("pc-4", AGORA - timedelta(days=2)))
+    await repo.add(_completo("pc-5", AGORA - timedelta(days=1), status=JobStatus.FAILED))
+
+    anterior = await repo.previous_completed(SITE, before=AGORA)
+
+    assert anterior is not None
+    assert anterior.id == "pc-4"
+
+
+async def test_previous_completed_ignora_outro_dominio(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlJobRepository(session_factory)
+    await repo.add(_completo("pc-6", AGORA - timedelta(days=1), url="https://repo-test.outro/"))
+    assert await repo.previous_completed(SITE, before=AGORA) is None
+
+
+async def test_previous_completed_acha_vizinho_fora_das_execucoes_recentes(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A consulta e dirigida, nao um recorte das N mais recentes.
+
+    Com agendamento diario um site passa de 100 execucoes em pouco mais de tres
+    meses; o vizinho de um job antigo nao esta entre as mais novas.
+    """
+    repo = SqlJobRepository(session_factory)
+    for indice in range(120):
+        await repo.add(_completo(f"pc-serie-{indice:03d}", AGORA - timedelta(days=200 - indice)))
+
+    alvo = await repo.get("pc-serie-005")
+    assert alvo is not None and alvo.created_at is not None
+    anterior = await repo.previous_completed(SITE, before=alvo.created_at)
+
+    assert anterior is not None
+    assert anterior.id == "pc-serie-004"
+
+
+async def test_previous_completed_sem_execucao_anterior_devolve_none(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlJobRepository(session_factory)
+    await repo.add(_completo("pc-7", AGORA))
+    assert await repo.previous_completed(SITE, before=AGORA - timedelta(days=1)) is None
+
+
+async def test_erro_de_integridade_que_nao_e_duplicidade_nao_vira_site_ja_agendado(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """`ScheduleAlreadyExists` so para a chave unica de `site_url`.
+
+    Qualquer `IntegrityError` traduzido em "ja existe agendamento" mostraria ao
+    usuario uma mensagem falsa e esconderia o bug real — aqui, um NOT NULL.
+    """
+    repo = SqlScheduleRepository(session_factory)
+    invalido = replace(_schedule("sch-nulo"), site_url=cast(str, None))
+
+    with pytest.raises(IntegrityError):
+        await repo.add(invalido)

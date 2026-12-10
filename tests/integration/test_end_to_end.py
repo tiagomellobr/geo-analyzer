@@ -5,9 +5,10 @@ caminho completo, incluindo o `AnalysisRunner` real, executado pelo `Worker` que
 (a rota so enfileira, CA-005.3).
 
 Cobre a Fase 1 (fluxo do MVP), a Fase 3 (sitemap invalido, 429 e robots.txt
-concluindo o job como `completed` com aviso, nunca `failed`) e a Fase 6 (a
+concluindo o job como `completed` com aviso, nunca `failed`), a Fase 6 (a
 descoberta parando em `selecting`, a tela de selecao e a analise so do que foi
-escolhido).
+escolhido) e a Fase 7 (agendamento disparado pelo laco do worker, alerta de
+regressao, comparacao e historico).
 
 Os testes que exercitam a analise inteira criam o job com `auto_select=true`
 (CA-006.4); o caminho manual tem teste proprio no fim do arquivo.
@@ -15,6 +16,8 @@ Os testes que exercitam a analise inteira criam o job com `auto_select=true`
 
 from __future__ import annotations
 
+import dataclasses
+import re
 from collections.abc import AsyncIterator
 
 import httpx
@@ -23,6 +26,7 @@ import respx
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
 from geo_analyzer.domain.entities.job import JobStatus
 from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
 from geo_analyzer.interface.deps import (
@@ -30,12 +34,18 @@ from geo_analyzer.interface.deps import (
     get_job_repository,
     get_page_repository,
     get_queue_notifier,
+    get_schedule_repository,
 )
 from geo_analyzer.interface.runner import AnalysisRunner
 from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
 from geo_analyzer.worker import Worker
-from tests.doubles import InMemoryJobRepository, InMemoryPageRepository, InMemoryWorkerHeartbeats
+from tests.doubles import (
+    InMemoryJobRepository,
+    InMemoryPageRepository,
+    InMemoryScheduleRepository,
+    InMemoryWorkerHeartbeats,
+)
 
 SITEMAP = """<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -79,6 +89,11 @@ def pages() -> InMemoryPageRepository:
 
 
 @pytest.fixture
+def schedules() -> InMemoryScheduleRepository:
+    return InMemoryScheduleRepository()
+
+
+@pytest.fixture
 def settings() -> Settings:
     return Settings(
         DATABASE_URL="postgresql+asyncpg://geo:geo@127.0.0.1:5433/geo_test",
@@ -89,17 +104,33 @@ def settings() -> Settings:
 
 @pytest.fixture
 def worker(
-    jobs: InMemoryJobRepository, pages: InMemoryPageRepository, settings: Settings
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    schedules: InMemoryScheduleRepository,
+    settings: Settings,
 ) -> Worker:
-    """Worker real sobre os repositorios em memoria; o teste o aciona."""
+    """Worker real sobre os repositorios em memoria; o teste o aciona.
+
+    Leva o agendador da CA-007.4 para que o teste possa acionar uma verificacao
+    com `tick_schedules()`, sem esperar os 5 minutos do laco.
+    """
     runner = AnalysisRunner(settings=settings, jobs=jobs, pages=pages, llm=None)
-    return Worker(jobs=jobs, runner=runner, heartbeats=InMemoryWorkerHeartbeats(), concurrency=1)
+    return Worker(
+        jobs=jobs,
+        runner=runner,
+        heartbeats=InMemoryWorkerHeartbeats(),
+        concurrency=1,
+        scheduler=RunDueSchedulesUseCase(
+            schedules=schedules, jobs=jobs, weight_profile=settings.WEIGHT_PROFILE
+        ),
+    )
 
 
 @pytest.fixture
 def e2e_app(
     jobs: InMemoryJobRepository,
     pages: InMemoryPageRepository,
+    schedules: InMemoryScheduleRepository,
     settings: Settings,
     worker: Worker,
 ) -> FastAPI:
@@ -107,6 +138,7 @@ def e2e_app(
     app = create_app(settings)
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
+    app.dependency_overrides[get_schedule_repository] = lambda: schedules
     app.dependency_overrides[get_queue_notifier] = lambda: worker
     # sem lifespan, o state nao tem resolver: usa a classe real, cujo `resolve` o
     # teste monkeypatcha para nao fazer DNS
@@ -406,3 +438,103 @@ async def test_selecao_vazia_nao_inicia_a_analise(
     assert jobs.jobs[job_id].awaiting_selection is True
     assert await worker.process_next() is False
     assert await pages.list_for_job(job_id) == []
+
+
+@respx.mock
+async def test_agendamento_dispara_reanalise_que_detecta_regressao(
+    e2e: AsyncClient,
+    worker: Worker,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    schedules: InMemoryScheduleRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fase 7 de ponta a ponta: agenda, dispara, piora o site e compara.
+
+    Exercita as quatro CAs juntas, porque e assim que elas se usam: a reanalise
+    da CA-007.4 produz a segunda execucao que alimenta o alerta da CA-007.3, a
+    comparacao da CA-007.2 e o historico da CA-007.1.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from geo_analyzer.infrastructure.http import resolver as resolver_module
+
+    monkeypatch.setattr(
+        resolver_module.SystemHostResolver,
+        "resolve",
+        lambda self, host: _resolved(),
+    )
+    _mock_site()
+
+    # --- primeira execucao: manual, com o site em boa forma
+    primeira = await e2e.post(
+        "/analyze", data={"url": "https://site-teste.exemplo", "auto_select": "true"}
+    )
+    assert primeira.status_code == 303
+    assert await worker.process_next() is True
+    primeiro_id = next(iter(jobs.jobs))
+    assert jobs.jobs[primeiro_id].status is JobStatus.COMPLETED
+
+    # --- agenda a reanalise (CA-007.4)
+    agendar = await e2e.post(
+        "/schedules", data={"url": "https://site-teste.exemplo", "frequency": "daily"}
+    )
+    assert agendar.status_code == 303
+    agendamento = next(iter(schedules.schedules.values()))
+    assert agendamento.site_url == "https://site-teste.exemplo/"
+
+    # nada vencido: a verificacao do worker nao cria job nenhum
+    assert await worker.tick_schedules() == 0
+
+    # --- o site piora e o horario chega
+    respx.get("https://site-teste.exemplo/bom").mock(
+        return_value=httpx.Response(200, html=PAGINA_RUIM)
+    )
+    await schedules.save(
+        dataclasses.replace(agendamento, next_run_at=datetime.now(UTC) - timedelta(minutes=1))
+    )
+
+    assert await worker.tick_schedules() == 1
+
+    reanalise = next(job for job in jobs.jobs.values() if job.id != primeiro_id)
+    assert reanalise.auto_select is True
+    assert reanalise.status is JobStatus.PENDING
+    assert await worker.process_next() is True
+
+    segundo = jobs.jobs[reanalise.id]
+    assert segundo.status is JobStatus.COMPLETED
+
+    # horario perdido nao acumula: a segunda verificacao nao dispara de novo
+    assert await worker.tick_schedules() == 0
+    assert len(jobs.jobs) == 2
+
+    # --- CA-007.3: o alerta esta gravado e o dashboard o mostra
+    assert segundo.regression_note is not None
+    assert segundo.regression_note.previous_job_id == primeiro_id
+    painel = await e2e.get(f"/jobs/{segundo.id}")
+    assert painel.status_code == 200
+    assert 'id="regression"' in painel.text
+    assert f"/jobs/{segundo.id}/compare" in painel.text
+
+    # --- CA-007.2: a comparacao mostra a pagina que caiu
+    comparar = await e2e.get(f"/jobs/{segundo.id}/compare")
+    assert comparar.status_code == 200
+    assert "/bom" in comparar.text
+    assert 'data-kind="changed"' in comparar.text
+
+    # --- CA-007.1: o historico tem as duas execucoes, o delta e a sparkline
+    historico = await e2e.get("/history", params={"url": "https://site-teste.exemplo/"})
+    assert historico.status_code == 200
+    assert f'data-job="{primeiro_id}"' in historico.text
+    assert f'data-job="{segundo.id}"' in historico.text
+    assert "<svg" in historico.text
+    # o delta da segunda execucao e negativo, com uma casa decimal
+    inicio = historico.text.index(f'data-job="{segundo.id}"')
+    linha = historico.text[inicio : historico.text.index("</tr>", inicio)]
+    assert re.search(r">\s*-\d+\.\d\s*<", linha), linha
+
+    # --- a tela de agendamentos registra a execucao
+    tela = await e2e.get("/schedules")
+    assert tela.status_code == 200
+    assert f'data-schedule="{agendamento.id}"' in tela.text
+    assert schedules.schedules[agendamento.id].last_run_at is not None

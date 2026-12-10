@@ -7,15 +7,21 @@ nunca veja uma entidade. Toda traducao de enum (`JobStatus`, `Badge`,
 
 from __future__ import annotations
 
+from datetime import datetime
+from typing import Any
+
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.regression import RegressionNote
+from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.infrastructure.db.models import (
     CriterionResultRow,
     JobRow,
     JobSkippedUrlRow,
     PageRow,
+    ScheduledAnalysisRow,
 )
 
 
@@ -36,6 +42,7 @@ def job_to_entity(row: JobRow) -> Job:
         cancelled_at=row.cancelled_at,
         warning_message=row.warning_message,
         error_message=row.error_message,
+        regression_note=regression_to_entity(row.regression_note),
     )
 
 
@@ -60,6 +67,7 @@ def apply_job_to_row(job: Job, row: JobRow) -> JobRow:
     row.cancelled_at = job.cancelled_at
     row.warning_message = job.warning_message
     row.error_message = job.error_message
+    row.regression_note = regression_to_json(job.regression_note)
     if job.created_at is not None:
         row.created_at = job.created_at
     return row
@@ -116,3 +124,72 @@ def criterion_to_row(page_id: str, result: CriterionResult) -> CriterionResultRo
 
 def skipped_to_entity(row: JobSkippedUrlRow) -> SkippedUrl:
     return SkippedUrl(url=row.url, reason=SkipReason(row.reason))
+
+
+def regression_to_json(note: RegressionNote | None) -> dict[str, Any] | None:
+    """Serializa o alerta da CA-007.3 para `jobs.regression_note`.
+
+    O instante vai em ISO-8601: JSONB nao tem tipo de data, e gravar o
+    `datetime` cru quebraria no driver.
+    """
+    if note is None:
+        return None
+    return {
+        "previous_job_id": note.previous_job_id,
+        "previous_score": note.previous_score,
+        "current_score": note.current_score,
+        "detected_at": note.detected_at.isoformat() if note.detected_at else None,
+    }
+
+
+def regression_to_entity(raw: dict[str, Any] | None) -> RegressionNote | None:
+    """Le o alerta gravado. JSON de formato inesperado vira None.
+
+    Um campo a menos em uma nota antiga nao pode derrubar o dashboard: o pior
+    caso aceitavel e o banner nao aparecer.
+    """
+    if not raw:
+        return None
+    try:
+        detected = raw.get("detected_at")
+        return RegressionNote(
+            previous_job_id=str(raw["previous_job_id"]),
+            previous_score=float(raw["previous_score"]),
+            current_score=float(raw["current_score"]),
+            detected_at=datetime.fromisoformat(detected) if detected else None,
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def schedule_to_entity(row: ScheduledAnalysisRow) -> ScheduledAnalysis:
+    return ScheduledAnalysis(
+        id=row.id,
+        site_url=row.site_url,
+        frequency=Frequency(row.frequency),
+        next_run_at=row.next_run_at,
+        active=row.active,
+        auto_select=row.auto_select,
+        created_at=row.created_at,
+        last_run_at=row.last_run_at,
+    )
+
+
+def schedule_to_row(schedule: ScheduledAnalysis) -> ScheduledAnalysisRow:
+    row = ScheduledAnalysisRow(id=schedule.id, site_url=schedule.site_url)
+    apply_schedule_to_row(schedule, row)
+    return row
+
+
+def apply_schedule_to_row(
+    schedule: ScheduledAnalysis, row: ScheduledAnalysisRow
+) -> ScheduledAnalysisRow:
+    """Copia o estado da entidade para a linha, preservando `id` e `site_url`."""
+    row.frequency = schedule.frequency.value
+    row.next_run_at = schedule.next_run_at
+    row.active = schedule.active
+    row.auto_select = schedule.auto_select
+    row.last_run_at = schedule.last_run_at
+    if schedule.created_at is not None:
+        row.created_at = schedule.created_at
+    return row

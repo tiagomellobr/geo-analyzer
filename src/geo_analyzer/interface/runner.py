@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 
+from geo_analyzer.application.use_cases.detect_regression import DetectRegressionUseCase
 from geo_analyzer.application.use_cases.discover_urls import DiscoverUrlsUseCase
 from geo_analyzer.application.use_cases.evaluate_page import EvaluatePageUseCase
 from geo_analyzer.application.use_cases.generate_summary import GenerateLlmSummaryUseCase
@@ -60,6 +61,11 @@ class AnalysisRunner:
                     settings=self._settings,
                 ),
                 summarize=self._build_summarize(),
+                detect_regression=DetectRegressionUseCase(
+                    jobs=self._jobs,
+                    pages=self._pages,
+                    threshold=self._settings.REGRESSION_THRESHOLD,
+                ),
             )
             await use_case.execute(job_id)
         except Exception:

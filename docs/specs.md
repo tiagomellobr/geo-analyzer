@@ -550,33 +550,67 @@ pending → discovering → selecting → crawling → analyzing → completed |
 **Status:** ready
 **Fase:** 7 — Histórico, Comparação e Agendamentos
 
+#### Contexto
+Uma análise isolada diz como o site está; o valor do produto aparece na **segunda** execução, que diz para onde ele foi. As quatro CAs são uma corrente: o agendamento (CA-007.4) produz a segunda execução, que alimenta o alerta (CA-007.3), a comparação (CA-007.2) e o histórico (CA-007.1).
+
 #### Critérios de Aceitação
 
 **CA-007.1 — Histórico por domínio**
-- `GET /history?url=<site_url>`: tabela de todas as execuções com data, GEO Score médio e delta entre execuções consecutivas
-- Sparkline SVG gerado inline no servidor (sem JS externo), com pontos coloridos por badge
-- Botão 📈 na lista de análises recentes abre o histórico do domínio
+- `GET /history?url=<site_url>`: tabela das execuções do domínio com data, GEO Score médio, perfil de peso e delta entre execuções consecutivas
+- A tela mostra as **100 mais recentes** (`HISTORY_LIMIT`), não a vida inteira do site: com agendamento diário um site passa de mil execuções em três anos, e a tabela não caberia na página. Quando o limite é alcançado a tela diz que há execuções mais antigas de fora, em vez de truncar em silêncio
+- A URL é normalizada antes da consulta (o botão 📈 manda a do job, mas o endereço pode ser digitado) e **não** passa pela checagem de SSRF da CA-001.2: a rota não emite requisição nenhuma para o site, só lê o banco
+- O delta é entre execuções consecutivas **concluídas**. Job em andamento, falho ou cancelado aparece na tabela (é uma execução, e o usuário precisa vê-la) com score e delta vazios, e **não** interrompe a cadeia: a execução seguinte compara com a última `completed`, não com o buraco
+- Só job `completed` pontua, ainda que um job interrompido deixe gravadas as páginas que já analisou: a média desse pedaço é um número real sobre meio site, e usá-la como base faria esta tela e a comparação (CA-007.2, que só olha job `completed`) darem deltas de **sinais opostos** para a mesma execução
+- Score de perfis de peso diferentes não é comparável (`weights_for` muda os pesos dos critérios; a amplitude medida entre perfis passa de 6 pontos, acima do `REGRESSION_THRESHOLD` default). A tela mostra o perfil de cada execução e avisa quando a série mistura perfis; o botão "Analisar agora" repete o perfil da última execução pontuada, em vez de cair no default e quebrar a própria série
+- O score médio de cada execução é o mesmo do dashboard (CA-001.7): média das páginas analisadas, sem as que falharam no download. Job sem nenhuma página analisada não tem média — não tem média igual a zero
+- Sparkline SVG gerado inline no servidor (sem JS externo), com pontos coloridos por badge (CA-001.5). Escala com domínio **fixo** 0–100: normalizar pelo min/max da série faria uma variação de 2 pontos parecer um despencamento, e empataria em divisão por zero quando todos os scores são iguais
+- Série com um único ponto não desenha linha (só o círculo, centrado); série vazia devolve um SVG com o texto de ausência, não string vazia
+- Botão 📈 na lista de análises recentes abre o histórico do domínio; o dashboard tem o mesmo botão
 
 **CA-007.2 — Comparação entre jobs**
-- `GET /jobs/{job_id}/compare`: compara com o job `completed` imediatamente anterior do mesmo site
+- `GET /jobs/{job_id}/compare`: compara com o job `completed` imediatamente anterior do mesmo site, pelo `created_at`. Nem "o anterior de qualquer status" (comparar com um job que falhou mostraria uma queda que não houve) nem "o último de qualquer site"
 - Exibe: 5 páginas que mais melhoraram, 5 que mais regrediram e tabela completa com delta por URL (novas, removidas, alteradas)
-- Botão "↔ Comparar" aparece no dashboard quando há execução anterior
+- Os dois jobs raramente analisam o mesmo conjunto de URLs — entre uma execução e a seguinte o site publica, remove, e o usuário muda a seleção de páginas (CA-006.3). Cada URL recebe uma classificação explícita: `changed` (nos dois jobs e com score nos dois, a única com delta), `new` (só no atual), `removed` (só no anterior) e `unmeasured` (nos dois, mas falta score em pelo menos um)
+- `unmeasured` existe para que uma página que caiu em timeout não entre no "top 5 regressões" com a queda inteira do score: erro de rede não é queda de qualidade
+- A tabela mostra as alteradas primeiro, pela maior variação **em módulo** — o que mais mudou nos dois sentidos fica lado a lado, que é o que o usuário veio ver
+- Job sem execução anterior responde **200** com a tela explicando, não 404: o job existe, e "ainda não há com que comparar" é informação, não erro
+- Botão "↔ Comparar" aparece no dashboard quando há execução anterior **e** o job atual está `completed`: num job em andamento as páginas ainda não foram gravadas, e a comparação apresentaria o site anterior inteiro como "removido" — dizendo que o site perdeu páginas quando o crawl apenas não chegou nelas
+- A busca do anterior é uma **consulta dirigida ao banco** (`previous_completed`), não um recorte da página de histórico: filtrar as N execuções mais recentes em memória acha o vizinho do job mais novo e devolve "sem anterior" para qualquer job fora dessas N
+- Quando as duas execuções usaram perfis de peso diferentes a tela exibe os dois perfis e avisa que os deltas misturam mudança de conteúdo com mudança de régua — os números continuam visíveis, só não passam por melhora ou queda
 
 **CA-007.3 — Alertas de regressão automáticos**
 - Após cada job, o worker compara o GEO Score médio com o do job anterior do mesmo site
-- Queda ≥ `REGRESSION_THRESHOLD` (default: 5 pontos): registra `jobs.regression_note JSONB`
+- Queda ≥ `REGRESSION_THRESHOLD` (default: 5 pontos): registra `jobs.regression_note JSONB` com `previous_job_id`, os dois scores e o instante da detecção
+- O alerta é **gravado**, não recalculado quando o dashboard é desenhado: o job anterior pode ser excluído depois, e o aviso tem de continuar contando o que foi observado quando a comparação era possível. É também o registro que o webhook `regression.detected` da SPEC-016 usa, sem refazer a conta
+- Status final e `regression_note` vão no **mesmo** UPDATE que conclui o job: entre os dois haveria um instante em que o dashboard mostra o job pronto e sem aviso
+- Sem um dos dois scores não há comparação: um job em que nenhuma página pôde ser analisada não é uma regressão de conteúdo. `REGRESSION_THRESHOLD <= 0` desliga a detecção
+- Execução anterior de **outro perfil de peso** não gera alerta: trocar o perfil no formulário move o score mais que o limite default sem o site ter mudado nada, e o alerta diria "regressão" sobre a troca de régua
+- Nenhuma falha da detecção reprova o job: erro ao consultar o histórico deixa o job sem alerta, nunca com erro — a mesma regra do resumo de IA da CA-004.1
 - Banner 📉 vermelho no dashboard, com link para a comparação
 
 **CA-007.4 — Reanálise agendada**
 - Tabela `scheduled_analyses` com chave única por `site_url`; frequências `daily`, `weekly`, `monthly`
-- Loop no worker verifica agendamentos a cada 5 minutos e enfileira job se `next_run_at <= now()`
+- `monthly` soma um mês de **calendário**, não 30 dias, limitando o dia ao último do mês destino (31/01 → 28/02): sem isso o horário escorregaria um pouco a cada mês
+- Loop no worker verifica agendamentos a cada 5 minutos e enfileira job se `next_run_at <= now()`. O laço roda **também na subida**, antes do primeiro intervalo: é essa verificação que recupera o horário perdido enquanto o app esteve desligado
+- O claim dos vencidos é atômico como o da fila (`FOR UPDATE SKIP LOCKED`) e avança o `next_run_at` **no mesmo commit**: dois workers nunca enfileiram a mesma reanálise
 - Rotas: `GET /schedules`, `POST /schedules`, `POST /schedules/{id}/delete`, `POST /schedules/{id}/toggle`
-- Agendamento executa `auto_select=true` (sem intervenção humana)
-- Se o processo ficou desligado e o horário passou, o job roda uma única vez na próxima subida (sem acumular execuções perdidas)
+- `POST /schedules` passa pela checagem de SSRF da CA-001.2: o agendamento vai disparar um crawl sozinho, sem ninguém olhando, e a hora de descobrir que o endereço é proibido é a do cadastro. O agendamento duplicado é rejeitado pela **chave única**, não por um `SELECT` antes do `INSERT` — entre a consulta e a gravação cabe outra inserção do mesmo site
+- A primeira execução de um agendamento novo fica um período à frente: criar um agendamento diário não é pedir uma análise imediata, e quem quer resultado agora tem o botão "Analisar"
+- Retomar um agendamento pausado cujo horário venceu durante a pausa reagenda para a frente, em vez de disparar na hora: a pausa foi um pedido explícito de não rodar, e a regra de recuperação abaixo existe para o app ter ficado fora do ar
+- Agendamento executa `auto_select=true` (sem intervenção humana). O agendador não analisa nada por conta própria: enfileira um job `pending` idêntico ao de `POST /analyze`, e toda a SPEC-006 e a resiliência da SPEC-003 passam a valer sem código novo
+- Falha ao enfileirar **um** agendamento não impede os demais; o que falhou já foi reagendado e tenta no período seguinte, em vez de repetir em laço
+- Se o processo ficou desligado e o horário passou, o job roda uma única vez na próxima subida (sem acumular execuções perdidas): o `next_run_at` é contado do instante do disparo, nunca do horário vencido
 
 #### Restrições Técnicas
-- SVG do sparkline montado como string no servidor; sem Chart.js
-- Migração `0005_history_schedules` — `scheduled_analyses` + `jobs.regression_note JSONB`
+- SVG do sparkline montado como string no servidor; sem Chart.js. Função pura em `infrastructure/svg/sparkline.py`, par do `infrastructure/pdf/report.py`: a query resolve os números, o renderizador só desenha
+- Migração `0005_history_schedules` — `scheduled_analyses(id, site_url UNIQUE, frequency varchar(16), next_run_at, active, auto_select, created_at, last_run_at)` + índice em `(next_run_at)` + coluna `jobs.regression_note JSONB NULL`. Leva o número `0005` (reservado para esta fase) e encadeia depois do head da vez, `0004_discovered_pages`
+- `last_run_at` vai além da lista da CA-007.4: a tela precisa mostrar a última execução de cada agendamento, e isso não se deduz de `jobs`, onde as análises manuais do mesmo site ficam lado a lado com as agendadas
+- `regression_note` precisa de `JSONB(none_as_null=True)` no modelo, pelo mesmo motivo de `pages_list` na SPEC-006: sem isso o SQLAlchemy grava o JSON `'null'` em vez de SQL NULL. A leitura tolera JSON de formato inesperado devolvendo `None` — uma nota antiga com um campo a menos não pode derrubar o dashboard
+- O instante da detecção vai no JSONB em ISO-8601: JSONB não tem tipo de data
+- A média por execução é um único `GROUP BY` para todos os jobs do histórico (`PageRepository.average_scores`), não uma consulta por job
+- `scheduled_analyses.frequency` é `varchar(16)`, não um ENUM do PostgreSQL: uma periodicidade nova não exige DDL
+- `ScheduleAlreadyExists` só para violação da constraint `uq_scheduled_analyses_site_url`: qualquer `IntegrityError` traduzido em "já existe agendamento" mostraria mensagem falsa ao usuário e esconderia o bug real (um NOT NULL, por exemplo)
+- Erro no cadastro reexibe a tela com a URL **e** a periodicidade escolhidas: quem errou o endereço não tem por que reescolher "mensal" no `select`
 
 #### Dependências
 - SPEC-001, SPEC-011 (agendador usa a fila)

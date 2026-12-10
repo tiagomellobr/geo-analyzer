@@ -14,12 +14,15 @@ from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
+from geo_analyzer.domain.errors import ScheduleAlreadyExists
 from geo_analyzer.infrastructure.db import mappers
 from geo_analyzer.infrastructure.db.models import (
     CriterionResultRow,
@@ -27,6 +30,7 @@ from geo_analyzer.infrastructure.db.models import (
     JobRow,
     JobSkippedUrlRow,
     PageRow,
+    ScheduledAnalysisRow,
     WorkerHeartbeatRow,
 )
 
@@ -152,6 +156,26 @@ class SqlJobRepository:
             )
             return list((await session.execute(stmt)).scalars().all())
 
+    async def previous_completed(self, site_url: str, *, before: datetime) -> Job | None:
+        """`ORDER BY created_at DESC LIMIT 1` sobre o indice `(url, created_at)`.
+
+        O banco escolhe o vizinho; trazer N execucoes e filtrar em memoria
+        perderia o anterior de qualquer job fora das N mais recentes.
+        """
+        async with self._session_factory() as session:
+            stmt = (
+                select(JobRow)
+                .where(
+                    JobRow.url == site_url,
+                    JobRow.status == JobStatus.COMPLETED.value,
+                    JobRow.created_at < before,
+                )
+                .order_by(JobRow.created_at.desc(), JobRow.id.desc())
+                .limit(1)
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            return mappers.job_to_entity(row) if row else None
+
     async def claim_next_ready(self) -> Job | None:
         """`SELECT ... FOR UPDATE SKIP LOCKED`: o job pronto mais antigo, que
         nenhuma outra transacao esta assumindo, muda de status no mesmo commit.
@@ -255,6 +279,28 @@ class SqlPageRepository:
             stmt = select(PageRow.id).where(PageRow.job_id == job_id, PageRow.url == url).limit(1)
             return (await session.execute(stmt)).scalar_one_or_none() is not None
 
+    async def average_scores(self, job_ids: Sequence[str]) -> dict[str, float]:
+        """Um `GROUP BY` para todos os jobs do historico (CA-007.1).
+
+        O filtro e o mesmo de `Page.analyzed`: pagina sem score ou com erro de
+        download nao entra na media. Job sem nenhuma pagina analisada nao
+        aparece no resultado — a media dele nao e zero, e inexistente.
+        """
+        if not job_ids:
+            return {}
+        stmt = (
+            select(PageRow.job_id, func.avg(PageRow.geo_score))
+            .where(
+                PageRow.job_id.in_(list(job_ids)),
+                PageRow.geo_score.is_not(None),
+                PageRow.fetch_error.is_(None),
+            )
+            .group_by(PageRow.job_id)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+            return {job_id: float(average) for job_id, average in rows if average is not None}
+
 
 class SqlWorkerHeartbeats:
     """Heartbeats em `worker_heartbeats`, sempre com o relogio do banco."""
@@ -295,3 +341,111 @@ class SqlWorkerHeartbeats:
                 ),
             )
             return int(result.rowcount or 0)
+
+
+SITE_URL_UNIQUE = "uq_scheduled_analyses_site_url"
+"""Nome da constraint que o `add` traduz em `ScheduleAlreadyExists`."""
+
+
+def _violates(error: IntegrityError, constraint: str) -> bool:
+    """A falha de integridade e desta constraint?
+
+    Checar o nome importa: um `IntegrityError` tambem aparece por NOT NULL ou
+    chave estrangeira, e tratar qualquer um deles como "site ja agendado"
+    mostraria ao usuario uma mensagem falsa e esconderia o bug real.
+    """
+    name = getattr(getattr(error, "orig", None), "constraint_name", None)
+    return name == constraint if name else constraint in str(error.orig or error)
+
+
+class SqlScheduleRepository:
+    """Reanalises agendadas em PostgreSQL (CA-007.4)."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def add(self, schedule: ScheduledAnalysis) -> ScheduledAnalysis:
+        """Levanta `ScheduleAlreadyExists` quando o site ja tem agendamento.
+
+        A checagem e a propria chave unica, nao um `SELECT` antes do `INSERT`:
+        entre a consulta e a gravacao outro processo pode inserir o mesmo site,
+        e o banco e o unico que sabe decidir isso sem corrida.
+        """
+        try:
+            async with self._session_factory() as session, session.begin():
+                row = mappers.schedule_to_row(schedule)
+                session.add(row)
+                await session.flush()
+                return mappers.schedule_to_entity(row)
+        except IntegrityError as exc:
+            if not _violates(exc, SITE_URL_UNIQUE):
+                raise
+            raise ScheduleAlreadyExists(
+                f"ja existe um agendamento para {schedule.site_url}"
+            ) from exc
+
+    async def get(self, schedule_id: str) -> ScheduledAnalysis | None:
+        async with self._session_factory() as session:
+            row = await session.get(ScheduledAnalysisRow, schedule_id)
+            return mappers.schedule_to_entity(row) if row else None
+
+    async def save(self, schedule: ScheduledAnalysis) -> ScheduledAnalysis:
+        async with self._session_factory() as session, session.begin():
+            row = await session.get(ScheduledAnalysisRow, schedule.id)
+            if row is None:
+                row = mappers.schedule_to_row(schedule)
+                session.add(row)
+            else:
+                mappers.apply_schedule_to_row(schedule, row)
+            await session.flush()
+            return mappers.schedule_to_entity(row)
+
+    async def list_all(self) -> Sequence[ScheduledAnalysis]:
+        """Do proximo a rodar para o mais distante; pausados no fim."""
+        async with self._session_factory() as session:
+            stmt = select(ScheduledAnalysisRow).order_by(
+                ScheduledAnalysisRow.active.desc(),
+                ScheduledAnalysisRow.next_run_at,
+                ScheduledAnalysisRow.site_url,
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.schedule_to_entity(row) for row in rows]
+
+    async def delete(self, schedule_id: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(
+                    delete(ScheduledAnalysisRow).where(ScheduledAnalysisRow.id == schedule_id)
+                ),
+            )
+            return bool(result.rowcount)
+
+    async def claim_due(self, *, now: datetime) -> Sequence[ScheduledAnalysis]:
+        """`FOR UPDATE SKIP LOCKED` nos vencidos; reagenda no mesmo commit.
+
+        Dois workers rodando o laco ao mesmo tempo nao podem enfileirar a mesma
+        reanalise. Como o `next_run_at` avanca na transacao que seleciona a
+        linha, o segundo worker simplesmente nao a ve mais.
+
+        Devolve o estado **anterior** ao avanco: e ele que descreve a execucao
+        a disparar, e o chamador nao precisa saber que a linha ja mudou.
+        """
+        async with self._session_factory() as session, session.begin():
+            stmt = (
+                select(ScheduledAnalysisRow)
+                .where(
+                    ScheduledAnalysisRow.active.is_(True),
+                    ScheduledAnalysisRow.next_run_at <= now,
+                )
+                .order_by(ScheduledAnalysisRow.next_run_at)
+                .with_for_update(skip_locked=True)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            claimed: list[ScheduledAnalysis] = []
+            for row in rows:
+                schedule = mappers.schedule_to_entity(row)
+                claimed.append(schedule)
+                mappers.apply_schedule_to_row(schedule.after_run(now), row)
+            await session.flush()
+            return claimed

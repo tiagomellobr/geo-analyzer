@@ -1,0 +1,158 @@
+{% extends "base.html" %}
+{% block title %}Comparação — {{ job.url }}{% endblock %}
+{% block content %}
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <h1 class="text-xl font-semibold">Comparação de execuções</h1>
+  <p class="text-xs text-slate-500">{{ job.url }}</p>
+
+  {% if view is none %}
+  {# CA-007.2: o job existe, só não tem execução anterior concluída. Não é erro. #}
+  <p id="no-previous" class="mt-4 rounded-md bg-slate-100 px-3 py-2 text-sm text-slate-700">
+    Esta é a primeira execução concluída deste site — não há com que comparar ainda.
+    A próxima análise já poderá ser comparada com esta.
+  </p>
+  <p class="mt-4 text-xs">
+    <a class="underline" href="/jobs/{{ job.id }}">voltar ao resultado</a>
+    &middot;
+    <a class="underline" href="/history?url={{ job.url | urlencode }}">ver histórico do domínio</a>
+  </p>
+</section>
+  {% else %}
+
+  {# CA-007.2: score de perfis diferentes não é comparável; a tela avisa em vez
+     de apresentar a troca de régua como melhora ou queda. #}
+  {% if not view.comparable %}
+  <p id="profile-mismatch" class="mt-4 rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-800 ring-1 ring-amber-200">
+    ⚠️ As duas execuções usaram perfis de peso diferentes
+    (<strong>{{ view.previous.weight_profile }}</strong> antes,
+    <strong>{{ view.current.weight_profile }}</strong> agora). Os deltas abaixo
+    misturam mudança de conteúdo com mudança de régua — reanalise no mesmo
+    perfil para comparar de verdade.
+  </p>
+  {% endif %}
+
+  <dl class="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-3">
+    <div class="rounded-md bg-slate-100 px-3 py-2">
+      <dt class="text-xs text-slate-500">
+        Execução anterior &middot; {{ format_moment(view.previous.created_at) }}
+        &middot; perfil {{ view.previous.weight_profile }}
+      </dt>
+      <dd id="previous-average" class="text-lg font-semibold">
+        {% if view.previous_average is not none %}{{ "%.1f"|format(view.previous_average) }}{% else %}—{% endif %}
+      </dd>
+    </div>
+    <div class="rounded-md bg-slate-100 px-3 py-2">
+      <dt class="text-xs text-slate-500">
+        Esta execução &middot; {{ format_moment(view.current.created_at) }}
+        &middot; perfil {{ view.current.weight_profile }}
+      </dt>
+      <dd id="current-average" class="text-lg font-semibold">
+        {% if view.current_average is not none %}{{ "%.1f"|format(view.current_average) }}{% else %}—{% endif %}
+      </dd>
+    </div>
+    <div class="rounded-md bg-slate-100 px-3 py-2">
+      <dt class="text-xs text-slate-500">Variação do score médio</dt>
+      <dd id="average-delta" class="text-lg font-semibold {% if view.average_delta is not none and view.average_delta < 0 %}text-rose-700{% elif view.average_delta is not none and view.average_delta > 0 %}text-emerald-700{% endif %}">
+        {{ format_delta(view.average_delta) }}
+      </dd>
+    </div>
+  </dl>
+
+  <p class="mt-4 text-xs text-slate-500">
+    {{ view.changed_count }} página(s) nas duas execuções &middot;
+    {{ view.new_count }} nova(s) &middot; {{ view.removed_count }} removida(s).
+    <a class="underline" href="/jobs/{{ view.previous.id }}">ver execução anterior</a>
+  </p>
+
+  <p class="mt-2 text-xs">
+    <a class="underline" href="/jobs/{{ view.current.id }}">voltar ao resultado</a>
+    &middot;
+    <a class="underline" href="/history?url={{ view.current.url | urlencode }}">ver histórico do domínio</a>
+  </p>
+</section>
+
+<div class="mt-8 grid grid-cols-1 gap-6 lg:grid-cols-2">
+  <section class="rounded-lg border border-emerald-200 bg-white p-6">
+    <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
+      Top 5 melhoras
+    </h2>
+    <ol id="improved" class="mt-3 space-y-2 text-sm">
+      {% for change in view.improved %}
+      <li class="flex items-center justify-between gap-4" data-url="{{ change.url }}">
+        {% if change.current_page_id %}
+        <a class="min-w-0 truncate underline" href="/jobs/{{ view.current.id }}/pages/{{ change.current_page_id }}">{{ change.url }}</a>
+        {% else %}
+        <span class="min-w-0 truncate">{{ change.url }}</span>
+        {% endif %}
+        <span class="shrink-0 font-medium text-emerald-700">{{ format_delta(change.delta) }}</span>
+      </li>
+      {% else %}
+      <li class="text-slate-500">Nenhuma página melhorou.</li>
+      {% endfor %}
+    </ol>
+  </section>
+
+  <section class="rounded-lg border border-rose-200 bg-white p-6">
+    <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
+      Top 5 regressões
+    </h2>
+    <ol id="regressed" class="mt-3 space-y-2 text-sm">
+      {% for change in view.regressed %}
+      <li class="flex items-center justify-between gap-4" data-url="{{ change.url }}">
+        {% if change.current_page_id %}
+        <a class="min-w-0 truncate underline" href="/jobs/{{ view.current.id }}/pages/{{ change.current_page_id }}">{{ change.url }}</a>
+        {% else %}
+        <span class="min-w-0 truncate">{{ change.url }}</span>
+        {% endif %}
+        <span class="shrink-0 font-medium text-rose-700">{{ format_delta(change.delta) }}</span>
+      </li>
+      {% else %}
+      <li class="text-slate-500">Nenhuma página regrediu.</li>
+      {% endfor %}
+    </ol>
+  </section>
+</div>
+
+<section class="mt-8">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
+    Todas as páginas ({{ view.changes | length }})
+  </h2>
+  <table id="compare-table" class="mt-3 w-full overflow-hidden rounded-lg border border-slate-200 bg-white text-sm">
+    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr>
+        <th class="px-4 py-2">Página</th>
+        <th class="px-4 py-2">Situação</th>
+        <th class="px-4 py-2">Antes</th>
+        <th class="px-4 py-2">Agora</th>
+        <th class="px-4 py-2">Δ</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-200">
+      {% for change in view.changes %}
+      <tr data-url="{{ change.url }}" data-kind="{{ change.kind.value }}">
+        <td class="max-w-md truncate px-4 py-2">
+          {% if change.current_page_id %}
+          <a class="underline" href="/jobs/{{ view.current.id }}/pages/{{ change.current_page_id }}">{{ change.url }}</a>
+          {% else %}
+          {{ change.url }}
+          {% endif %}
+        </td>
+        <td class="px-4 py-2 text-xs text-slate-600">{{ change.kind.label }}</td>
+        <td class="px-4 py-2">
+          {% if change.previous_score is not none %}{{ "%.1f"|format(change.previous_score) }}{% else %}—{% endif %}
+        </td>
+        <td class="px-4 py-2">
+          {% if change.current_score is not none %}{{ "%.1f"|format(change.current_score) }}{% else %}—{% endif %}
+        </td>
+        <td class="px-4 py-2 font-medium {% if change.regressed %}text-rose-700{% elif change.improved %}text-emerald-700{% else %}text-slate-500{% endif %}">
+          {{ format_delta(change.delta) }}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td class="px-4 py-6 text-slate-500" colspan="5">Nenhuma página nas duas execuções.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+  {% endif %}
+{% endblock %}

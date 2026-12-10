@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from geo_analyzer.domain.entities.job import Job, JobStatus
-from geo_analyzer.worker import Worker
+from geo_analyzer.worker import ScheduleTicker, Worker
 from tests.doubles import InMemoryJobRepository, InMemoryWorkerHeartbeats
 
 BASE = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
@@ -69,6 +69,7 @@ def _worker(
     jobs: InMemoryJobRepository,
     runner: GatedRunner,
     heartbeats: InMemoryWorkerHeartbeats | None = None,
+    scheduler: ScheduleTicker | None = None,
     **kwargs: float,
 ) -> Worker:
     options: dict[str, float] = {
@@ -76,6 +77,7 @@ def _worker(
         "poll_interval": 0.01,
         "heartbeat_interval": 30.0,
         "shutdown_grace": 1.0,
+        "scheduler_interval": 30.0,
     }
     options.update(kwargs)
     return Worker(
@@ -84,6 +86,7 @@ def _worker(
         heartbeats=heartbeats or InMemoryWorkerHeartbeats(),
         worker_id="teste:1:abc",
         concurrency=int(options.pop("concurrency")),
+        scheduler=scheduler,
         **options,
     )
 
@@ -313,3 +316,108 @@ async def test_falha_no_heartbeat_nao_derruba_o_worker() -> None:
     await _until(lambda: runner.started == ["j0"])
     worker.stop()
     await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+# ------------------------------------------------------------------ agendador (CA-007.4)
+
+
+class SpyScheduler:
+    """`ScheduleTicker` que conta verificacoes e devolve jobs combinados."""
+
+    def __init__(self, *, created: list[Job] | None = None, falha: bool = False) -> None:
+        self.ticks = 0
+        self._created = created or []
+        self._falha = falha
+
+    async def execute(self) -> list[Job]:
+        self.ticks += 1
+        if self._falha:
+            raise ConnectionError("banco fora")
+        return self._created
+
+
+async def test_sem_agendador_a_verificacao_nao_faz_nada() -> None:
+    jobs = InMemoryJobRepository()
+    assert await _worker(jobs, GatedRunner(jobs)).tick_schedules() == 0
+
+
+async def test_verificacao_enfileira_as_reanalises_vencidas() -> None:
+    jobs = InMemoryJobRepository()
+    agendado = Job(id="agendado", url="https://site.com/", created_at=BASE)
+    scheduler = SpyScheduler(created=[agendado])
+
+    assert await _worker(jobs, GatedRunner(jobs), scheduler=scheduler).tick_schedules() == 1
+    assert scheduler.ticks == 1
+
+
+async def test_job_criado_pelo_agendador_acorda_quem_esta_ocioso() -> None:
+    """Sem o `notify`, a reanalise esperaria o proximo poll da fila."""
+    jobs = InMemoryJobRepository()
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+    await _enqueue(jobs, 1)
+    scheduler = SpyScheduler(created=[Job(id="agendado", url="https://site.com/")])
+    worker = _worker(jobs, runner, scheduler=scheduler, poll_interval=30.0)
+
+    await worker.tick_schedules()
+
+    assert await worker.process_next() is True
+
+
+async def test_falha_do_agendador_nao_derruba_o_worker() -> None:
+    """O agendador e conveniencia; a fila e o trabalho."""
+    jobs = InMemoryJobRepository()
+    await _enqueue(jobs, 1)
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+    scheduler = SpyScheduler(falha=True)
+    worker = _worker(jobs, runner, scheduler=scheduler, scheduler_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: runner.started == ["j0"])
+    await _until(lambda: scheduler.ticks >= 1)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+async def test_o_laco_verifica_na_subida_e_nao_so_depois_do_intervalo() -> None:
+    """CA-007.4: e a verificacao da subida que recupera o horario perdido."""
+    jobs = InMemoryJobRepository()
+    runner = GatedRunner(jobs)
+    scheduler = SpyScheduler()
+    worker = _worker(jobs, runner, scheduler=scheduler, scheduler_interval=3600.0)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: scheduler.ticks >= 1)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+    assert scheduler.ticks == 1
+
+
+async def test_o_laco_repete_a_verificacao_no_intervalo() -> None:
+    jobs = InMemoryJobRepository()
+    runner = GatedRunner(jobs)
+    scheduler = SpyScheduler()
+    worker = _worker(jobs, runner, scheduler=scheduler, scheduler_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: scheduler.ticks >= 3)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+async def test_encerramento_para_o_laco_do_agendador() -> None:
+    jobs = InMemoryJobRepository()
+    runner = GatedRunner(jobs)
+    scheduler = SpyScheduler()
+    worker = _worker(jobs, runner, scheduler=scheduler, scheduler_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: scheduler.ticks >= 1)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+    parado = scheduler.ticks
+    await asyncio.sleep(0.05)
+    assert scheduler.ticks == parado

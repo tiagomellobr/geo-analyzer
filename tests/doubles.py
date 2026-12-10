@@ -7,14 +7,32 @@ teste verifique a orquestracao e nao so o resultado final.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
+from geo_analyzer.domain.errors import ScheduleAlreadyExists
 from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
+
+
+def _newest_first(jobs: Iterable[Job]) -> list[Job]:
+    """`created_at DESC, id DESC`, a ordem que os repositorios SQL devolvem.
+
+    Job sem `created_at` (nunca persistido) vai para o fim, em vez de derrubar
+    a ordenacao comparando `None` com `datetime`.
+    """
+    return sorted(
+        jobs,
+        key=lambda job: (
+            job.created_at.timestamp() if job.created_at else float("-inf"),
+            job.id,
+        ),
+        reverse=True,
+    )
 
 
 class InMemoryJobRepository:
@@ -54,7 +72,8 @@ class InMemoryJobRepository:
         return job
 
     async def list_recent(self, *, limit: int = 20) -> Sequence[Job]:
-        return list(self.jobs.values())[:limit]
+        """Mais recente primeiro, como o SQL (`created_at DESC`)."""
+        return _newest_first(self.jobs.values())[:limit]
 
     async def list_by_site(
         self,
@@ -64,12 +83,29 @@ class InMemoryJobRepository:
         limit: int = 100,
         offset: int = 0,
     ) -> Sequence[Job]:
-        found = [
+        """Mais recente primeiro, como o SQL.
+
+        A ordem nao e detalhe de implementacao: `limit` recorta as execucoes
+        **mais recentes**, e um dublê que devolvesse ordem de insercao faria
+        passar um teste de consulta que o PostgreSQL responde diferente.
+        """
+        found = _newest_first(
             job
             for job in self.jobs.values()
             if job.url == site_url and (status is None or job.status is status)
-        ]
+        )
         return found[offset : offset + limit]
+
+    async def previous_completed(self, site_url: str, *, before: datetime) -> Job | None:
+        anteriores = _newest_first(
+            job
+            for job in self.jobs.values()
+            if job.url == site_url
+            and job.status is JobStatus.COMPLETED
+            and job.created_at is not None
+            and job.created_at < before
+        )
+        return anteriores[0] if anteriores else None
 
     async def delete(self, job_id: str) -> bool:
         self.skipped.pop(job_id, None)
@@ -175,6 +211,56 @@ class InMemoryPageRepository:
 
     async def exists(self, job_id: str, url: str) -> bool:
         return any(page.job_id == job_id and page.url == url for page in self.pages.values())
+
+    async def average_scores(self, job_ids: Sequence[str]) -> dict[str, float]:
+        """Mesmo contrato do SQL: job sem pagina analisada fica fora (CA-007.1)."""
+        wanted = set(job_ids)
+        somas: dict[str, list[float]] = {}
+        for page in self.pages.values():
+            if page.job_id in wanted and page.analyzed and page.geo_score is not None:
+                somas.setdefault(page.job_id, []).append(page.geo_score)
+        return {job_id: sum(scores) / len(scores) for job_id, scores in somas.items()}
+
+
+class InMemoryScheduleRepository:
+    """`ScheduleRepository` em dicionario, com `claim_due` igual ao do SQL."""
+
+    def __init__(self) -> None:
+        self.schedules: dict[str, ScheduledAnalysis] = {}
+        self.claims: list[datetime] = []
+
+    async def add(self, schedule: ScheduledAnalysis) -> ScheduledAnalysis:
+        if any(item.site_url == schedule.site_url for item in self.schedules.values()):
+            raise ScheduleAlreadyExists(f"ja existe um agendamento para {schedule.site_url}")
+        self.schedules[schedule.id] = schedule
+        return schedule
+
+    async def get(self, schedule_id: str) -> ScheduledAnalysis | None:
+        return self.schedules.get(schedule_id)
+
+    async def save(self, schedule: ScheduledAnalysis) -> ScheduledAnalysis:
+        self.schedules[schedule.id] = schedule
+        return schedule
+
+    async def list_all(self) -> Sequence[ScheduledAnalysis]:
+        return sorted(
+            self.schedules.values(),
+            key=lambda item: (not item.active, item.next_run_at, item.site_url),
+        )
+
+    async def delete(self, schedule_id: str) -> bool:
+        return self.schedules.pop(schedule_id, None) is not None
+
+    async def claim_due(self, *, now: datetime) -> Sequence[ScheduledAnalysis]:
+        """Reagenda no mesmo passo e devolve o estado anterior ao avanco."""
+        self.claims.append(now)
+        due = sorted(
+            (item for item in self.schedules.values() if item.is_due(now)),
+            key=lambda item: item.next_run_at,
+        )
+        for schedule in due:
+            self.schedules[schedule.id] = schedule.after_run(now)
+        return due
 
 
 class StubFetcher:

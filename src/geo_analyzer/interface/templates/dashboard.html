@@ -9,7 +9,12 @@
         {{ view.job.status.value }} &middot; perfil de peso <strong>{{ view.job.weight_profile }}</strong>
       </p>
     </div>
-    <div class="flex gap-2 text-xs">
+    <div class="flex flex-wrap gap-2 text-xs">
+      {# CA-007.2: só aparece quando existe execução anterior concluída do site. #}
+      {% if view.previous_job_id %}
+      <a id="compare-link" class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/compare">↔ Comparar</a>
+      {% endif %}
+      <a id="history-link" class="rounded-md border border-slate-300 px-3 py-2" href="/history?url={{ view.job.url | urlencode }}">📈 Histórico</a>
       <a class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=csv">Exportar CSV</a>
       <a class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=json">Exportar JSON</a>
       <a id="export-pdf" class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=pdf">Exportar PDF</a>
@@ -18,6 +23,21 @@
   </div>
 
   {% with job = view.job %}{% include "_job_banners.html" %}{% endwith %}
+
+  {% if view.regression %}
+  {# CA-007.3: queda de REGRESSION_THRESHOLD pontos ou mais contra a execução anterior. #}
+  <div id="regression" role="alert"
+       class="mt-4 flex items-start gap-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-900">
+    <span aria-hidden="true">📉</span>
+    <span>
+      <strong>Regressão:</strong>
+      o GEO Score médio caiu <strong>{{ "%.1f"|format(view.regression.drop) }}</strong> ponto(s)
+      em relação à execução anterior
+      ({{ "%.1f"|format(view.regression.previous_score) }} → {{ "%.1f"|format(view.regression.current_score) }}).
+      <a class="underline" href="/jobs/{{ view.job.id }}/compare">ver o que mudou</a>
+    </span>
+  </div>
+  {% endif %}
 
   <dl class="mt-6 grid grid-cols-2 gap-4 sm:grid-cols-4">
     <div class="rounded-md bg-slate-100 px-3 py-2">

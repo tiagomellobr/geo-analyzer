@@ -20,6 +20,9 @@ Regras que o fluxo garante:
   `job_skipped_urls`, e o aviso do job resume a contagem por motivo (CA-003.3);
 - ao fim da analise de cada pagina, o LLM gera o resumo em `pages.llm_summary`
   (CA-004.1); sem IA ou com falha dela, o resumo fica `None` e o job segue;
+- ao concluir, o score medio e comparado com o da execucao anterior do mesmo
+  site e uma queda de `REGRESSION_THRESHOLD` pontos grava `jobs.regression_note`
+  (CA-007.3); falha nessa consulta deixa o job sem alerta, nunca com erro;
 - pagina ja gravada nao e baixada de novo, o que torna o job reassumivel
   (CA-014.3);
 - cancelamento externo interrompe o laco (CA-012.1).
@@ -35,6 +38,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from geo_analyzer.application.errors import JobNotFound
+from geo_analyzer.application.use_cases.detect_regression import DetectRegressionUseCase
 from geo_analyzer.application.use_cases.discover_urls import DiscoverUrlsUseCase
 from geo_analyzer.application.use_cases.evaluate_page import (
     AI_DISABLED_WARNING,
@@ -45,6 +49,7 @@ from geo_analyzer.application.use_cases.generate_summary import GenerateLlmSumma
 from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.domain.ports.fetcher import FetchedPage, HtmlFetcher
 from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository
@@ -121,6 +126,7 @@ class RunAnalysisUseCase:
         settings: Settings,
         discover: DiscoverUrlsUseCase | None = None,
         summarize: GenerateLlmSummaryUseCase | None = None,
+        detect_regression: DetectRegressionUseCase | None = None,
     ) -> None:
         self._jobs = jobs
         self._pages = pages
@@ -129,6 +135,7 @@ class RunAnalysisUseCase:
         self._settings = settings
         self._discover = discover
         self._summarize = summarize
+        self._detect_regression = detect_regression
 
     async def execute(self, job_id: str, *, urls: Sequence[str] | None = None) -> Job:
         """Roda o job. Erro de orquestracao reprova o job em vez de propagar."""
@@ -264,9 +271,21 @@ class RunAnalysisUseCase:
             llm_warning=tally.warning,
             skipped=skipped,
         )
-        return await self._jobs.save(
-            current.transition_to(JobStatus.COMPLETED, now=_now(), warning_message=final_warning)
+        completed = current.transition_to(
+            JobStatus.COMPLETED, now=_now(), warning_message=final_warning
         )
+        return await self._jobs.save(completed.with_regression(await self._regression_for(current)))
+
+    async def _regression_for(self, job: Job) -> RegressionNote | None:
+        """Alerta de regressao da CA-007.3, ou None.
+
+        Calculado antes do `save` que conclui o job, para que status final e
+        alerta cheguem ao banco juntos: um dashboard aberto entre os dois
+        gravaria o momento em que o job esta pronto e o aviso ainda nao existe.
+        """
+        if self._detect_regression is None:
+            return None
+        return await self._detect_regression.execute(job)
 
     async def _to_discovering(self, job: Job) -> Job:
         """O worker assume o job da fila ja em `discovering` (`Job.claimed`)."""
