@@ -22,11 +22,23 @@ from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity
 from geo_analyzer.domain.entities.annotation import PageNote, RecommendationStatus, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
-from geo_analyzer.domain.entities.job import JOB_LEASE_SECS, AnalyzedSite, Job, JobStatus
+from geo_analyzer.domain.entities.job import (
+    JOB_LEASE_SECS,
+    AnalyzedSite,
+    Job,
+    JobPage,
+    JobStatus,
+)
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
+from geo_analyzer.domain.entities.webhook import (
+    Webhook,
+    WebhookDelivery,
+    WebhookEvent,
+    WebhookStatus,
+)
 from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
 from geo_analyzer.infrastructure.db import mappers
 from geo_analyzer.infrastructure.db.models import (
@@ -44,6 +56,8 @@ from geo_analyzer.infrastructure.db.models import (
     RecommendationStatusRow,
     RewriteSuggestionRow,
     ScheduledAnalysisRow,
+    WebhookDeliveryRow,
+    WebhookRow,
     WorkerHeartbeatRow,
 )
 
@@ -112,6 +126,33 @@ def _ago(secs: float) -> Any:
     return func.now() - func.make_interval(0, 0, 0, 0, 0, 0, float(secs))
 
 
+def _host_of(column: Any) -> Any:
+    """O host da URL gravada, em SQL: `https://Exemplo.com:8080/a` -> `exemplo.com`.
+
+    O filtro `site` da CA-015.4 chega como `exemplo.com`, e o job guarda a URL
+    normalizada inteira. Comparar com `LIKE 'https://exemplo.com%'` casaria
+    tambem `exemplo.com.br`, que e outro site; extrair o host torna a
+    comparacao exata.
+    """
+    sem_esquema = func.split_part(column, "//", 2)
+    sem_caminho = func.split_part(sem_esquema, "/", 1)
+    return func.lower(func.split_part(sem_caminho, ":", 1))
+
+
+def host_filter(site: str) -> str:
+    """Normaliza o `site` recebido na API para comparar com `_host_of`.
+
+    Aceita tanto `exemplo.com` quanto `https://exemplo.com/algo`: so o host
+    importa, e exigir um dos dois formatos seria uma pegadinha para quem monta
+    a chamada a partir da URL que ja tem na mao.
+    """
+    bruto = site.strip().lower()
+    if "//" in bruto:
+        bruto = bruto.split("//", 1)[1]
+    bruto = bruto.split("/", 1)[0]
+    return bruto.split(":", 1)[0]
+
+
 def _lease_deadline() -> Any:
     """`now() + JOB_LEASE_SECS` calculado pelo banco, para o UPDATE do heartbeat."""
     return _in_seconds(JOB_LEASE_SECS)
@@ -176,6 +217,41 @@ class SqlJobRepository:
             stmt = stmt.order_by(JobRow.created_at.desc()).limit(limit).offset(offset)
             rows = (await session.execute(stmt)).scalars().all()
             return [mappers.job_to_entity(row) for row in rows]
+
+    async def search(
+        self,
+        *,
+        site: str | None = None,
+        status: JobStatus | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> JobPage:
+        """Total + pagina do filtro (CA-015.4), em uma transacao so.
+
+        As duas consultas rodam na mesma sessao para que o total descreva
+        exatamente o conjunto de onde a pagina saiu.
+        """
+        filtros = []
+        if site:
+            filtros.append(_host_of(JobRow.url) == host_filter(site))
+        if status is not None:
+            filtros.append(JobRow.status == status.value)
+
+        async with self._session_factory() as session:
+            total = int(
+                (
+                    await session.execute(select(func.count()).select_from(JobRow).where(*filtros))
+                ).scalar_one()
+            )
+            stmt = (
+                select(JobRow)
+                .where(*filtros)
+                .order_by(JobRow.created_at.desc(), JobRow.id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+        return JobPage(total=total, items=tuple(mappers.job_to_entity(row) for row in rows))
 
     async def list_analyzed_sites(self, *, limit: int = 50) -> Sequence[AnalyzedSite]:
         """Um registro por URL com job `completed`, do mais recente para o mais antigo.
@@ -1205,3 +1281,138 @@ class SqlActivityLog:
             )
             rows = (await session.execute(stmt)).scalars().all()
             return [mappers.activity_to_entity(row) for row in rows]
+
+
+class SqlWebhookRepository:
+    """Webhooks e entregas em PostgreSQL (SPEC-016).
+
+    `claim_due` e o espelho do claim da fila de jobs: `FOR UPDATE SKIP LOCKED`
+    com `next_retry_at = NULL` gravado no mesmo commit. E isso que impede que o
+    worker embutido e o separado enviem a mesma entrega duas vezes — um evento
+    duplicado chegaria ao receptor como se fossem dois jobs.
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def add(self, webhook: Webhook) -> Webhook:
+        async with self._session_factory() as session, session.begin():
+            row = mappers.webhook_to_row(webhook)
+            session.add(row)
+            await session.flush()
+            return mappers.webhook_to_entity(row)
+
+    async def get(self, webhook_id: str) -> Webhook | None:
+        async with self._session_factory() as session:
+            row = await session.get(WebhookRow, webhook_id)
+            return mappers.webhook_to_entity(row) if row else None
+
+    async def save(self, webhook: Webhook) -> Webhook:
+        async with self._session_factory() as session, session.begin():
+            row = await session.get(WebhookRow, webhook.id)
+            if row is None:
+                row = mappers.webhook_to_row(webhook)
+                session.add(row)
+            else:
+                mappers.apply_webhook_to_row(webhook, row)
+            await session.flush()
+            return mappers.webhook_to_entity(row)
+
+    async def list_all(self) -> Sequence[Webhook]:
+        async with self._session_factory() as session:
+            stmt = select(WebhookRow).order_by(WebhookRow.created_at.desc(), WebhookRow.id.desc())
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.webhook_to_entity(row) for row in rows]
+
+    async def delete(self, webhook_id: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(delete(WebhookRow).where(WebhookRow.id == webhook_id)),
+            )
+            return bool(result.rowcount)
+
+    async def for_event(self, event: WebhookEvent) -> Sequence[Webhook]:
+        """Ativos, nao suspensos e assinantes do evento (CA-016.2).
+
+        O teste de assinatura e feito no banco com o operador de contencao do
+        JSONB (`events @> '["job.completed"]'`), e nao em Python: no fim de cada
+        job esta consulta tem de descartar as linhas que nao interessam sem
+        trazer a tabela toda.
+        """
+        assinado = WebhookRow.events.contains([event.value])
+        stmt = (
+            select(WebhookRow)
+            .where(
+                WebhookRow.active.is_(True),
+                WebhookRow.status == WebhookStatus.ACTIVE.value,
+                assinado,
+            )
+            .order_by(WebhookRow.created_at.asc())
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.webhook_to_entity(row) for row in rows]
+
+    async def enqueue(self, delivery: WebhookDelivery) -> WebhookDelivery:
+        async with self._session_factory() as session, session.begin():
+            row = mappers.delivery_to_row(delivery)
+            session.add(row)
+            await session.flush()
+            return mappers.delivery_to_entity(row)
+
+    async def claim_due(self, *, limit: int = 50) -> Sequence[WebhookDelivery]:
+        """Assume as entregas vencidas, zerando `next_retry_at` no mesmo commit."""
+        async with self._session_factory() as session, session.begin():
+            candidatas = (
+                select(WebhookDeliveryRow.id)
+                .where(
+                    WebhookDeliveryRow.next_retry_at.is_not(None),
+                    WebhookDeliveryRow.next_retry_at <= func.now(),
+                )
+                .order_by(WebhookDeliveryRow.next_retry_at.asc())
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+            ids = list((await session.execute(candidatas)).scalars().all())
+            if not ids:
+                return []
+            await session.execute(
+                update(WebhookDeliveryRow)
+                .where(WebhookDeliveryRow.id.in_(ids))
+                .values(next_retry_at=None)
+            )
+            rows = (
+                (
+                    await session.execute(
+                        select(WebhookDeliveryRow).where(WebhookDeliveryRow.id.in_(ids))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [mappers.delivery_to_entity(row) for row in rows]
+
+    async def record_attempt(self, delivery: WebhookDelivery) -> WebhookDelivery:
+        async with self._session_factory() as session, session.begin():
+            row = await session.get(WebhookDeliveryRow, delivery.id)
+            if row is None:
+                row = mappers.delivery_to_row(delivery)
+                session.add(row)
+            else:
+                mappers.apply_delivery_to_row(delivery, row)
+            await session.flush()
+            return mappers.delivery_to_entity(row)
+
+    async def list_deliveries(
+        self, webhook_id: str, *, limit: int = 20
+    ) -> Sequence[WebhookDelivery]:
+        stmt = (
+            select(WebhookDeliveryRow)
+            .where(WebhookDeliveryRow.webhook_id == webhook_id)
+            .order_by(WebhookDeliveryRow.created_at.desc(), WebhookDeliveryRow.id.desc())
+            .limit(limit)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.delivery_to_entity(row) for row in rows]

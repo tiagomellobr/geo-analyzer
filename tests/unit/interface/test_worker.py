@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from geo_analyzer.domain.entities.job import Job, JobStatus
-from geo_analyzer.worker import ScheduleTicker, Worker
+from geo_analyzer.worker import DeliveryPump, ScheduleTicker, Worker
 from tests.doubles import (
     InMemoryDomainLocks,
     InMemoryJobRepository,
@@ -75,6 +75,7 @@ def _worker(
     heartbeats: InMemoryWorkerHeartbeats | None = None,
     scheduler: ScheduleTicker | None = None,
     domain_locks: InMemoryDomainLocks | None = None,
+    dispatcher: DeliveryPump | None = None,
     **kwargs: float,
 ) -> Worker:
     options: dict[str, float] = {
@@ -85,6 +86,7 @@ def _worker(
         "lease_reap_interval": 30.0,
         "shutdown_grace": 1.0,
         "scheduler_interval": 30.0,
+        "webhook_flush_interval": 30.0,
     }
     options.update(kwargs)
     max_attempts = options.pop("max_attempts", None)
@@ -98,6 +100,7 @@ def _worker(
         domain_locks=domain_locks,
         max_crawls_per_domain=int(options.pop("max_crawls_per_domain", 1)),
         scheduler=scheduler,
+        dispatcher=dispatcher,
         **options,
     )
 
@@ -936,3 +939,92 @@ async def test_sem_repositorio_de_locks_o_limite_fica_desligado() -> None:
     assert await _worker(jobs, runner, domain_locks=None).process_next() is True
 
     assert runner.started == ["j1"]
+
+
+# ------------------------------------------------------- SPEC-016: webhooks
+
+
+class SpyPump:
+    """Conta as varreduras da fila de entregas; pode falhar sob demanda."""
+
+    def __init__(self, *, explode: bool = False) -> None:
+        self.flushes = 0
+        self._explode = explode
+
+    async def flush(self) -> int:
+        self.flushes += 1
+        if self._explode:
+            raise RuntimeError("banco fora")
+        return 1
+
+
+async def test_sem_dispatcher_a_varredura_de_webhooks_nao_faz_nada() -> None:
+    jobs = InMemoryJobRepository()
+    worker = _worker(jobs, GatedRunner(jobs))
+    assert await worker.flush_webhooks() == 0
+
+
+async def test_varredura_entrega_o_que_esta_vencido() -> None:
+    jobs = InMemoryJobRepository()
+    pump = SpyPump()
+    worker = _worker(jobs, GatedRunner(jobs), dispatcher=pump)
+
+    assert await worker.flush_webhooks() == 1
+    assert pump.flushes == 1
+
+
+async def test_o_laco_varre_na_subida_e_nao_so_depois_do_intervalo() -> None:
+    """CA-016.4: e a varredura da subida que retoma o reenvio marcado antes do restart."""
+    jobs = InMemoryJobRepository()
+    pump = SpyPump()
+    worker = _worker(jobs, GatedRunner(jobs), dispatcher=pump, webhook_flush_interval=3600.0)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: pump.flushes >= 1)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+    assert pump.flushes == 1
+
+
+async def test_o_laco_repete_a_varredura_no_intervalo() -> None:
+    jobs = InMemoryJobRepository()
+    pump = SpyPump()
+    worker = _worker(jobs, GatedRunner(jobs), dispatcher=pump, webhook_flush_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: pump.flushes >= 3)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+async def test_encerramento_para_o_laco_de_webhooks() -> None:
+    jobs = InMemoryJobRepository()
+    pump = SpyPump()
+    worker = _worker(jobs, GatedRunner(jobs), dispatcher=pump, webhook_flush_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: pump.flushes >= 1)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+    parado = pump.flushes
+    await asyncio.sleep(0.05)
+    assert pump.flushes == parado
+
+
+async def test_falha_na_entrega_nao_derruba_o_worker() -> None:
+    """Notificacao e efeito colateral: ela nao pode parar a fila de jobs."""
+    jobs = InMemoryJobRepository()
+    runner = GatedRunner(jobs)
+    pump = SpyPump(explode=True)
+    worker = _worker(jobs, runner, dispatcher=pump, webhook_flush_interval=0.01)
+    await _enqueue(jobs, 1)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: pump.flushes >= 2 and bool(runner.started))
+    runner.gate.set()
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+    assert runner.started, "o consumo da fila seguiu apesar da falha na entrega"

@@ -52,6 +52,20 @@ class AnalyzedSite:
     """Quantas execucoes concluidas o site tem."""
 
 
+@dataclass(frozen=True, slots=True)
+class JobPage:
+    """Uma pagina de resultados de busca de jobs (CA-015.4).
+
+    `total` e a contagem do filtro inteiro, e nao de `items`: e ele que diz a
+    quem chama a API se ainda ha proxima pagina. Vem junto com os itens, em uma
+    estrutura so, porque contar e listar em chamadas separadas poderia devolver
+    um total que nao corresponde a lista entregue.
+    """
+
+    total: int
+    items: tuple[Job, ...] = ()
+
+
 class JobStatus(StrEnum):
     """Estados do job (CA-006.1, CA-012.1, CA-013.1)."""
 

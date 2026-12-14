@@ -16,7 +16,9 @@ Sem login, sem contas, sem planos — você instala e roda tudo.
 [Instalação nativa](#instalação-nativa) · [Configuração](#configuração) ·
 [Escolhendo as páginas](#escolhendo-as-páginas) ·
 [Rodando em um servidor](#rodando-em-um-servidor) · [Expondo em um servidor](#expondo-em-um-servidor) ·
-[Usando pela linha de comando](#usando-pela-linha-de-comando-curl) · [Health check](#health-check) ·
+[API local](#api-local-apiv1) · [Webhooks](#webhooks) ·
+[Usando a interface por curl](#usando-a-interface-pela-linha-de-comando-curl) ·
+[Health check](#health-check) ·
 [Backup e restauração](#backup-e-restauração) · [Atualizando](#atualizando) ·
 [Problemas comuns](#problemas-comuns) · [Desenvolvimento](#desenvolvimento)
 
@@ -150,7 +152,8 @@ deve querer mexer:
 | `MAX_CONCURRENT_CRAWLS_PER_DOMAIN` | `1` | Análises que podem baixar páginas do **mesmo site** ao mesmo tempo. As demais esperam em "na fila do domínio" ([cancelando e esperando](#cancelando-uma-análise)) |
 | `REGRESSION_THRESHOLD` | `5` | Queda em pontos que dispara o alerta 📉 ([acompanhando a evolução](#acompanhando-a-evolução-de-um-site)). `0` desliga |
 | `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | Endereço do `make run` |
-| `API_KEY` | vazia | Chave exigida pela API `/api/v1` (Fase 13) |
+| `API_KEY` | vazia | Chave exigida pela [API `/api/v1`](#api-local-apiv1). Vazia = API sem autenticação (uso em `localhost`) |
+| `API_RATE_LIMIT` | `120` | Requisições por minuto, por IP, na API |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warning` ou `error` |
 
 Variável ausente ou com valor inválido impede a subida, com uma mensagem que nomeia a variável:
@@ -238,8 +241,9 @@ escolhendo pelo menos uma:
 - **reverse proxy com Basic Auth** (nginx, Caddy) com HTTPS — exemplos abaixo;
 - **firewall** liberando a porta apenas para os seus IPs (ex.: `ufw allow from 203.0.113.10 to any port 8000`).
 
-Defina também `API_KEY` no `.env`. Ela protege a API `/api/v1` (Fase 13), mas **não** a
-interface web: sem uma das proteções acima, a interface continua aberta.
+Defina também `API_KEY` no `.env`. Ela protege a [API `/api/v1`](#api-local-apiv1) — toda
+chamada passa a exigir o cabeçalho `X-API-Key` —, mas **não** a interface web: sem uma das
+proteções acima, a interface continua aberta.
 
 Se o app subir com `APP_HOST=0.0.0.0` e `API_KEY` vazia, ele registra na subida:
 
@@ -553,9 +557,153 @@ ela termina, reanalisar volta a valer normalmente.
 
 ---
 
-## Usando pela linha de comando (curl)
+## API local (`/api/v1`)
 
-A API REST `/api/v1` chega na Fase 13. Até lá, as mesmas rotas da interface servem para scripts:
+Para automação — um passo de CI/CD, o script de publicação do CMS, um cron seu — use a API REST.
+Ela responde JSON, está documentada em **<http://127.0.0.1:8000/api/docs>** (Swagger, com o schema
+de cada campo) e o contrato bruto está em `/api/openapi.json`. Toda resposta traz o cabeçalho
+`X-API-Version: 1`.
+
+**Chave de acesso.** Com `API_KEY` vazia (o default) a API responde sem autenticação — é o uso em
+`localhost`. Definindo `API_KEY`, toda chamada exige o cabeçalho `X-API-Key`; chave errada ou
+ausente devolve `401`. **Defina a chave se você expõe o app na rede** (veja
+[Expondo em um servidor](#expondo-em-um-servidor)). A interface web continua aberta: a chave
+protege a API, não a tela.
+
+**Limite de uso.** `API_RATE_LIMIT` (120 por padrão) requisições por minuto, por IP, em janela
+deslizante. Excedido, a resposta é `429` com `Retry-After`.
+
+**Erros.** Sempre no mesmo formato, com o status coerente:
+
+```json
+{"error": "job_not_completed", "message": "job esta em 'analyzing'; o resultado so existe quando ele conclui"}
+```
+
+| Status | `error` | Quando |
+|---|---|---|
+| `400` | `invalid_request` | corpo ou query inválidos, URL bloqueada pela política de SSRF |
+| `401` | `unauthorized` | `X-API-Key` ausente ou errada |
+| `404` | `not_found` | nenhum job com aquele id |
+| `409` | `job_not_completed` | pediu o resultado de um job que ainda não concluiu |
+| `429` | `rate_limited` | passou de `API_RATE_LIMIT` no último minuto |
+
+```bash
+APP=http://127.0.0.1:8000
+# com API_KEY definida, acrescente a toda chamada:  -H "X-API-Key: $GEO_API_KEY"
+
+# cria uma análise (202). auto_select=true analisa sozinho; false para na seleção de páginas
+JOB=$(curl -s -X POST "$APP/api/v1/jobs" \
+        -H 'Content-Type: application/json' \
+        -d '{"url":"https://exemplo.com","auto_select":true}' \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["job_id"])')
+echo "$JOB"
+
+# consulta o estado (200) — status, contadores, avisos
+curl -s "$APP/api/v1/jobs/$JOB"
+
+# lista as análises, com filtros e paginação (limit máximo 100; acima disso é truncado)
+curl -s "$APP/api/v1/jobs?site=exemplo.com&status=completed&limit=10&offset=0"
+
+# resultado completo: páginas, GEO Score e os 13 critérios de cada uma
+# 409 enquanto o job não concluir
+curl -s "$APP/api/v1/jobs/$JOB/results"
+
+# cancela uma análise em andamento (200); job já terminado devolve 400
+curl -s -X POST "$APP/api/v1/jobs/$JOB/cancel"
+```
+
+**Retry sem criar análise em duplicidade.** Mande `Idempotency-Key`: a repetição da mesma chave
+nas próximas 24 h devolve `200` com o job original e o cabeçalho `Idempotency-Replayed: true`, em
+vez de criar outro. É o que torna seguro um `retry` automático no pipeline.
+
+```bash
+curl -si -X POST "$APP/api/v1/jobs" \
+     -H 'Content-Type: application/json' \
+     -H "Idempotency-Key: deploy-$GIT_SHA" \
+     -d '{"url":"https://exemplo.com"}' | head -1
+# 1a vez: HTTP/1.1 202 Accepted
+# 2a vez: HTTP/1.1 200 OK   +   Idempotency-Replayed: true
+```
+
+Sem a chave, duas chamadas criam duas análises — a deduplicação de 5 minutos é do formulário da
+tela (clique duplo), e um script que pede duas análises de propósito recebe duas.
+
+---
+
+## Webhooks
+
+Em vez de ficar consultando o status, deixe o app avisar: em **Webhooks** (no menu) você cadastra
+uma URL e marca os eventos que ela recebe. Quando o evento acontece, o worker envia um `POST` com o
+corpo em JSON para aquele endereço.
+
+| Evento | Quando |
+|---|---|
+| `job.completed` | a análise terminou (inclusive concluída com aviso) |
+| `job.failed` | a análise falhou |
+| `regression.detected` | o score médio caiu em relação à execução anterior do mesmo site ([acompanhando a evolução](#acompanhando-a-evolução-de-um-site)) |
+
+Análise **cancelada** não gera evento: quem cancelou já sabe que cancelou.
+
+```json
+{
+  "event": "job.completed",
+  "job_id": "3f2a…",
+  "url": "https://exemplo.com/",
+  "geo_score_avg": 72.4,
+  "total_pages": 31,
+  "timestamp": "2026-12-14T11:30:00+00:00"
+}
+```
+
+`geo_score_avg` vem `null` quando nenhuma página pôde ser analisada — um job cujos downloads
+falharam não tem média zero, não tem média nenhuma.
+
+**Confira que a chamada veio daqui.** No cadastro, o app gera um segredo de 32 bytes e o mostra
+**uma única vez** — copie na hora, recarregar a página não o traz de volta. Cada envio leva o
+cabeçalho `X-GEO-Signature: sha256=<hex>`, que é o HMAC-SHA256 do **corpo bruto** com esse segredo.
+Para validar, recalcule sobre os bytes recebidos, antes de qualquer parsing:
+
+```python
+import hashlib, hmac
+
+
+def valido(corpo: bytes, assinatura: str, segredo: str) -> bool:
+    esperado = hmac.new(segredo.encode(), corpo, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(assinatura, f"sha256={esperado}")
+```
+
+**Se o seu endpoint estiver fora do ar.** Resposta fora da faixa `2xx` ou timeout (10 s) é
+reenviada em 1 min, 5 min e 30 min. Esgotadas as três reentregas, o webhook fica **suspenso por
+falha**: nenhum evento novo sai até você clicar em **Reativar** na tela de entregas. Os reenvios
+ficam gravados no banco, então eles sobrevivem a um restart do worker — e, com
+`RUN_EMBEDDED_WORKER=false`, só saem enquanto um `make worker` estiver no ar.
+
+Cada tentativa fica registrada: em **entregas** você vê as últimas 20, com horário, evento, status
+HTTP e tempo de resposta. O botão **testar** envia um `ping` sintético na hora — ele vai mesmo para
+um webhook pausado ou suspenso, que é como se confere se o outro lado voltou antes de reativar.
+
+```bash
+# cadastra (a tela seguinte mostra o segredo uma única vez)
+curl -X POST "$APP/settings/webhooks" \
+     --data-urlencode 'url=https://automacao.exemplo.com/geo' \
+     -d 'events=job.completed' -d 'events=regression.detected'
+
+# lista, testa, pausa/retoma, reativa e exclui
+curl -s "$APP/settings/webhooks" | grep -o 'data-webhook="[^"]*"'
+HOOK="<id do webhook>"
+curl -X POST "$APP/settings/webhooks/$HOOK/test"
+curl -X POST "$APP/settings/webhooks/$HOOK/toggle"
+curl -X POST "$APP/settings/webhooks/$HOOK/reactivate"
+curl -s "$APP/settings/webhooks/$HOOK/deliveries" | grep -o 'data-event="[^"]*"'
+curl -X POST "$APP/settings/webhooks/$HOOK/delete"
+```
+
+---
+
+## Usando a interface pela linha de comando (curl)
+
+As rotas da interface também servem para script, e são as únicas que cobrem seleção de páginas,
+benchmark, anotações e export:
 
 ```bash
 APP=http://127.0.0.1:8000

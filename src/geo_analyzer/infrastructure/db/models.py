@@ -437,3 +437,71 @@ class ActivityLogRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )
+
+
+class WebhookRow(Base):
+    """Um endpoint de notificacao cadastrado (CA-016.1).
+
+    `events` e JSONB porque a lista e pequena, fechada e sempre lida inteira: uma
+    tabela de ligacao exigiria um JOIN no fim de cada job para responder "quem
+    quer saber disto?", que e a unica pergunta feita a esta tabela.
+
+    `secret` fica em claro de proposito: o HMAC da CA-016.3 e calculado com ele
+    a cada entrega, entao ele tem de ser recuperavel — um hash nao serviria. A
+    protecao e a mesma do resto do app (instalacao local, acesso ao banco) e ele
+    nunca aparece em log nem na UI depois da criacao.
+    """
+
+    __tablename__ = "webhooks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    events: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    secret: Mapped[str] = mapped_column(String(128), nullable=False)
+    active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default=text("'active'")
+    )
+    """`active` ou `failing` (CA-016.4). Separado de `active` porque suspenso por
+    falha e desativado pelo usuario sao estados diferentes."""
+    failure_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+
+
+class WebhookDeliveryRow(Base):
+    """Uma tentativa de entrega de um evento (CA-016.4, CA-016.6).
+
+    `next_retry_at` indexado e a fila de reenvio: e essa coluna que o laco do
+    dispatcher consulta e que faz os reenvios sobreviverem a um restart do
+    worker. Preenchida = ha envio marcado; NULL = a entrega acabou, por sucesso
+    ou por esgotamento.
+    """
+
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        Index("ix_webhook_deliveries_webhook_id_created_at", "webhook_id", "created_at"),
+        Index("ix_webhook_deliveries_next_retry_at", "next_retry_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    webhook_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("webhooks.id", ondelete="CASCADE"), nullable=False
+    )
+    event: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    response_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempt: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+{% block title %}Webhooks{% endblock %}
+{% block content %}
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <h1 class="text-xl font-semibold">Webhooks de notificação</h1>
+  <p class="mt-1 text-sm text-slate-600">
+    Quando um evento acontece, o worker envia um <code>POST</code> com o corpo em JSON
+    para o endereço cadastrado. O corpo vai assinado com HMAC-SHA256 no cabeçalho
+    <code>X-GEO-Signature</code>: recalcule o HMAC do corpo <strong>bruto</strong> com o
+    segredo do webhook para confirmar que a chamada veio daqui.
+  </p>
+
+  {% if error %}
+  <p id="webhook-error" class="mt-4 rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-800">{{ error }}</p>
+  {% endif %}
+
+  {% if not embedded_worker %}
+  {# CA-005.3: sem worker rodando, o evento fica na fila de entregas e não sai. #}
+  <p class="mt-4 rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+    <span aria-hidden="true">⚠️</span>
+    Com <code>RUN_EMBEDDED_WORKER=false</code>, as entregas só saem enquanto um
+    <code>make worker</code> estiver no ar.
+  </p>
+  {% endif %}
+
+  {% for webhook_id, secret in new_secrets.items() %}
+  {# CA-016.1: exibido uma única vez; recarregar a página não o traz de volta. #}
+  <div id="new-secret" data-webhook="{{ webhook_id }}"
+       class="mt-4 rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">
+    <p><strong>Segredo deste webhook (exibido só agora):</strong></p>
+    <p class="mt-1 break-all font-mono text-xs">{{ secret }}</p>
+    <p class="mt-1 text-xs">
+      Copie agora. Ele não é mostrado de novo — recarregar esta página não o reexibe.
+    </p>
+  </div>
+  {% endfor %}
+
+  <form method="post" action="/settings/webhooks" class="mt-4">
+    <label class="block">
+      <span class="text-xs font-medium text-slate-700">URL de destino</span>
+      <input name="url" type="text" required placeholder="https://automacao.exemplo.com/geo"
+             value="{{ url or '' }}"
+             class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+    </label>
+    <fieldset class="mt-3">
+      <legend class="text-xs font-medium text-slate-700">Eventos</legend>
+      <div class="mt-1 flex flex-col gap-1 sm:flex-row sm:gap-5">
+        {% for value, rotulo in subscribable %}
+        <label class="flex items-center gap-2 text-sm">
+          <input type="checkbox" name="events" value="{{ value }}"
+                 {% if value in checked_events %}checked{% endif %}
+                 class="rounded border-slate-300">
+          <span><code>{{ value }}</code> — {{ rotulo }}</span>
+        </label>
+        {% endfor %}
+      </div>
+    </fieldset>
+    <button type="submit" class="mt-4 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white">
+      Cadastrar
+    </button>
+  </form>
+</section>
+
+<section class="mt-8">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
+    Cadastrados ({{ webhooks | length }})
+  </h2>
+  <table id="webhooks-table" class="mt-3 w-full overflow-hidden rounded-lg border border-slate-200 bg-white text-sm">
+    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr>
+        <th class="px-4 py-2">Destino</th>
+        <th class="px-4 py-2">Eventos</th>
+        <th class="px-4 py-2">Estado</th>
+        <th class="px-4 py-2">Criado</th>
+        <th class="px-4 py-2"></th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-200">
+      {% for webhook in webhooks %}
+      <tr data-webhook="{{ webhook.id }}"
+          data-active="{{ 'true' if webhook.active else 'false' }}"
+          data-status="{{ webhook.status.value }}">
+        <td class="max-w-md truncate px-4 py-2">{{ webhook.url }}</td>
+        <td class="px-4 py-2 text-xs">
+          {% for event in webhook.events %}<code>{{ event.value }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+        </td>
+        <td class="px-4 py-2">
+          {% if webhook.status.value == "failing" %}
+          <span class="rounded-full bg-rose-100 px-2 py-0.5 text-xs text-rose-800 ring-1 ring-rose-600/20">
+            suspenso por falha
+          </span>
+          {% elif webhook.active %}
+          <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-800 ring-1 ring-emerald-600/20">ativo</span>
+          {% else %}
+          <span class="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600 ring-1 ring-slate-400/20">pausado</span>
+          {% endif %}
+        </td>
+        <td class="whitespace-nowrap px-4 py-2">{{ format_moment(webhook.created_at) }}</td>
+        <td class="whitespace-nowrap px-4 py-2 text-xs">
+          <a class="underline" href="/settings/webhooks/{{ webhook.id }}/deliveries">entregas</a>
+          <form method="post" action="/settings/webhooks/{{ webhook.id }}/test" class="ml-2 inline">
+            <button class="underline" type="submit">testar</button>
+          </form>
+          <form method="post" action="/settings/webhooks/{{ webhook.id }}/toggle" class="ml-2 inline">
+            <button class="underline" type="submit">{{ "pausar" if webhook.active else "retomar" }}</button>
+          </form>
+          <form method="post" action="/settings/webhooks/{{ webhook.id }}/delete" class="ml-2 inline">
+            <button class="text-rose-700 underline" type="submit">excluir</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td class="px-4 py-6 text-slate-500" colspan="5">Nenhum webhook cadastrado ainda.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

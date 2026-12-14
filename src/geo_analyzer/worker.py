@@ -88,6 +88,14 @@ perceptivel uma analise que leva minutos.
 """
 DEAD_WORKER_RETENTION_SECS = 24 * 3600.0
 """Registro de worker morto ha mais que isto e apagado na subida de outro."""
+WEBHOOK_FLUSH_INTERVAL_SECS = 15.0
+"""Intervalo entre varreduras da fila de entregas de webhook (CA-016.4).
+
+Curto porque a entrega e uma notificacao: um evento que sai quinze segundos
+depois do job ainda e util, e um que sai cinco minutos depois ja nao e. O custo
+e uma consulta indexada por `next_retry_at` a cada tique, que nao encontra nada
+quando nao ha o que enviar.
+"""
 
 
 class JobRunner(Protocol):
@@ -98,6 +106,12 @@ class ScheduleTicker(Protocol):
     """O que o laco do agendador precisa saber fazer (`RunDueSchedulesUseCase`)."""
 
     async def execute(self) -> Sequence[Job]: ...
+
+
+class DeliveryPump(Protocol):
+    """O que o laco de webhooks precisa saber fazer (`WebhookDispatcher`)."""
+
+    async def flush(self) -> int: ...
 
 
 class Worker:
@@ -115,6 +129,7 @@ class Worker:
         max_crawls_per_domain: int = 1,
         domain_retry_secs: float = DOMAIN_RETRY_SECS,
         scheduler: ScheduleTicker | None = None,
+        dispatcher: DeliveryPump | None = None,
         worker_id: str | None = None,
         poll_interval: float = POLL_INTERVAL_SECS,
         heartbeat_interval: float = HEARTBEAT_INTERVAL_SECS,
@@ -122,12 +137,16 @@ class Worker:
         lease_reap_interval: float = LEASE_REAP_INTERVAL_SECS,
         shutdown_grace: float = SHUTDOWN_GRACE_SECS,
         scheduler_interval: float = SCHEDULER_INTERVAL_SECS,
+        webhook_flush_interval: float = WEBHOOK_FLUSH_INTERVAL_SECS,
     ) -> None:
         self._jobs = jobs
         self._runner = runner
         self._heartbeats = heartbeats
         self._scheduler = scheduler
         self._scheduler_interval = scheduler_interval
+        self._dispatcher = dispatcher
+        """Entregas de webhook (SPEC-016); None desliga o laco."""
+        self._webhook_flush_interval = webhook_flush_interval
         self._concurrency = max(1, concurrency)
         self._max_attempts = max_attempts
         """`MAX_JOB_ATTEMPTS`; None desliga o limite (CA-011.5)."""
@@ -173,6 +192,8 @@ class Worker:
         ]
         if self._scheduler is not None:
             background.append(asyncio.create_task(self._scheduler_loop(), name="worker-scheduler"))
+        if self._dispatcher is not None:
+            background.append(asyncio.create_task(self._webhook_loop(), name="worker-webhooks"))
         consumers = [
             asyncio.create_task(self._consume(), name=f"worker-consumer-{n}")
             for n in range(self._concurrency)
@@ -401,6 +422,29 @@ class Worker:
             self.notify()
         return len(created)
 
+    async def flush_webhooks(self) -> int:
+        """Envia as entregas de webhook vencidas; quantas foram tentadas.
+
+        Publico para que o teste exerca uma varredura sem esperar o laco, e
+        nunca levanta: notificacao e efeito colateral e nao pode derrubar o
+        worker que processa a fila.
+        """
+        if self._dispatcher is None:
+            return 0
+        return await self._safely(self._dispatcher.flush()) or 0
+
+    async def _webhook_loop(self) -> None:
+        """Varre a fila de entregas na subida e a cada `webhook_flush_interval`.
+
+        A varredura na subida e o que faz os reenvios da CA-016.4 sobreviverem a
+        um restart: a entrega marcada para daqui a 30 minutos esta no banco, e
+        nao em um `asyncio.sleep` que morreu com o processo anterior.
+        """
+        while not self._stopping.is_set():
+            await self.flush_webhooks()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stopping.wait(), timeout=self._webhook_flush_interval)
+
     async def _scheduler_loop(self) -> None:
         """Verifica os agendamentos na subida e a cada `scheduler_interval`.
 
@@ -452,6 +496,7 @@ async def serve(settings: Settings, *, install_signals: Callable[[Worker], None]
                 weight_profile=settings.WEIGHT_PROFILE,
                 activity=runtime.activity,
             ),
+            dispatcher=runtime.dispatcher,
         )
         install_signals(worker)
         await worker.run()

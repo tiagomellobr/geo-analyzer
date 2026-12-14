@@ -74,3 +74,15 @@ class CompetitorIsReference(DomainError):
     lista de sites ja analisados nao oferece a referencia, mas o campo aceita
     qualquer endereco digitado.
     """
+
+
+class UnknownWebhookEvent(DomainError, ValueError):
+    """Evento de webhook inexistente ou nao assinavel (CA-016.1)."""
+
+
+class NoWebhookEvents(DomainError):
+    """Cadastro de webhook sem nenhum evento marcado (CA-016.1).
+
+    Um endpoint que nao assina evento nenhum nunca seria chamado: guarda-lo
+    seria gravar uma linha que so pode confundir quem ler a tela depois.
+    """

@@ -15,11 +15,12 @@ from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity
 from geo_analyzer.domain.entities.annotation import PageNote, RecommendationStatus, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
-from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobStatus
+from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobPage, JobStatus
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
+from geo_analyzer.domain.entities.webhook import Webhook, WebhookDelivery, WebhookEvent
 
 
 class JobRepository(Protocol):
@@ -70,6 +71,28 @@ class JobRepository(Protocol):
 
     async def list_discovered(self, job_id: str) -> Sequence[str]:
         """URLs descobertas do job, na ordem de descoberta (CA-006.4)."""
+        ...
+
+    async def search(
+        self,
+        *,
+        site: str | None = None,
+        status: JobStatus | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> JobPage:
+        """Pagina de jobs filtrada por site e status, com o total (CA-015.4).
+
+        `site` e comparado com o **host** da URL do job, nao com a URL inteira:
+        a API recebe `site=exemplo.com` e os jobs gravam
+        `https://exemplo.com/`. Aceita tambem a URL completa, de onde so o host
+        e aproveitado.
+
+        O `total` conta o filtro inteiro, nao a pagina: sem ele quem pagina nao
+        tem como saber se ha proxima. Por isso a porta devolve `JobPage`, e nao
+        uma sequencia — duas chamadas separadas poderiam discordar entre si se
+        um job terminasse entre elas.
+        """
         ...
 
     async def list_analyzed_sites(self, *, limit: int = 50) -> Sequence[AnalyzedSite]:
@@ -535,4 +558,61 @@ class ActivityLog(Protocol):
 
     async def list_recent(self, *, limit: int = 200) -> Sequence[ActivityEntry]:
         """As ultimas acoes, da mais recente para a mais antiga (CA-010.4)."""
+        ...
+
+
+class WebhookRepository(Protocol):
+    """Webhooks cadastrados e o historico de entregas (SPEC-016)."""
+
+    async def add(self, webhook: Webhook) -> Webhook: ...
+
+    async def get(self, webhook_id: str) -> Webhook | None: ...
+
+    async def save(self, webhook: Webhook) -> Webhook:
+        """Persiste `active`, `status` e `failure_count`. A URL e o segredo nao mudam."""
+        ...
+
+    async def list_all(self) -> Sequence[Webhook]:
+        """Todos os webhooks, do mais recente para o mais antigo (CA-016.1)."""
+        ...
+
+    async def delete(self, webhook_id: str) -> bool:
+        """Remove o webhook e, em cascata, as entregas dele. True se existia."""
+        ...
+
+    async def for_event(self, event: WebhookEvent) -> Sequence[Webhook]:
+        """Webhooks que recebem `event` agora (CA-016.2).
+
+        Filtra no banco por ativo, nao suspenso e assinante do evento: percorrer
+        tudo em memoria faria o fim de cada job ler a tabela inteira so para
+        descartar quase todas as linhas.
+        """
+        ...
+
+    async def enqueue(self, delivery: WebhookDelivery) -> WebhookDelivery:
+        """Grava a entrega pendente, ainda sem nenhum envio.
+
+        O fim do job so faz isto — um INSERT rapido — e volta: quem envia e o
+        laco do dispatcher, de modo que um receptor lento nao atrasa a analise
+        (CA-016.2) e um worker que cai nao perde o evento (CA-016.4).
+        """
+        ...
+
+    async def claim_due(self, *, limit: int = 50) -> Sequence[WebhookDelivery]:
+        """Assume as entregas com reenvio vencido e as tira da fila.
+
+        Atomico como o claim da fila de jobs: `next_retry_at` e zerado no mesmo
+        commit que seleciona a linha, de modo que dois workers nunca enviem a
+        mesma entrega. Quem assume grava o resultado com `record_attempt`.
+        """
+        ...
+
+    async def record_attempt(self, delivery: WebhookDelivery) -> WebhookDelivery:
+        """Grava o resultado de um envio (status, tempo, erro, proximo reenvio)."""
+        ...
+
+    async def list_deliveries(
+        self, webhook_id: str, *, limit: int = 20
+    ) -> Sequence[WebhookDelivery]:
+        """As ultimas tentativas do webhook, da mais recente para a mais antiga (CA-016.6)."""
         ...

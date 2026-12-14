@@ -13,9 +13,12 @@ from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.requests import Request
+from starlette.responses import Response
 
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
 from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
@@ -24,7 +27,20 @@ from geo_analyzer.domain.ports.repositories import WorkerHeartbeats
 from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.api import routes as api_routes
+from geo_analyzer.interface.api import v1 as api_v1
+from geo_analyzer.interface.api.errors import (
+    API_PREFIX,
+    API_VERSION,
+    API_VERSION_HEADER,
+    ApiError,
+    handle_api_error,
+    handle_http_exception,
+    handle_unexpected_error,
+    handle_validation_error,
+)
+from geo_analyzer.interface.api.ratelimit import SlidingWindowLimiter
 from geo_analyzer.interface.deadline import within
+from geo_analyzer.interface.secret_reveal import OneShotSecrets
 from geo_analyzer.interface.web import routes as web_routes
 from geo_analyzer.settings import Settings, get_settings
 from geo_analyzer.worker import Worker
@@ -65,6 +81,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.worker_heartbeats = runtime.heartbeats
         app.state.domain_locks = runtime.domain_locks
         app.state.idempotency_keys = runtime.idempotency
+        app.state.webhook_repository = runtime.webhooks
+        app.state.webhook_dispatcher = runtime.dispatcher
         app.state.analysis_runner = runtime.runner
         app.state.host_resolver = SystemHostResolver()
 
@@ -84,6 +102,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     weight_profile=settings.WEIGHT_PROFILE,
                     activity=runtime.activity,
                 ),
+                dispatcher=runtime.dispatcher,
             )
             app.state.worker = worker
             await worker.announce()
@@ -112,6 +131,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = settings
+    # CA-015.9: a janela deslizante vive no app, e nao em modulo, para que dois
+    # apps na mesma execucao de teste nao dividam o mesmo contador.
+    app.state.api_rate_limiter = SlidingWindowLimiter(limit=settings.API_RATE_LIMIT)
+    # CA-016.1: o segredo de um webhook novo e exibido uma unica vez, na tela
+    # seguinte ao POST. O deposito fica no app porque nao ha sessao.
+    app.state.webhook_secret_reveal = OneShotSecrets()
     # Fora do lifespan de proposito: nao abre recurso nenhum, so aponta para o
     # diretorio, e assim as rotas de export funcionam tambem nos testes sem lifespan.
     app.state.pdf_cache = PdfCache.from_settings(settings)
@@ -125,6 +150,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.rec_status_repository = None
     app.state.activity_log = None
     app.state.llm_gateway = None
+    app.state.webhook_repository = None
+    app.state.webhook_dispatcher = None
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> JSONResponse:
@@ -147,6 +174,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload["worker"] = health.value
         return JSONResponse(payload, status_code=200)
 
+    # CA-015.7: os handlers agem so sobre `/api/v1` (eles mesmos conferem o
+    # caminho); as rotas HTML seguem com o tratamento default do FastAPI.
+    app.add_exception_handler(ApiError, handle_api_error)
+    app.add_exception_handler(HTTPException, handle_http_exception)
+    app.add_exception_handler(RequestValidationError, handle_validation_error)
+    app.add_exception_handler(Exception, handle_unexpected_error)
+
+    @app.middleware("http")
+    async def _api_version_header(request: Request, call_next: Any) -> Response:
+        """CA-015.8: toda resposta de `/api/v1` carimba `X-API-Version: 1`.
+
+        Em middleware, e nao em cada rota: o carimbo vale tambem para as
+        respostas que o FastAPI gera sozinho (erro de validacao, 405) e para as
+        futuras rotas da v1, sem que ninguem precise lembrar dele.
+        """
+        response: Response = await call_next(request)
+        if request.url.path.startswith(API_PREFIX):
+            response.headers[API_VERSION_HEADER] = API_VERSION
+        return response
+
+    app.include_router(api_v1.router)
     app.include_router(api_routes.router)
     app.include_router(web_routes.router)
 

@@ -21,7 +21,7 @@
 | Fase 1 | MVP Funcional | **22/22** | `concluída` ✔ |
 | Fase 2 | Análise Semântica via OpenRouter | **6/6** | `concluída` ✔ |
 | Fase 3 | Resiliência de Crawling e UX de Erros | **4/4** | `concluída` ✔ |
-| Fase 4 | Resumos de IA e Exportação PDF | **5/5** | `concluída` ✔ |
+| Fase 4 | Resumos de IA e Exportação PDF | **6/6** | `concluída` ✔ (T-004.6 acrescentada na própria fase: a metodologia no PDF detalhado) |
 | Fase 5 | Instalação e Execução Local | **8/8** | `concluída` ✔ |
 | Fase 6 | Seleção de Páginas | **7/7** | `concluída` ✔ |
 | Fase 7 | Histórico, Comparação e Agendamentos | **6/6** | `concluída` ✔ |
@@ -29,11 +29,11 @@
 | Fase 9 | Benchmark Competitivo | **7/7** | `concluída` ✔ |
 | Fase 10 | Anotações e Acompanhamento | **5/5** | `concluída` ✔ |
 | Fase 11 | Fila de Jobs e Workers | **7/7** | `concluída` ✔ (T-011.2, T-011.4 e T-011.7 saíram adiantadas na Fase 5; a fila ganhou o segundo estado pronto na Fase 6) |
-| Fase 12 | Controle de Crawling e Cancelamento | **11/11** | `concluída` ✔ (T-013.1 sem migração: `jobs.cancelled_at` existe desde a `0001_initial`; CA-014.2 fecha na Fase 13, com a rota da SPEC-015) |
-| Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
-| Fase 14 | Observabilidade e Manutenção | 2/21 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela; T-021.6 acrescentada na Fase 12, com `domain_locks`) |
+| Fase 12 | Controle de Crawling e Cancelamento | **11/11** | `concluída` ✔ (T-013.1 sem migração: `jobs.cancelled_at` existe desde a `0001_initial`; CA-014.2 fechada na Fase 13 pela T-015.3) |
+| Fase 13 | API Local e Webhooks | **13/13** | `concluída` ✔ (fecha a CA-014.2 com o par `202`/`200` do `POST /api/v1/jobs`; T-016.5 ganhou a rota de reativação) |
+| Fase 14 | Observabilidade e Manutenção | 2/21 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela; T-021.6 acrescentada na Fase 12, com `domain_locks`; a poda de `webhook_deliveries` tem a tabela desde a Fase 13) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **97/146** | — |
+| **Total** | — | **119/147** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -463,7 +463,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 - [x] **T-005.2** Escrever `README.md` de instalação
   - Pré-requisitos (dois caminhos), Docker, nativo passo a passo, configuração, servidor com processos separados (+ systemd), **"Expondo em um servidor"** (nginx e Caddy com Basic Auth, VPN, firewall, o aviso literal), exemplos `curl`, `/healthz`, backup/restauração com `pg_dump`/`pg_restore` (nativo e Docker), `reset-db`, `cleanup`, atualização, problemas comuns
-  - A API `/api/v1` é da Fase 13: os exemplos `curl` usam as rotas existentes (`POST /analyze`, SSE de status, export, exclusão)
+  - Os exemplos `curl` desta task usavam só as rotas da interface (`POST /analyze`, SSE de status, export, exclusão); a Fase 13 acrescentou ao README as seções "API local (`/api/v1`)" e "Webhooks", com um exemplo por endpoint (T-015.8)
   - _Critério:_ CA-005.1, CA-005.2 e CA-005.8 cobertos; o bloco `curl` rodou literalmente contra o app (CSV, JSON e PDF baixados); o par `pg_dump`/`pg_restore` do caminho Docker foi executado (backup → `DELETE` → restauração devolve o job)
 
 - [x] **T-005.3** Implementar alvos operacionais no `Makefile`
@@ -706,7 +706,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 >    mesmo site ficam lado a lado com as agendadas e nada as distingue lá.
 > 2. **O alerta é gravado, não recalculado na tela.** O job anterior pode ser excluído depois, e o
 >    aviso tem de continuar dizendo o que foi observado quando a comparação era possível. É também
->    o que vai permitir o webhook `regression.detected` da Fase 13 sem refazer a conta.
+>    o que permitiu o webhook `regression.detected` da Fase 13 sem refazer a conta.
 > 3. **Status final e `regression_note` no mesmo `save`.** Detectar depois de concluir abriria um
 >    instante em que o dashboard mostra o job pronto e sem aviso. A detecção roda antes da
 >    transição e vai anexada a ela.
@@ -1047,7 +1047,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 - [x] **T-011.2** Garantir que handlers apenas enfileirem _(Fase 5)_
   - `POST /analyze` e `POST /api/v1/jobs` não executam análise; nenhuma task de análise criada no processo web (exceto via worker embutido)
-  - _Critério:_ CA-011.1 — teste de handler retorna sem aguardar análise (`test_analyze_cria_job_e_redireciona`: job `pending`, worker só notificado). O `POST /api/v1/jobs` da Fase 13 nasce com a mesma regra
+  - _Critério:_ CA-011.1 — teste de handler retorna sem aguardar análise (`test_analyze_cria_job_e_redireciona`: job `pending`, worker só notificado). O `POST /api/v1/jobs` nasceu com a mesma regra na Fase 13 (`test_cria_job_devolve_202_e_status_url`: job `pending`, `queue.notify()` chamado uma vez)
 
 - [x] **T-011.3** Implementar `claim_next_job()` no repositório
   - `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` + update de `locked_until`, `lock_token`, `attempts`
@@ -1174,7 +1174,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 - [x] **T-014.2** Criar migração `0012_idempotency` e implementar `Idempotency-Key`
   - Tabela `idempotency_keys(key PK, job_id, created_at)` + `SqlIdempotencyKeys`: `remember` é `INSERT ... ON CONFLICT DO NOTHING` e devolve o job **que vale** — com `DO UPDATE`, dez requisições simultâneas com a mesma chave criariam dez jobs e a tabela guardaria só o último
   - `POST /analyze` aceita o cabeçalho: repetição dentro de 24h devolve o job original com `Idempotency-Replayed: true`; chave acima de 255 caracteres é `400` (truncar faria duas chaves virarem a mesma); chave que aponta para job excluído é liberada, porque "o job original" não existe mais
-  - **Parcial, por dependência declarada:** a CA-014.2 descreve `POST /api/v1/jobs`, rota da SPEC-015 (Fase 13). Falta só o que não existe sem ela: o par `202` (criação) / `200` (replay) — em `/analyze`, rota de formulário, os dois casos são `303`. A T-015.3 acopla o mesmo repositório à rota nova e fecha a CA
+  - **Fechada na Fase 13:** faltava o par `202` (criação) / `200` (replay), que uma rota de formulário não tem como dar — em `/analyze` os dois casos são `303`. A T-015.3 acoplou o mesmo repositório ao `POST /api/v1/jobs` e completou a CA
   - _Critério:_ CA-014.2 — mesma chave enviada 10× cria 1 job (`test_mesma_chave_de_idempotencia_dez_vezes_cria_um_job`, com o cabeçalho de replay em todas as repetições e ausente na primeira; `test_mesma_chave_dez_vezes_guarda_um_job_so` no banco real), mais `test_chave_diferente_cria_job_novo`, `test_chave_de_job_excluido_e_liberada`, `test_chave_longa_demais_e_recusada`, `test_url_invalida_com_chave_nao_grava_a_chave` e `test_chave_fora_da_janela_nao_e_replay`
 
 - [x] **T-014.3** Garantir não-reprocessamento de páginas
@@ -1228,60 +1228,75 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-015 — API REST Local
 
-- [ ] **T-015.1** Criar `interface/api/` com `APIRouter` em `/api/v1` e schemas Pydantic
-  - Middleware adiciona `X-API-Version: 1`; handler de exceção padroniza `{"error","message"}`
-  - _Critério:_ CA-015.7 — erro de validação retorna o formato padronizado
+- [x] **T-015.1** Criar `interface/api/` com `APIRouter` em `/api/v1` e schemas Pydantic
+  - `interface/api/v1.py` (rotas), `schemas.py` (entrada/saída) e `errors.py` (formato único); middleware carimba `X-API-Version: 1` em toda resposta de `/api/v1`, inclusive nas que o FastAPI gera sozinho
+  - Handlers de `ApiError`, `HTTPException`, `RequestValidationError` e `Exception` registrados no app inteiro, mas só agindo sobre o prefixo da API — um `404` de `/jobs/<id>` continua sendo a página de erro do FastAPI, e uma exceção inesperada fora da API é relançada. O `500` da API tem mensagem fixa, sem o texto da exceção (caminho de arquivo, SQL, configuração): o detalhe fica no log
+  - `ApiError` é exceção comum e não `dataclass(frozen=True, slots=True)`: o Starlette zera `__traceback__` ao tratá-la, e a dataclass congelada recusaria a atribuição — o erro da API viraria `TypeError` 500
+  - _Critério:_ CA-015.7 — erro de validação retorna o formato padronizado (`test_corpo_sem_url_da_400_e_nao_422`, `test_campo_desconhecido_no_corpo_da_400`), o `500` também (`test_falha_inesperada_na_api_vira_500_no_formato_padrao`, que confere a ausência do traceback no corpo; `test_falha_na_ui_nao_e_convertida_em_json`), com o carimbo de versão também no erro (`test_toda_resposta_da_api_carimba_a_versao`) e sem alcançar a UI (`test_a_ui_nao_carimba_a_versao_da_api`)
 
-- [ ] **T-015.2** Implementar dependência de autenticação opcional por `API_KEY`
-  - Sem `API_KEY`: acesso livre; com `API_KEY`: exige `X-API-Key`, comparação com `secrets.compare_digest`
-  - _Critério:_ CA-015.1 — chave errada → `401`; chave certa → `200`
+- [x] **T-015.2** Implementar dependência de autenticação opcional por `API_KEY`
+  - `interface/api/security.py`: sem `API_KEY`, acesso livre; com ela, exige `X-API-Key` comparado por `secrets.compare_digest` — `==` sairia no primeiro byte diferente e o tempo de resposta vazaria o prefixo correto
+  - Chave ausente e chave errada dão a mesma `401` com mensagens diferentes: a distinção ajuda quem configura o script e não conta nada a quem não tem a chave, já que "faltou o header" é visível na própria requisição
+  - _Critério:_ CA-015.1 — chave errada → `401`; chave certa → `200` (`test_chave_errada_da_401_e_chave_certa_passa`), proteção também na criação (`test_a_chave_protege_tambem_a_criacao`) e a UI segue aberta (`test_a_chave_nao_protege_a_ui`)
 
-- [ ] **T-015.3** Implementar `POST /api/v1/jobs`
-  - Body `{"url","auto_select"}`; validação SSRF; `202` com `job_id`/`status`/`status_url`; aceita `Idempotency-Key` (T-014.2)
-  - _Critério:_ CA-015.2 verificado
+- [x] **T-015.3** Implementar `POST /api/v1/jobs`
+  - Body `{"url","auto_select","weight_profile"}`; validação de SSRF pela função compartilhada com o formulário (`interface/url_check.validate_crawl_url`); `202` com `job_id`/`status`/`status_url`; aceita `Idempotency-Key` (T-014.2) e devolve `200` + `Idempotency-Replayed: true` na repetição
+  - **Fecha a CA-014.2:** é esta rota que tem o par de códigos que `/analyze` não pode dar. A corrida do `INSERT` da chave é tratada igual: quem perde remove o próprio job e devolve o de quem ganhou
+  - A deduplicação de 5 minutos da CA-014.1 **não** vale aqui — ela é do duplo clique no formulário; um script que pede duas análises de propósito recebe duas
+  - _Critério:_ CA-015.2 verificado (`test_cria_job_devolve_202_e_status_url`, `test_auto_select_falso_deixa_o_job_para_a_selecao`, `test_url_bloqueada_pela_politica_da_400_no_formato_padrao`), mais CA-014.2 (`test_mesma_idempotency_key_devolve_200_e_o_mesmo_job`, `test_dez_envios_da_mesma_chave_criam_um_job_so`, `test_chave_de_job_excluido_e_liberada`) e `test_sem_chave_duas_chamadas_criam_dois_jobs`
 
-- [ ] **T-015.4** Implementar `GET /api/v1/jobs/{id}` e `GET /api/v1/jobs`
-  - Detalhe conforme CA-015.3; listagem com `site`, `status`, `limit` (máx 100), `offset`, retornando `{"total","items"}`
-  - _Critério:_ CA-015.3 e CA-015.4 — `limit=500` é truncado para 100
+- [x] **T-015.4** Implementar `GET /api/v1/jobs/{id}` e `GET /api/v1/jobs`
+  - `JobRepository.search` devolve `JobPage(total, items)` — total e página na mesma transação, porque contar e listar em chamadas separadas poderiam discordar se um job terminasse entre elas
+  - O filtro `site` compara o **host** extraído da URL (`split_part` no SQL, `host_filter` para normalizar o parâmetro): `LIKE 'https://exemplo.com%'` casaria também `exemplo.com.br`. Aceita tanto `exemplo.com` quanto a URL inteira
+  - _Critério:_ CA-015.3 e CA-015.4 — `limit=500` é truncado para 100 (`test_limit_acima_de_cem_e_truncado`), campos exatos no detalhe (`test_detalhe_do_job_tem_os_campos_da_ca`), filtros e paginação (`test_listagem_filtra_por_site_e_status`, `test_listagem_pagina_e_conta_o_filtro_inteiro`, `test_filtro_de_site_nao_casa_dominio_parecido`) e o mesmo no banco real (`test_search_filtra_por_host_e_conta_o_total`)
 
-- [ ] **T-015.5** Implementar `GET /api/v1/jobs/{id}/results`
-  - Payload completo da CA-015.5; job não concluído → `409 job_not_completed`
-  - _Critério:_ CA-015.5 verificado
+- [x] **T-015.5** Implementar `GET /api/v1/jobs/{id}/results`
+  - Payload completo da CA-015.5, com `score_type`/`score_disclaimer` (CA-001.5b) como no export JSON; job não concluído → `409 job_not_completed`
+  - "Não concluído" inclui `failed` e `cancelled`: resultado parcial faria um pipeline decidir sobre metade das páginas sem ter como perceber, e o motivo está no `GET /api/v1/jobs/{id}`
+  - _Critério:_ CA-015.5 verificado (`test_resultados_trazem_paginas_e_criterios`, `test_pagina_com_erro_vem_sem_criterio`, `test_resultados_de_job_em_andamento_da_409`, `test_resultados_de_job_cancelado_tambem_da_409`)
 
-- [ ] **T-015.6** Implementar `POST /api/v1/jobs/{id}/cancel`
-  - Reutiliza o caso de uso de cancelamento
-  - _Critério:_ CA-015.6 verificado
+- [x] **T-015.6** Implementar `POST /api/v1/jobs/{id}/cancel`
+  - Reutiliza o `CancelJobUseCase` da tela: o cancelamento é a mesma marca no banco que o worker lê entre as páginas (CA-013.2), e não uma ordem ao processo que está analisando
+  - _Critério:_ CA-015.6 verificado (`test_cancela_job_ativo` grava `cancelled_at`; `test_cancelar_job_terminado_da_400` com `error: job_already_finished`; `test_cancelar_job_inexistente_da_404`)
 
-- [ ] **T-015.7** Implementar rate limit por IP
-  - Janela deslizante em memória, `API_RATE_LIMIT` (default 120) req/min; `429` com `Retry-After`
-  - _Critério:_ CA-015.9 — requisição 121 em 60s retorna `429`
+- [x] **T-015.7** Implementar rate limit por IP
+  - `interface/api/ratelimit.py`: janela deslizante em memória com os instantes das requisições, `API_RATE_LIMIT` (default 120) por minuto; dependência do **router inteiro**, para que rota nova não nasça de fora dela
+  - Guardar instantes e não um contador com reset é o ponto: o contador deixaria passar o dobro do limite na virada do minuto. O balde é `request.client.host`, nunca `X-Forwarded-For` lido na rota — o header é escolhido pelo cliente
+  - `API_RATE_LIMIT=0` desliga o limite em vez de barrar tudo, como `MAX_PAGES_PER_JOB=0` conclui o job com aviso
+  - _Critério:_ CA-015.9 — requisição 121 em 60s retorna `429` (`test_requisicao_121_em_60s_e_barrada`), com `Retry-After` na resposta real (`test_requisicao_acima_do_limite_da_429_com_retry_after`), janela que desliza (`test_janela_desliza_em_vez_de_zerar_na_virada`) e sem alcançar a UI (`test_rate_limit_nao_alcanca_a_ui`)
 
-- [ ] **T-015.8** Documentar a API
-  - OpenAPI em `/api/docs` e `/api/openapi.json`; exemplos `curl` no README; link "API" na navbar
-  - _Critério:_ CA-015.8 — Swagger lista todos os endpoints com schemas
+- [x] **T-015.8** Documentar a API
+  - OpenAPI em `/api/docs` e `/api/openapi.json` (as rotas da UI são `include_in_schema=False`, então a doc é só da API); seções "API local (`/api/v1`)" e "Webhooks" no README, com um exemplo `curl` por endpoint; links "Webhooks" e "API" na navbar
+  - _Critério:_ CA-015.8 — Swagger lista todos os endpoints com schemas (`test_openapi_descreve_todos_os_endpoints` confere os quatro caminhos, o `requestBody` e o `ErrorResponse` do `400`; `test_swagger_ui_responde`; `test_a_ui_nao_aparece_na_openapi`)
 
 ### SPEC-016 — Webhooks de Notificação
 
-- [ ] **T-016.1** Criar migração `0013_webhooks`
+- [x] **T-016.1** Criar migração `0013_webhooks`
   - `webhooks(id, url, events JSONB, secret, active, status, failure_count, created_at)`
   - `webhook_deliveries(id, webhook_id FK CASCADE, event, payload JSONB, status_code, response_ms, error, attempt, next_retry_at, created_at)`
-  - _Critério:_ migração sem erro
+  - `active` e `status` são colunas distintas de propósito: pausado pelo usuário e suspenso por falha pedem ações diferentes na UI. O índice de `next_retry_at` é a fila de reenvio que o laço do worker consulta
+  - _Critério:_ migração sem erro — `upgrade head` aplicado sobre banco novo a partir da `0002`, `downgrade 0012_idempotency` desfaz as duas tabelas, e `alembic check` não acusa divergência entre modelos e migrações
 
-- [ ] **T-016.2** Implementar rotas de webhook
-  - `GET /settings/webhooks`, `POST /settings/webhooks` (gera `secret` de 32 bytes hex exibido uma única vez), `POST /settings/webhooks/{id}/toggle`, `POST /settings/webhooks/{id}/test`, `POST /settings/webhooks/{id}/delete`
-  - _Critério:_ CA-016.1 e CA-016.5 — recarregar a página não reexibe o `secret`
+- [x] **T-016.2** Implementar rotas de webhook
+  - `GET /settings/webhooks`, `POST /settings/webhooks` (gera `secret` de 32 bytes hex), `POST /settings/webhooks/{id}/toggle`, `/test`, `/delete` e `/reactivate` (acrescentada: é a saída manual de `failing` que a CA-016.4 exige, e misturá-la ao `toggle` faria "retomar" apagar um aviso que ninguém leu)
+  - A exibição única passa por `interface/secret_reveal.OneShotSecrets`: o `POST` deposita, a tela seguinte consome, a segunda carga não encontra nada. Query string reapareceria a cada recarga e ficaria no histórico; renderizar direto no `POST` faria um F5 cadastrar outro webhook
+  - _Critério:_ CA-016.1 e CA-016.5 — recarregar a página não reexibe o `secret` (`test_segredo_de_32_bytes_aparece_uma_unica_vez`), cadastro sem evento ou com evento inválido é recusado, `toggle` alterna `active` e o receptor local (`127.0.0.1:9000`) é aceito
 
-- [ ] **T-016.3** Implementar dispatcher em `infrastructure/webhooks/dispatcher.py`
-  - Ao final do job, busca webhooks ativos com o evento; envia `POST` com timeout de 10s em task separada; assina com HMAC-SHA256 e header `X-GEO-Signature`; grava `webhook_deliveries`
-  - _Critério (TDD com respx):_ CA-016.2 e CA-016.3 — assinatura verificável recalculando o HMAC do corpo bruto
+- [x] **T-016.3** Implementar dispatcher em `infrastructure/webhooks/dispatcher.py`
+  - Ao final do job, o `AnalysisRunner` chama `NotifyJobWebhooksUseCase`, que monta o corpo e **enfileira** uma entrega por assinante; o envio (POST com timeout de 10s, assinado com HMAC-SHA256 e `X-GEO-Signature`) roda no laço do worker, em task separada
+  - Enfileirar antes de enviar é o ponto: um worker que caísse entre o fim do job e o envio perderia o evento sem deixar rastro. `serialize` produz o JSON uma vez e tanto o HMAC quanto o POST usam aqueles bytes — serializar duas vezes publicaria assinatura que não confere
+  - Job cancelado não gera evento; `geo_score_avg` vem `null` quando nenhuma página pôde ser analisada (critério da CA-007.1); `regression.detected` sai ao lado do evento de status, lido do alerta já gravado no job
+  - _Critério (TDD com respx):_ CA-016.2 e CA-016.3 — assinatura verificável recalculando o HMAC do corpo bruto (`test_assinatura_e_recalculavel_pelo_receptor`, `test_flush_envia_o_corpo_assinado_para_a_url_cadastrada`), cabeçalhos e corpo byte a byte no `respx` (`test_envia_corpo_bruto_e_cabecalhos_da_assinatura`), só os assinantes recebem (`test_enqueue_grava_uma_entrega_por_assinante`, `test_webhook_pausado_ou_suspenso_nao_recebe`) e o aviso sai depois do estado final gravado (`test_o_aviso_sai_depois_do_estado_final_gravado`)
 
-- [ ] **T-016.4** Implementar retry persistente com backoff
-  - Falha → `next_retry_at` em 1min, 5min, 30min; 3 falhas consecutivas → `status='failing'` e envio suspenso; retries sobrevivem a restart
-  - _Critério:_ CA-016.4 verificado, inclusive após reinício do worker
+- [x] **T-016.4** Implementar retry persistente com backoff
+  - Falha → `next_retry_at` em 1min, 5min, 30min; esgotadas as três reentregas → `status='failing'` e envio suspenso; `claim_due` zera `next_retry_at` no mesmo commit que seleciona a linha (`FOR UPDATE SKIP LOCKED`), de modo que worker embutido e separado nunca enviem a mesma entrega
+  - Leitura adotada das duas vezes "3" da CA: as "até 3 tentativas" são as três reentregas e as "3 falhas consecutivas" são essas mesmas — a escada tem três degraus, e lê-la como duas reentregas deixaria o de 30 minutos sem uso
+  - Entrega aceita zera `failure_count` mas **não** tira de `failing`: a CA pede reativação manual, e um `ping` que religasse sozinho apagaria o aviso. Redirecionamento não é seguido — um `301` entregaria o corpo assinado a um endereço não cadastrado
+  - _Critério:_ CA-016.4 verificado, inclusive após reinício do worker — `test_quatro_falhas_suspendem_o_webhook_e_param_o_envio`, `test_falha_marca_reenvio_em_um_minuto_e_nao_suspende`, `test_sucesso_depois_de_falha_zera_a_contagem`, `test_reenvio_repete_exatamente_o_mesmo_corpo`, `test_entrega_assumida_nao_sai_duas_vezes_na_mesma_rodada`, e no banco real `test_claim_due_assume_so_o_vencido_e_tira_da_fila` e `test_reenvio_marcado_para_o_futuro_sobrevive_ao_restart`; no worker, `test_o_laco_varre_na_subida_e_nao_so_depois_do_intervalo` e `test_falha_na_entrega_nao_derruba_o_worker`
 
-- [ ] **T-016.5** Implementar `GET /settings/webhooks/{id}/deliveries`
-  - Últimas 20 tentativas com timestamp, evento, status code e tempo de resposta; botão "Reativar" para `failing`
-  - _Critério:_ CA-016.6 verificado
+- [x] **T-016.5** Implementar `GET /settings/webhooks/{id}/deliveries`
+  - Últimas 20 tentativas com timestamp, evento, status code e tempo de resposta; botão "Reativar" para `failing`; o botão "testar" entrega o `ping` **na hora** (`send_now`), porque quem clicou está olhando a tela — e ele vai mesmo para um webhook pausado ou suspenso, que é como se confere se o outro lado voltou antes de reativar
+  - _Critério:_ CA-016.6 verificado — `test_listagem_mostra_as_ultimas_vinte_tentativas` (25 gravadas, 20 exibidas, da mais recente para a mais antiga), `test_listagem_mostra_status_tempo_e_tentativa`, `test_webhook_suspenso_mostra_aviso_e_botao_de_reativar`, `test_botao_testar_envia_ping_sintetico` e, no banco real, `test_listagem_de_entregas_respeita_o_limite_e_a_ordem`
 
 ---
 

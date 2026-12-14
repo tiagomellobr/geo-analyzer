@@ -140,6 +140,7 @@ geo-analyzer/
 │   ├── application/
 │   │   ├── use_cases/           # discover_urls · evaluate_page · run_analysis · generate_summary
 │   │   │                        # · select_pages · compare_jobs · detect_regression · schedules
+│   │   │                        # · notify_webhooks (eventos do job terminado)
 │   │   └── queries/             # dashboard · export (CSV/JSON) · report (DTO do PDF) · worker_health
 │   │                            # · select_pages · history (delta + série) · compare
 │   ├── infrastructure/
@@ -149,10 +150,15 @@ geo-analyzer/
 │   │   ├── pdf/                 # report (ReportLab) · cache (PDF_CACHE_DIR) · fonts/ (DejaVu + LICENSE)
 │   │   ├── svg/                 # sparkline (string SVG do histórico, sem JS)
 │   │   ├── maintenance/         # cleanup (`make cleanup`: llm_cache vencido + PDFs expirados)
-│   │   ├── http/ · webhooks/
+│   │   ├── http/                # fetcher · extractor · sitemap · resolver
+│   │   └── webhooks/            # dispatcher (fila, assinatura, backoff) · poster (POST com timeout)
 │   └── interface/
-│       ├── web/ (rotas HTML) · api/ (SSE + export) · templates/ · static/
+│       ├── web/ (rotas HTML) · templates/ · static/
+│       ├── api/                 # routes.py (SSE + export) · v1.py (API REST) · schemas.py
+│       │                        # · security.py (API_KEY) · ratelimit.py · errors.py
 │       ├── runner.py · deps.py  # AnalysisRunner (monta o caso de uso) · injeção nas rotas
+│       ├── url_check.py         # política de URL compartilhada pelo formulário e pela API
+│       ├── secret_reveal.py     # segredo de webhook exibido uma única vez
 │       └── deadline.py          # prazo duro das sondas (/healthz em 2s com banco travado)
 └── tests/
     ├── unit/                    # domínio + casos de uso (sem rede, sem banco)
@@ -163,10 +169,11 @@ geo-analyzer/
 
 | Processo | Comando | Responsabilidade |
 |---|---|---|
-| **web** | `make dev` / `make run` (`uvicorn geo_analyzer.main:app`) | Serve HTML, SSE e export; só **enfileira** jobs (`pending`, e `selecting` ao receber a seleção de páginas) |
+| **web** | `make dev` / `make run` (`uvicorn geo_analyzer.main:app`) | Serve HTML, SSE, export e a API `/api/v1`; só **enfileira** jobs (`pending`, e `selecting` ao receber a seleção de páginas) |
 | **worker** | `make worker` (`python -m geo_analyzer.worker`) | Assume jobs da fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`), faz crawl + análise; heartbeat de worker e de job a cada 30s |
 | **lease reaper** | embutido no worker | Laço paralelo: na subida e a cada 60s devolve para a fila os jobs cujo worker parou de renovar o lease (Fase 11) |
 | **scheduler** | embutido no worker | Laço paralelo ao de heartbeat: a cada 5 min (e na subida) enfileira as reanálises agendadas vencidas (Fase 7); as rotinas de limpeza agendadas são a Fase 14 |
+| **webhooks** | embutido no worker | Laço paralelo: na subida e a cada 15s envia as entregas de webhook vencidas, com a escada de reenvio gravada no banco (Fase 13) |
 
 Para uso simples em `localhost`, `RUN_EMBEDDED_WORKER=true` (default) sobe o mesmo `Worker` como task asyncio dentro do processo web (uma única linha de comando). Em servidor, `false` separa os processos; sem heartbeat de worker nos últimos 60s a UI avisa. Encerramento gracioso nos dois modos: o worker para de assumir jobs, espera 5s e devolve para a fila o que não terminou (`Job.returned_to_queue`); o próximo worker retoma sem baixar de novo as páginas gravadas. Desde a Fase 11, enquanto processa, o worker renova o lease do job a cada 30s; parando de renovar, o lease vence em 5 min e outro worker devolve o job para a fila e o retoma — na subida ou na varredura de cada minuto.
 
@@ -355,7 +362,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-14):** Fases 0 a 11 concluídas (86/145 tasks); a Fase 14 está `em andamento` porque a Fase 5 adiantou 1 task dela; as demais `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-14):** Fases 0 a 13 concluídas (119/147 tasks); a Fase 14 está `em andamento` porque as Fases 5, 6 e 12 adiantaram 2 tasks dela; a Fase 15 `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
 **Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Na Fase 1 o job rodava em `BackgroundTasks`; desde a Fase 5 a rota só enfileira e o worker (embutido ou separado) processa
@@ -404,7 +411,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 ### Fase 7 — Histórico, Comparação e Agendamentos
 **Status:** `concluída` ✔ — histórico por domínio com delta por execução e sparkline SVG montada no servidor, comparação com a execução anterior (top 5 melhoras, top 5 regressões e tabela por URL), alerta 📉 de regressão gravado em `jobs.regression_note` e reanálise agendada (`daily`/`weekly`/`monthly`) disparada pelo laço do worker. Verificada de ponta a ponta no app real, com site local em duas versões e o agendamento vencido recuperado na subida
 **Nota de agendador:** o laço roda **no worker**, junto com o de heartbeat, e verifica os agendamentos na subida antes do primeiro intervalo de 5 minutos — é essa verificação que recupera o horário perdido enquanto o app esteve desligado (CA-007.4). O agendamento não analisa nada por conta própria: enfileira um job `pending` com `auto_select=true`, idêntico ao que `POST /analyze` cria, e a Fase 6 e a resiliência da Fase 3 passam a valer sem uma linha a mais. Quem garante a execução **única** é o `claim_due`, que avança o `next_run_at` no mesmo commit do `FOR UPDATE SKIP LOCKED` — contado do instante do disparo, nunca do horário vencido
-**Nota de regressão:** o alerta é **gravado** ao fim do job, no mesmo `save` que o conclui, e não recalculado quando o dashboard é desenhado. Dois motivos: o job anterior pode ser excluído depois, e o aviso tem de continuar contando o que foi observado quando a comparação era possível; e é o registro que a Fase 13 vai usar para o webhook `regression.detected`, sem refazer a conta. Nenhuma falha da detecção reprova o job — vale a mesma regra do resumo de IA da Fase 4
+**Nota de regressão:** o alerta é **gravado** ao fim do job, no mesmo `save` que o conclui, e não recalculado quando o dashboard é desenhado. Dois motivos: o job anterior pode ser excluído depois, e o aviso tem de continuar contando o que foi observado quando a comparação era possível; e é o registro que a Fase 13 usa para o webhook `regression.detected`, sem refazer a conta. Nenhuma falha da detecção reprova o job — vale a mesma regra do resumo de IA da Fase 4
 **Nota de comparação:** entre duas execuções o site publica, remove e o usuário muda a seleção de páginas (CA-006.3), então cada URL recebe uma classificação explícita — `changed`, `new`, `removed` e `unmeasured`. A última existe para que uma página que caiu em timeout não entre no "top 5 regressões" com a queda inteira do score: erro de rede não é queda de qualidade. **Quem é a execução anterior** sai de uma consulta dirigida ao banco (`JobRepository.previous_completed`), não de um recorte da página de histórico: as N mais recentes filtradas em memória acham o vizinho do job mais novo e perdem o de qualquer job fora das N
 **Nota de comparabilidade:** três telas da fase respondem sobre a mesma série, e elas têm de concordar. Duas regras garantem isso: **só job `completed` pontua** (um job interrompido deixa gravada a média de meio site, e usá-la fazia o histórico dizer `+18.0` onde a comparação dizia `-2.0` para a mesma execução) e **score de perfis de peso diferentes não se compara** — a amplitude medida entre os perfis é de 6,57 pontos, acima do `REGRESSION_THRESHOLD` default, então trocar o perfil bastava para levantar um 📉 sem o site ter mudado nada. A detecção suprime o alerta entre perfis, a comparação e o histórico avisam, e o "Analisar agora" do histórico repete o perfil da última execução pontuada
 **Nota de schema:** `0005_history_schedules` leva o número reservado e, desta vez, coincide com a posição na cadeia (o head da vez era a `0004_discovered_pages`). `scheduled_analyses.last_run_at` vai além da lista da CA-007.4: a tela precisa mostrar a última execução de cada agendamento, e isso não se deduz de `jobs`, onde as análises manuais do mesmo site ficam lado a lado com as agendadas. `jobs.regression_note` usa `JSONB(none_as_null=True)` pelo mesmo motivo de `jobs.pages_list`
@@ -473,17 +480,28 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Nota de ação não registrada:** o cancelamento **não** gera linha no log de atividades. A CA-010.4 enumera as ações registradas e cancelamento não está entre elas; acrescentar uma sétima ação mudaria o contrato da SPEC-010 por conta própria. O que ele deixa gravado é `cancelled_at`, no próprio job
 **Nota de corrida de chave:** `remember` é `INSERT ... ON CONFLICT DO NOTHING` e devolve o job **que vale**; a rota descarta o job que perdeu a corrida. Com `DO UPDATE`, dez requisições simultâneas com a mesma chave criariam dez jobs e a tabela guardaria só o último — o oposto da CA-014.2. Chave acima de 255 caracteres é 400, não truncamento: cortar faria duas chaves diferentes com o mesmo prefixo virarem a mesma, e a segunda requisição receberia o job da primeira
 **Nota de schema:** a `0011` não existe. Ela estava reservada para `jobs.cancelled_at`, coluna que nasceu na `0001_initial` junto com o status `cancelled`; uma revisão vazia só para ocupar o número não mudaria banco nenhum e esconderia isso de quem lê a cadeia, que vai da `0010_domain_locks` direto para a `0012_idempotency` — mesmo tratamento dado a `jobs.attempts` na `0009`
-**Nota de CA parcial:** a CA-014.2 descreve `POST /api/v1/jobs`, rota da SPEC-015 (Fase 13), e a própria SPEC-014 declara essa dependência. Esta fase entregou a tabela, o repositório, a janela de 24h e o cabeçalho `Idempotency-Replayed: true`, verificados pelo `POST /analyze`; falta só o par de códigos `202`/`200`, que não existe em uma rota de formulário — ela responde `303` nos dois casos. A T-015.3 acopla o mesmo repositório à rota nova e fecha a CA
+**Nota de CA parcial, fechada na Fase 13:** a CA-014.2 descreve `POST /api/v1/jobs`, rota da SPEC-015, e a própria SPEC-014 declara essa dependência. Esta fase entregou a tabela, o repositório, a janela de 24h e o cabeçalho `Idempotency-Replayed: true`, verificados pelo `POST /analyze`; faltava só o par de códigos `202`/`200`, que não existe em uma rota de formulário — ela responde `303` nos dois casos. A T-015.3 acoplou o mesmo repositório à rota da API e fechou a CA
 **Objetivo:** limite de crawls simultâneos por domínio, cancelamento manual de jobs e deduplicação/idempotência.
 **Specs:** [SPEC-012](specs.md#spec-012--controle-de-concorrência-por-domínio) · [SPEC-013](specs.md#spec-013--cancelamento-manual-de-jobs) · [SPEC-014](specs.md#spec-014--deduplicação-e-idempotência)
 
 ### Fase 13 — API Local e Webhooks
-**Status:** `não iniciada`
+**Status:** `concluída` ✔ — API REST `/api/v1` com chave única opcional, rate limit por IP, OpenAPI em `/api/docs` e formato único de erro; webhooks assinados com HMAC-SHA256, reenvio persistido com backoff e histórico de entregas. Verificada com PostgreSQL real: a mesma `Idempotency-Key` devolve `202` e depois `200` com `Idempotency-Replayed: true`, `limit=500` é truncado para 100, job em andamento devolve `409` no resultado, a assinatura confere recalculando o HMAC do corpo bruto, e a entrega marcada para daqui a 30 minutos sobrevive a um restart do worker
+**Nota de borda compartilhada:** a validação de URL da CA-001.2 virou `interface/url_check.validate_crawl_url`, chamada pelo formulário **e** pela API. Uma cópia por borda seria a forma mais provável de a API nascer com uma checagem de SSRF mais fraca que a da tela — e é a API que um script aponta para onde quiser
+**Nota de erro só na API:** os handlers de `ApiError`, `HTTPException` e `RequestValidationError` são registrados no app inteiro, mas conferem o caminho antes de agir: só `/api/v1` vira JSON. Registrar um app separado (sub-app montado) daria o mesmo isolamento ao custo de duplicar `app.state`, dependências e lifespan. Erro de validação sai como `400`, e não como o `422` do FastAPI, porque `400` é o único código que a CA-015.7 lista para input inválido
+**Nota de deduplicação não herdada:** a janela de 5 minutos da CA-014.1 vale no formulário e **não** na API. Ela existe para o duplo clique; um script que pede duas análises do mesmo site de propósito deve receber duas, e quem quer a garantia em um retry automático manda a `Idempotency-Key` — que é exatamente o mecanismo para isso
+**Nota de host, não prefixo:** o filtro `site=exemplo.com` compara o host extraído da URL do job (`split_part` no SQL), porque `LIKE 'https://exemplo.com%'` casaria também `exemplo.com.br`. O mesmo filtro aceita a URL inteira, de onde só o host é aproveitado: exigir um dos dois formatos seria uma pegadinha para quem monta a chamada a partir da URL que já tem na mão
+**Nota de janela deslizante:** o rate limit guarda os instantes das requisições, não um contador com reset por minuto de relógio — o contador deixaria passar o dobro do limite na virada. O balde é `request.client.host` e nunca `X-Forwarded-For` lido na rota: o header é escolhido pelo cliente, e lê-lo deixaria qualquer um trocar de balde. Em memória significa **por processo**, o que é aceitável em instalação local e está declarado na spec para não ser descoberto depois
+**Nota de fila em vez de task solta:** o fim do job só grava uma entrega pendente por assinante e volta; quem envia é um laço próprio do worker, varrendo a cada 15s. Criar a task de envio no fim do job também não bloquearia a análise, mas um worker que caísse entre o fim do job e o envio perderia o evento sem deixar rastro. Com a entrega gravada antes, ela é reencontrada na subida seguinte — e é o mesmo registro que dá os reenvios da CA-016.4 de graça
+**Nota de assinatura sobre os bytes:** `serialize` produz o JSON uma vez (`sort_keys`, separadores fixos) e tanto o HMAC quanto o POST usam aquele resultado; o reenvio repete o payload gravado, byte a byte. Serializar duas vezes — uma para assinar, outra para enviar — seria o jeito mais fácil de publicar uma assinatura que não confere, e o receptor não teria como saber de quem é a culpa
+**Nota de dois estados de "não envia":** `active` é escolha do usuário e `status` é saúde do endpoint, em colunas separadas. A tela diz qual dos dois está em jogo, porque "pausado" e "suspenso por falha" pedem ações diferentes; por isso `toggle` não tira de `failing` e a reativação tem rota própria. Entrega bem-sucedida zera a contagem mas não religa o endpoint: a CA pede reativação manual, e um `ping` que religasse sozinho apagaria um aviso que ninguém leu
+**Nota de leitura da CA-016.4:** as "até 3 tentativas" são as três reentregas depois do primeiro envio, e as "3 falhas consecutivas" são essas mesmas três. A escada tem três degraus (1min, 5min, 30min): lê-la como duas reentregas deixaria o degrau de 30 minutos sem uso, e lê-la como três envios no total nunca chegaria nele
+**Nota de segredo de uma vez só:** o segredo recém-criado passa por um depósito de leitura única em memória — o `POST` deposita, a tela seguinte consome, a segunda carga não encontra nada. Pela query string ele reapareceria a cada recarga e ficaria no histórico do navegador; renderizado direto na resposta do `POST`, um F5 cadastraria outro webhook. Perder o segredo em um restart entre as duas requisições é o comportamento seguro
+**Nota de SSRF que não se aplica:** a URL do webhook passa pela normalização de esquema e host, mas não pela checagem de endereço privado. O destino é um script do próprio usuário, e `127.0.0.1:9000` é o caso comum; a proteção de SSRF existe para URLs que o crawler visita por conta de um sitemap, que é outra coisa
 **Objetivo:** API REST `/api/v1` para automação local (CI/CD, scripts, CMS) e webhooks de notificação assinados com HMAC.
 **Specs:** [SPEC-015](specs.md#spec-015--api-rest-local) · [SPEC-016](specs.md#spec-016--webhooks-de-notificação)
 
 ### Fase 14 — Observabilidade e Manutenção
-**Status:** `em andamento` — `cleanup_llm_cache` (CA-021.1) e o `make cleanup` manual saíram na Fase 5; as demais rotinas dependem de tabelas das Fases 6, 12 e 13
+**Status:** `em andamento` — `cleanup_llm_cache` (CA-021.1) e o `make cleanup` manual saíram na Fase 5; as demais rotinas limpam tabelas das Fases 6, 12 e 13, que já existem (`job_discovered_urls`, `idempotency_keys`, `webhook_deliveries`)
 **Objetivo:** logs estruturados, métricas Prometheus, tracing OTLP opcional, painel de saúde local e rotinas de limpeza.
 **Specs:** [SPEC-017](specs.md#spec-017--logs-estruturados) a [SPEC-021](specs.md#spec-021--rotinas-de-limpeza-automática)
 

@@ -7,6 +7,7 @@ teste verifique a orquestracao e nao so o resultado final.
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -16,13 +17,27 @@ from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity
 from geo_analyzer.domain.entities.annotation import PageNote, RecommendationStatus, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
-from geo_analyzer.domain.entities.job import JOB_LEASE_SECS, AnalyzedSite, Job, JobStatus
+from geo_analyzer.domain.entities.job import (
+    JOB_LEASE_SECS,
+    AnalyzedSite,
+    Job,
+    JobPage,
+    JobStatus,
+)
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
+from geo_analyzer.domain.entities.webhook import (
+    Webhook,
+    WebhookDelivery,
+    WebhookEvent,
+    WebhookStatus,
+)
 from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
 from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
+from geo_analyzer.domain.ports.webhooks import PostOutcome
+from geo_analyzer.infrastructure.db.repositories import host_filter
 
 _HELD_BY_WORKER = frozenset({JobStatus.DISCOVERING, JobStatus.CRAWLING, JobStatus.ANALYZING})
 """Status em que um worker detem o job, como em `HELD_BY_WORKER` do SQL."""
@@ -106,6 +121,24 @@ class InMemoryJobRepository:
             if job.url == site_url and (status is None or job.status is status)
         )
         return found[offset : offset + limit]
+
+    async def search(
+        self,
+        *,
+        site: str | None = None,
+        status: JobStatus | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> JobPage:
+        """Mesma semantica do SQL: filtro por host da URL, total do filtro inteiro."""
+        alvo = host_filter(site) if site else None
+        found = _newest_first(
+            job
+            for job in self.jobs.values()
+            if (alvo is None or host_filter(job.url) == alvo)
+            and (status is None or job.status is status)
+        )
+        return JobPage(total=len(found), items=tuple(found[offset : offset + limit]))
 
     async def list_analyzed_sites(self, *, limit: int = 50) -> Sequence[AnalyzedSite]:
         """Um registro por URL concluida, mais recente primeiro, como o SQL."""
@@ -774,3 +807,144 @@ def dataclasses_replace(note: PageNote) -> PageNote:
     from dataclasses import replace
 
     return replace(note, created_at=datetime.now(UTC))
+
+
+class InMemoryWebhookRepository:
+    """`WebhookRepository` em dicionario (SPEC-016).
+
+    `claim_due` segue a regra do SQL: assumir uma entrega **tira** o horario de
+    reenvio dela, de modo que duas varreduras seguidas nao enviem a mesma linha
+    duas vezes. Um dublê que so lesse a lista esconderia exatamente o bug que o
+    `FOR UPDATE SKIP LOCKED` existe para evitar.
+    """
+
+    def __init__(self) -> None:
+        self.webhooks: dict[str, Webhook] = {}
+        self.deliveries: dict[str, WebhookDelivery] = {}
+        self.saves = 0
+
+    async def add(self, webhook: Webhook) -> Webhook:
+        self.webhooks[webhook.id] = webhook
+        return webhook
+
+    async def get(self, webhook_id: str) -> Webhook | None:
+        return self.webhooks.get(webhook_id)
+
+    async def save(self, webhook: Webhook) -> Webhook:
+        self.webhooks[webhook.id] = webhook
+        self.saves += 1
+        return webhook
+
+    async def list_all(self) -> Sequence[Webhook]:
+        return sorted(
+            self.webhooks.values(),
+            key=lambda item: (
+                item.created_at.timestamp() if item.created_at else float("-inf"),
+                item.id,
+            ),
+            reverse=True,
+        )
+
+    async def delete(self, webhook_id: str) -> bool:
+        if self.webhooks.pop(webhook_id, None) is None:
+            return False
+        # CASCADE do schema, reproduzido aqui.
+        for delivery_id in [
+            key for key, item in self.deliveries.items() if item.webhook_id == webhook_id
+        ]:
+            del self.deliveries[delivery_id]
+        return True
+
+    async def for_event(self, event: WebhookEvent) -> Sequence[Webhook]:
+        return [
+            webhook
+            for webhook in await self.list_all()
+            if webhook.receives_events and webhook.subscribes(event)
+        ][::-1]
+
+    async def enqueue(self, delivery: WebhookDelivery) -> WebhookDelivery:
+        self.deliveries[delivery.id] = delivery
+        return delivery
+
+    async def claim_due(self, *, limit: int = 50) -> Sequence[WebhookDelivery]:
+        agora = datetime.now(UTC)
+        devidas = sorted(
+            (
+                item
+                for item in self.deliveries.values()
+                if item.next_retry_at is not None and item.next_retry_at <= agora
+            ),
+            key=lambda item: item.next_retry_at or agora,
+        )[:limit]
+        assumidas: list[WebhookDelivery] = []
+        for delivery in devidas:
+            claimed = dataclasses.replace(delivery, next_retry_at=None)
+            self.deliveries[delivery.id] = claimed
+            assumidas.append(claimed)
+        return assumidas
+
+    async def record_attempt(self, delivery: WebhookDelivery) -> WebhookDelivery:
+        self.deliveries[delivery.id] = delivery
+        return delivery
+
+    async def list_deliveries(
+        self, webhook_id: str, *, limit: int = 20
+    ) -> Sequence[WebhookDelivery]:
+        found = [item for item in self.deliveries.values() if item.webhook_id == webhook_id]
+        found.sort(
+            key=lambda item: (
+                item.created_at.timestamp() if item.created_at else float("-inf"),
+                item.id,
+            ),
+            reverse=True,
+        )
+        return found[:limit]
+
+    def due_now(self) -> list[WebhookDelivery]:
+        """Atalho dos testes: as entregas que ainda tem reenvio marcado."""
+        return [item for item in self.deliveries.values() if item.pending]
+
+
+class StubPoster:
+    """`WebhookPoster` com respostas combinadas pelo teste.
+
+    `outcomes` e consumida em ordem; esgotada, repete a ultima. E o que permite
+    escrever "falha, falha, falha, sucesso" sem nenhum mock de httpx.
+    """
+
+    def __init__(self, *outcomes: PostOutcome) -> None:
+        self.outcomes = list(outcomes) or [PostOutcome(status_code=200, response_ms=12)]
+        self.calls: list[tuple[str, bytes, str]] = []
+
+    async def post(self, url: str, *, body: bytes, signature: str) -> PostOutcome:
+        self.calls.append((url, body, signature))
+        if len(self.outcomes) > 1:
+            return self.outcomes.pop(0)
+        return self.outcomes[0]
+
+    @property
+    def bodies(self) -> list[bytes]:
+        return [body for _, body, _ in self.calls]
+
+
+def webhook_fixture(
+    *,
+    webhook_id: str = "w1",
+    url: str = "https://receptor.exemplo.com/geo",
+    events: Sequence[WebhookEvent] = (WebhookEvent.JOB_COMPLETED,),
+    secret: str = "segredo-de-teste",
+    active: bool = True,
+    status: WebhookStatus = WebhookStatus.ACTIVE,
+    failure_count: int = 0,
+) -> Webhook:
+    """Webhook pronto para os testes, com segredo conhecido e previsivel."""
+    return Webhook(
+        id=webhook_id,
+        url=url,
+        events=tuple(events),
+        secret=secret,
+        active=active,
+        status=status,
+        failure_count=failure_count,
+        created_at=datetime.now(UTC),
+    )

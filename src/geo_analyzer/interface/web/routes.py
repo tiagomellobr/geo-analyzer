@@ -14,7 +14,6 @@ import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -50,6 +49,7 @@ from geo_analyzer.application.use_cases.generate_rewrite import (
 )
 from geo_analyzer.application.use_cases.schedules import CreateScheduleUseCase
 from geo_analyzer.application.use_cases.select_pages import SelectPagesUseCase
+from geo_analyzer.domain import url_policy
 from geo_analyzer.domain.criteria.catalog import (
     PAPER_DELTA_SUM,
     antipattern_names,
@@ -63,12 +63,24 @@ from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.schedule import Frequency, parse_frequency
+from geo_analyzer.domain.entities.webhook import (
+    DELIVERY_HISTORY,
+    EVENT_LABELS,
+    MAX_ATTEMPTS,
+    SUBSCRIBABLE_EVENTS,
+    Webhook,
+    WebhookEvent,
+    new_secret,
+    parse_event,
+)
 from geo_analyzer.domain.errors import (
     CompetitorAlreadyExists,
     CompetitorIsReference,
     EmptySelection,
+    NoWebhookEvents,
     ScheduleAlreadyExists,
     UnknownFrequency,
+    UnknownWebhookEvent,
     UrlPolicyError,
 )
 from geo_analyzer.domain.rank_advice import parse_rank, rank_options
@@ -91,9 +103,13 @@ from geo_analyzer.interface.deps import (
     RewriteRepositoryDep,
     ScheduleRepositoryDep,
     SettingsDep,
+    WebhookDispatcherDep,
+    WebhookRepositoryDep,
     WorkerHeartbeatsDep,
 )
+from geo_analyzer.interface.secret_reveal import OneShotSecrets
 from geo_analyzer.interface.templating import build_templates
+from geo_analyzer.interface.url_check import validate_crawl_url
 
 WORKER_PROBE_TIMEOUT_SECS = 2.0
 
@@ -220,6 +236,12 @@ requisicao receberia de volta o job da primeira."""
 LONG_IDEMPOTENCY_KEY_ERROR = (
     f"O cabeçalho {IDEMPOTENCY_HEADER} passou de {IDEMPOTENCY_KEY_MAX_CHARS} caracteres."
 )
+
+EMPTY_EVENTS_ERROR = "Marque pelo menos um evento: um webhook sem evento nunca seria chamado."
+DISPATCHER_OFFLINE_ERROR = (
+    "O envio de webhooks não está montado neste processo; suba o app com o lifespan."
+)
+"""Só acontece sem o lifespan (teste): em produção o dispatcher nasce com o app."""
 
 BENCHMARK_POLL_SECS = 5
 """Intervalo com que a tela do benchmark se atualiza enquanto ha job em andamento
@@ -1327,19 +1349,13 @@ def _back_to_page(
 async def _validate(raw: str, *, resolver: HostResolverDep, settings: SettingsDep) -> str:
     """Normaliza, resolve o host e aplica a politica de URL do dominio.
 
-    Levanta `UrlPolicyError` — a rota traduz em 400 com a mensagem do dominio.
+    Levanta `UrlPolicyError` — a rota traduz em 400 com a mensagem do dominio. A
+    regra mora em `interface.url_check`, compartilhada com a API local
+    (CA-015.2): as duas bordas tem de recusar exatamente as mesmas URLs.
     """
-    from geo_analyzer.domain import url_policy
-
-    normalized = url_policy.normalize_url(raw)
-    host = urlsplit(normalized).hostname or ""
-    resolved = await resolver.resolve(host) if host else ()
-    url_policy.validate_url(
-        normalized,
-        resolved_ips=resolved,
-        allow_private_hosts=settings.ALLOW_PRIVATE_HOSTS,
+    return await validate_crawl_url(
+        raw, resolver=resolver, allow_private_hosts=settings.ALLOW_PRIVATE_HOSTS
     )
-    return normalized
 
 
 async def _benchmark_context(
@@ -1528,3 +1544,193 @@ async def _require_job(jobs: JobRepositoryDep, job_id: str) -> Job:
     if job is None:
         raise HTTPException(status_code=404, detail="job nao encontrado")
     return job
+
+
+# ------------------------------------------------------- SPEC-016: webhooks
+
+
+@router.get("/settings/webhooks")
+async def webhooks_page(
+    request: Request,
+    webhooks: WebhookRepositoryDep,
+    settings: SettingsDep,
+) -> HTMLResponse:
+    """CA-016.1: lista os webhooks e o formulario de cadastro.
+
+    O segredo recem-criado aparece aqui, **uma vez**: ele vem do deposito de
+    leitura unica (`OneShotSecrets`), consumido nesta carga. Recarregar a pagina
+    nao o reexibe, que e o que a CA pede.
+    """
+    return await _webhooks_html(request, webhooks, settings)
+
+
+@router.post("/settings/webhooks", response_model=None)
+async def create_webhook(
+    request: Request,
+    webhooks: WebhookRepositoryDep,
+    settings: SettingsDep,
+    url: Annotated[str, Form()],
+    events: Annotated[list[str], Form()] = [],  # noqa: B006 - FastAPI le a lista do form
+) -> HTMLResponse | RedirectResponse:
+    """CA-016.1: cadastra o endpoint e gera o segredo de 32 bytes hex.
+
+    A URL passa pela normalizacao de `url_policy` (esquema e host), mas **nao**
+    pela checagem de SSRF: um receptor em `127.0.0.1` e o caso comum de uma
+    automacao local, e e o proprio usuario que digita o endereco do proprio
+    script. A protecao de SSRF existe para URLs que o crawler visita por conta
+    de um sitemap, que e outra coisa.
+    """
+    try:
+        destino = url_policy.normalize_url(url)
+        escolhidos = _parse_events(events)
+    except (UrlPolicyError, UnknownWebhookEvent, NoWebhookEvents) as exc:
+        return await _webhooks_html(
+            request, webhooks, settings, error=str(exc), url=url, events=events
+        )
+
+    secret = new_secret()
+    webhook = await webhooks.add(
+        Webhook(
+            id=str(uuid.uuid4()),
+            url=destino,
+            events=escolhidos,
+            secret=secret,
+            created_at=datetime.now(UTC),
+        )
+    )
+    _reveal(request).deposit(webhook.id, secret)
+    return RedirectResponse("/settings/webhooks", status_code=303)
+
+
+@router.post("/settings/webhooks/{webhook_id}/toggle")
+async def toggle_webhook(webhook_id: str, webhooks: WebhookRepositoryDep) -> RedirectResponse:
+    """CA-016.5: alterna `active`. Webhook inativo nao recebe eventos."""
+    webhook = await _require_webhook(webhooks, webhook_id)
+    await webhooks.save(webhook.toggled())
+    return RedirectResponse("/settings/webhooks", status_code=303)
+
+
+@router.post("/settings/webhooks/{webhook_id}/reactivate")
+async def reactivate_webhook(webhook_id: str, webhooks: WebhookRepositoryDep) -> RedirectResponse:
+    """CA-016.4: tira o webhook de `failing` e volta a enviar.
+
+    Acao separada do `toggle` de proposito: reativar afirma que o problema do
+    outro lado foi resolvido, e misturar as duas faria "retomar" apagar um aviso
+    que ninguem leu.
+    """
+    webhook = await _require_webhook(webhooks, webhook_id)
+    await webhooks.save(webhook.reactivated())
+    return RedirectResponse(f"/settings/webhooks/{webhook_id}/deliveries", status_code=303)
+
+
+@router.post("/settings/webhooks/{webhook_id}/test", response_model=None)
+async def test_webhook(
+    request: Request,
+    webhook_id: str,
+    webhooks: WebhookRepositoryDep,
+    dispatcher: WebhookDispatcherDep,
+    settings: SettingsDep,
+) -> HTMLResponse | RedirectResponse:
+    """CA-016.5: envia um `ping` sintetico e mostra o resultado.
+
+    Entrega sincrona, diferente dos eventos de job: quem clicou esta olhando a
+    tela e quer saber **agora** se a configuracao esta certa. O `ping` vai
+    mesmo para um webhook inativo ou suspenso — e assim que se confere se o
+    outro lado voltou antes de reativar.
+    """
+    webhook = await _require_webhook(webhooks, webhook_id)
+    if dispatcher is None:
+        return await _webhooks_html(request, webhooks, settings, error=DISPATCHER_OFFLINE_ERROR)
+    await dispatcher.send_now(webhook, WebhookEvent.PING, _ping_payload(webhook))
+    return RedirectResponse(f"/settings/webhooks/{webhook_id}/deliveries", status_code=303)
+
+
+@router.post("/settings/webhooks/{webhook_id}/delete")
+async def delete_webhook(webhook_id: str, webhooks: WebhookRepositoryDep) -> RedirectResponse:
+    """Remove o webhook; as entregas dele caem por CASCADE."""
+    if not await webhooks.delete(webhook_id):
+        raise HTTPException(status_code=404, detail="webhook nao encontrado")
+    return RedirectResponse("/settings/webhooks", status_code=303)
+
+
+@router.get("/settings/webhooks/{webhook_id}/deliveries")
+async def webhook_deliveries(
+    request: Request, webhook_id: str, webhooks: WebhookRepositoryDep
+) -> HTMLResponse:
+    """CA-016.6: as ultimas 20 tentativas, da mais recente para a mais antiga."""
+    webhook = await _require_webhook(webhooks, webhook_id)
+    return templates.TemplateResponse(
+        request,
+        "webhook_deliveries.html",
+        {
+            "webhook": webhook,
+            "deliveries": await webhooks.list_deliveries(webhook_id, limit=DELIVERY_HISTORY),
+            "event_labels": EVENT_LABELS,
+            "max_attempts": MAX_ATTEMPTS,
+        },
+    )
+
+
+async def _webhooks_html(
+    request: Request,
+    webhooks: WebhookRepositoryDep,
+    settings: SettingsDep,
+    *,
+    error: str | None = None,
+    url: str | None = None,
+    events: list[str] | None = None,
+) -> HTMLResponse:
+    """A tela de webhooks, com ou sem erro de formulario.
+
+    Os segredos recem-criados sao consumidos aqui, na montagem: so quem carrega
+    a tela logo depois do `POST` os ve, e uma unica vez (CA-016.1).
+    """
+    status_code = 400 if error else 200
+    return templates.TemplateResponse(
+        request,
+        "webhooks.html",
+        {
+            "webhooks": await webhooks.list_all(),
+            "subscribable": [(item.value, EVENT_LABELS[item]) for item in SUBSCRIBABLE_EVENTS],
+            "new_secrets": _reveal(request).take_all(),
+            "embedded_worker": settings.RUN_EMBEDDED_WORKER,
+            "error": error,
+            "url": url,
+            "checked_events": events or [item.value for item in SUBSCRIBABLE_EVENTS],
+        },
+        status_code=status_code,
+    )
+
+
+def _parse_events(raw: list[str]) -> tuple[WebhookEvent, ...]:
+    """Converte os checkboxes; levanta se vier lixo ou se vier vazio (CA-016.1)."""
+    escolhidos = tuple(parse_event(value) for value in raw if value.strip())
+    if not escolhidos:
+        raise NoWebhookEvents(EMPTY_EVENTS_ERROR)
+    return escolhidos
+
+
+def _ping_payload(webhook: Webhook) -> dict[str, object]:
+    """Corpo do evento de teste (CA-016.5).
+
+    Mesma forma dos eventos de job — `event` e `timestamp` nos mesmos lugares —
+    para que o receptor possa validar a assinatura e o parsing com ele, que e
+    justamente o motivo de existir um teste.
+    """
+    return {
+        "event": WebhookEvent.PING.value,
+        "webhook_id": webhook.id,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
+
+
+def _reveal(request: Request) -> OneShotSecrets:
+    reveal: OneShotSecrets = request.app.state.webhook_secret_reveal
+    return reveal
+
+
+async def _require_webhook(webhooks: WebhookRepositoryDep, webhook_id: str) -> Webhook:
+    webhook = await webhooks.get(webhook_id)
+    if webhook is None:
+        raise HTTPException(status_code=404, detail="webhook nao encontrado")
+    return webhook

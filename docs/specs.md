@@ -945,12 +945,14 @@ Jobs simultâneos no mesmo domínio podem sobrecarregar o site alvo e gerar rate
 
 ### SPEC-014 — Deduplicação e Idempotência
 
-**Status:** done (CA-014.2 parcial: ver nota)
+**Status:** done
 **Fase:** 12 — Controle de Crawling e Cancelamento
 
 > **Histórico:** a CA-014.3 saiu em partes antes desta fase — o worker já pulava página existente (`PageRepository.exists`, Fase 1) e já não duplicava URLs descobertas nem ignoradas (`ON CONFLICT DO NOTHING`, Fases 3 e 6). A Fase 12 fechou a CA com a unicidade de `(job_id, url)` no schema, e acrescentou a deduplicação por tempo e o armazenamento de `Idempotency-Key`.
 
-> **Nota de dependência (CA-014.2):** a CA descreve `POST /api/v1/jobs`, rota da **SPEC-015** (Fase 13) — a própria lista de dependências desta spec aponta para lá. O que a Fase 12 entregou: a tabela `idempotency_keys`, o repositório, a janela de 24h, a liberação da chave que aponta para job excluído e o cabeçalho `Idempotency-Replayed: true` na repetição, verificados por `POST /analyze` (dez envios da mesma chave criam um job só). Falta apenas o que não existe sem a rota da Fase 13: o par de códigos `202` (criação) e `200` (replay) — em `/analyze`, rota de formulário, os dois casos são `303` para a tela de progresso. A T-015.3 acopla o mesmo repositório à rota nova e fecha a CA.
+> **Nota de dependência (CA-014.2), resolvida na Fase 13:** a CA descreve `POST /api/v1/jobs`, rota da **SPEC-015**. A Fase 12 entregou a tabela `idempotency_keys`, o repositório, a janela de 24h, a liberação da chave que aponta para job excluído e o cabeçalho `Idempotency-Replayed: true`, verificados por `POST /analyze` (dez envios da mesma chave criam um job só); faltava só o par de códigos `202`/`200`, que uma rota de formulário não tem como dar — ela responde `303` nos dois casos. A **T-015.3** acoplou o mesmo repositório à rota da API e fechou a CA: `202 Accepted` na criação, `200 OK` com `Idempotency-Replayed: true` na repetição.
+
+> **Nota de escopo (CA-014.1 e a API):** a deduplicação por janela de 5 minutos vale no `POST /analyze` e **não** no `POST /api/v1/jobs`. Ela existe para a segunda submissão do mesmo formulário (duplo clique, F5, voltar e reenviar); um script que pede duas análises do mesmo site de propósito deve receber duas, e quem quer a garantia em um retry automático manda a `Idempotency-Key`.
 
 #### Critérios de Aceitação
 
@@ -984,7 +986,7 @@ Jobs simultâneos no mesmo domínio podem sobrecarregar o site alvo e gerar rate
 
 ### SPEC-015 — API REST Local
 
-**Status:** ready
+**Status:** done
 **Fase:** 13 — API Local e Webhooks
 
 #### Contexto
@@ -1008,6 +1010,8 @@ Automação local: disparar análises em um pipeline de CI/CD, em um script de p
 - `auto_select=false` deixa o job em `selecting`, para seleção pela UI
 - URL validada pela mesma lógica SSRF da SPEC-001
 
+> **Nota de implementação:** a validação não é uma segunda cópia da regra — as duas bordas chamam `interface/url_check.validate_crawl_url`. Uma cópia por borda seria a forma mais provável de a API nascer com uma checagem mais fraca que a da tela. A rota aceita `Idempotency-Key` (CA-014.2) e `weight_profile`; ausente, vale o `WEIGHT_PROFILE` do servidor. O job nasce `pending` e é o worker que o processa (CA-011.1): `auto_select=false` não deixa o job em `selecting` na criação, e sim quando o worker termina a descoberta.
+
 **CA-015.3 — Consultar job**
 - `GET /api/v1/jobs/{id}` → `200` com `{"job_id","url","status","total_pages","processed_pages","created_at","finished_at","warning_message","error_message"}`
 - ID inexistente → `404`
@@ -1019,6 +1023,8 @@ Automação local: disparar análises em um pipeline de CI/CD, em um script de p
 **CA-015.5 — Resultados do job**
 - `GET /api/v1/jobs/{id}/results` → `{"job":{...},"pages":[{"url","geo_score","word_count","llm_summary","criteria":{"cite_sources":{"score","passed","details"},...}}]}`
 - Job não concluído → `409 Conflict` com `{"error":"job_not_completed"}`
+
+> **Nota de implementação:** "não concluído" inclui `failed` e `cancelled`, e não só os status ativos — resultado parcial faria um pipeline decidir sobre metade das páginas sem ter como perceber; o motivo está em `GET /api/v1/jobs/{id}`. A resposta também carrega `score_type` e `score_disclaimer` (CA-001.5b), como o export JSON: quem lê o número por API tem o mesmo direito de saber o que ele mede.
 
 **CA-015.6 — Cancelar job**
 - `POST /api/v1/jobs/{id}/cancel` → `200` se cancelado, `400` se o job já é terminal
@@ -1036,10 +1042,14 @@ Automação local: disparar análises em um pipeline de CI/CD, em um script de p
 - Limite de `API_RATE_LIMIT` (default: 120) requisições por minuto, por IP de origem, em janela deslizante em memória
 - Excedido: `429` com header `Retry-After`
 
+> **Nota de implementação:** a janela guarda os instantes das requisições, e não um contador com reset por minuto de relógio — o contador deixaria passar o dobro do limite na virada. O balde é identificado por `request.client.host`, nunca por `X-Forwarded-For` lido na rota: o header é escolhido pelo cliente, e lê-lo deixaria qualquer um trocar de balde. Atrás de reverse proxy, quem reescreve `client` é o `proxy_headers=True` do uvicorn. Limite em memória significa **por processo**: com dois processos web o limite efetivo dobra, o que é aceitável em instalação local e está dito aqui para não ser descoberto depois. `API_RATE_LIMIT=0` desliga o limite em vez de barrar tudo, pela mesma razão de `MAX_PAGES_PER_JOB=0` concluir o job com aviso.
+
 #### Restrições Técnicas
 - Respostas `application/json`; modelos de entrada/saída em Pydantic (`interface/api/schemas.py`)
 - Paginação por offset (sem cursor na v1); `limit` máximo 100
 - Nenhuma tabela de tokens, escopos ou revogação
+
+> **Nota de implementação (erros):** os handlers de `ApiError`, `HTTPException`, `RequestValidationError` e `Exception` são registrados no app inteiro, mas só convertem respostas cujo caminho começa com `/api/v1` — fora dela a exceção inesperada é **relançada**, para que a tela mantenha a página de erro do FastAPI e o traceback chegue a quem desenvolve. O `500` sai no mesmo formato, com mensagem fixa: o texto da exceção pode conter caminho de arquivo, SQL ou configuração, e a API é a borda que um script expõe para fora; o detalhe fica no log — um `404` de `/jobs/<id>` continua sendo a página de erro do FastAPI, e não JSON. Erro de validação vira `400` e não o `422` do FastAPI, porque `400` é o único código que a CA-015.7 lista para input inválido. O filtro `site` compara o **host** extraído da URL do job (`split_part` no SQL), e não um prefixo: `LIKE 'https://exemplo.com%'` casaria também `exemplo.com.br`, que é outro site.
 
 #### Dependências
 - SPEC-001, SPEC-011
@@ -1048,7 +1058,7 @@ Automação local: disparar análises em um pipeline de CI/CD, em um script de p
 
 ### SPEC-016 — Webhooks de Notificação
 
-**Status:** ready
+**Status:** done
 **Fase:** 13 — API Local e Webhooks
 
 #### Contexto
@@ -1060,10 +1070,14 @@ Ferramentas externas (CI/CD, Slack via webhook de entrada, automações pessoais
 - `GET /settings/webhooks` lista os webhooks; `POST /settings/webhooks` cadastra URL + eventos (`job.completed`, `job.failed`, `regression.detected`)
 - Um `secret` aleatório de 32 bytes hex é gerado e exibido **uma única vez** na criação
 
+> **Nota de implementação:** a exibição única passa por um depósito de leitura única em memória (`interface/secret_reveal.OneShotSecrets`): o `POST` deposita, a tela seguinte consome, e a segunda carga não encontra mais nada. Pela query string o segredo reapareceria a cada recarga e ficaria no histórico do navegador; renderizar direto no `POST` faria um F5 cadastrar outro webhook. Se o processo reiniciar entre o `POST` e o `GET`, o segredo se perde — que é o comportamento seguro. A URL do webhook passa pela normalização de `url_policy` (esquema e host) mas **não** pela checagem de SSRF: o destino é um script do próprio usuário, e `127.0.0.1` é o caso comum. O `secret` fica em claro no banco porque o HMAC precisa recalculá-lo a cada entrega; um hash não serviria.
+
 **CA-016.2 — Disparo no evento correto**
 - Job concluído → `POST <webhook_url>` com body
   `{"event":"job.completed","job_id":"...","url":"...","geo_score_avg":72.4,"total_pages":31,"timestamp":"..."}`
 - O envio roda em task asyncio separada e **não** bloqueia o worker de análise
+
+> **Nota de implementação:** o fim do job só faz um INSERT — uma entrega pendente por assinante (`enqueue_event`) — e volta. Quem envia é o laço `_webhook_loop` do worker, uma task asyncio própria, varrendo a fila a cada 15s. Criar a task de envio no fim do job também não bloquearia, mas um worker que caísse entre o fim do job e o envio perderia o evento sem deixar rastro; com a entrega gravada antes, ela é reencontrada na subida seguinte. Job **cancelado** não gera evento: a CA-016.1 oferece `job.completed` e `job.failed`, e quem cancelou já sabe que cancelou. `geo_score_avg` vem `null` quando nenhuma página pôde ser analisada, pelo mesmo critério da CA-007.1 — job cujos downloads falharam não tem média zero, não tem média nenhuma. `regression.detected` acompanha o evento de status quando o job gravou o alerta da CA-007.3, lido do próprio job: nenhuma conta é refeita. Falha em notificar nunca reprova o job, como o resumo de IA da Fase 4.
 
 **CA-016.3 — Assinatura HMAC**
 - Body assinado com `HMAC-SHA256` usando o `secret` do webhook
@@ -1074,9 +1088,15 @@ Ferramentas externas (CI/CD, Slack via webhook de entrada, automações pessoais
 - Após 3 falhas consecutivas: `webhooks.status = 'failing'`, aviso na UI e envio suspenso até reativação manual
 - Cada tentativa registrada em `webhook_deliveries` com status code e tempo de resposta
 
+> **Nota de leitura (as duas vezes "3"):** as "até 3 tentativas" são as três **reentregas** que seguem o primeiro envio, e as "3 falhas consecutivas" são essas mesmas três. A escada tem exatamente três degraus: lê-la como duas reentregas deixaria o degrau de 30 minutos sem uso nenhum, e lê-la como três envios no total nunca chegaria nele. Na prática: envio, 1min, 5min, 30min; esgotado, `status='failing'`.
+
+> **Nota de implementação:** `next_retry_at` é a fila de reenvio — preenchida significa "há envio marcado", `NULL` significa que a entrega acabou (por sucesso ou esgotamento). `claim_due` a zera no mesmo commit que seleciona a linha, com `FOR UPDATE SKIP LOCKED`, de modo que o worker embutido e o separado nunca enviem a mesma entrega duas vezes — evento duplicado chegaria ao receptor como se fossem dois jobs. O reenvio repete o payload **gravado**, byte a byte, para que a assinatura continue conferindo. Entrega bem-sucedida zera `failure_count` mas **não** tira de `failing`: a CA pede reativação manual, e um `ping` que religasse o endpoint sozinho apagaria um aviso que ninguém leu. Redirecionamento não é seguido: um `301` entregaria o corpo assinado a um endereço que o usuário não cadastrou.
+
 **CA-016.5 — Ativar/desativar**
 - `POST /settings/webhooks/{id}/toggle` alterna `active`; webhook inativo não recebe eventos
 - `POST /settings/webhooks/{id}/test` envia um evento `ping` sintético para validar a configuração
+
+> **Nota de implementação:** `active` (escolha do usuário) e `status` (saúde do endpoint) são colunas distintas, e a UI diz qual dos dois está em jogo — "pausado" e "suspenso por falha" são problemas diferentes. Por isso `toggle` não tira de `failing`: a saída da suspensão é o `POST /settings/webhooks/{id}/reactivate`, que afirma que o problema do outro lado foi resolvido. O `ping` é entregue **na hora** (`send_now`), diferente dos eventos de job, porque quem clicou está olhando a tela; e vai mesmo para um webhook pausado ou suspenso, que é como se confere se o outro lado voltou antes de reativar. `ping` não é assinável no cadastro, só no botão.
 
 **CA-016.6 — Listagem de entregas**
 - `GET /settings/webhooks/{id}/deliveries` exibe as últimas 20 tentativas com timestamp, evento, status code e tempo de resposta
@@ -1085,6 +1105,8 @@ Ferramentas externas (CI/CD, Slack via webhook de entrada, automações pessoais
 - Migração `0013_webhooks` — tabelas `webhooks` e `webhook_deliveries`
 - Retenção de deliveries: 30 dias (limpeza na SPEC-021)
 - O dispatcher roda no processo worker; jobs pendentes de retry são persistidos (sobrevivem a restart)
+
+> **Nota de implementação:** o dispatcher também é montado no processo web, mas só para o botão "testar" (`send_now`); a entrega dos eventos de job acontece no laço do worker. A assinatura é calculada sobre os mesmos bytes que vão no corpo — `serialize` produz o JSON uma vez (`sort_keys`, separadores fixos) e tanto o HMAC quanto o POST usam esse resultado; serializar duas vezes seria o jeito mais fácil de publicar uma assinatura que não confere. Com `RUN_EMBEDDED_WORKER=false` as entregas só saem enquanto um `make worker` estiver no ar, e a tela avisa.
 
 #### Dependências
 - SPEC-011

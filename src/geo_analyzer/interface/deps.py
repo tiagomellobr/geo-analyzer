@@ -7,10 +7,12 @@ por um duble em memoria, sem banco.
 
 from __future__ import annotations
 
-from typing import Annotated, Protocol
+from collections.abc import Mapping
+from typing import Annotated, Any, Protocol
 
 from fastapi import Depends, Request
 
+from geo_analyzer.domain.entities.webhook import Webhook, WebhookDelivery, WebhookEvent
 from geo_analyzer.domain.ports.fetcher import HostResolver
 from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.domain.ports.repositories import (
@@ -23,9 +25,11 @@ from geo_analyzer.domain.ports.repositories import (
     RecommendationStatusRepository,
     RewriteSuggestionRepository,
     ScheduleRepository,
+    WebhookRepository,
     WorkerHeartbeats,
 )
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
+from geo_analyzer.interface.api.ratelimit import SlidingWindowLimiter
 from geo_analyzer.settings import Settings
 
 
@@ -92,6 +96,14 @@ def get_host_resolver(request: Request) -> HostResolver:
     return resolver
 
 
+class WebhookDispatcherLike(Protocol):
+    """O que a borda web precisa do dispatcher (`WebhookDispatcher`)."""
+
+    async def send_now(
+        self, webhook: Webhook, event: WebhookEvent, payload: Mapping[str, Any]
+    ) -> WebhookDelivery: ...
+
+
 class QueueNotifier(Protocol):
     def notify(self) -> None: ...
 
@@ -112,6 +124,33 @@ def get_idempotency_keys(request: Request) -> IdempotencyKeys | None:
     """Chaves `Idempotency-Key` ja usadas (CA-014.2). None antes do lifespan."""
     keys: IdempotencyKeys | None = request.app.state.idempotency_keys
     return keys
+
+
+def get_webhook_repository(request: Request) -> WebhookRepository:
+    """Webhooks cadastrados (CA-016.1)."""
+    repository: WebhookRepository = request.app.state.webhook_repository
+    return repository
+
+
+def get_webhook_dispatcher(request: Request) -> WebhookDispatcherLike | None:
+    """Dispatcher montado no lifespan (CA-016.5). None antes dele.
+
+    A borda web so precisa dele para o botao "testar": a entrega dos eventos de
+    job acontece no worker, que tem o seu proprio.
+    """
+    dispatcher: WebhookDispatcherLike | None = request.app.state.webhook_dispatcher
+    return dispatcher
+
+
+def get_rate_limiter(request: Request) -> SlidingWindowLimiter:
+    """Contador de requisicoes da API por IP (CA-015.9).
+
+    Vive em `app.state` e nao em modulo: dois apps na mesma execucao de teste
+    nao podem compartilhar a janela, ou um teste de limite estouraria o do
+    seguinte.
+    """
+    limiter: SlidingWindowLimiter = request.app.state.api_rate_limiter
+    return limiter
 
 
 def get_pdf_cache(request: Request) -> PdfCache:
@@ -137,3 +176,6 @@ RecStatusRepositoryDep = Annotated[
 ActivityLogDep = Annotated[ActivityLog, Depends(get_activity_log)]
 IdempotencyKeysDep = Annotated[IdempotencyKeys | None, Depends(get_idempotency_keys)]
 LlmGatewayDep = Annotated[LlmGateway | None, Depends(get_llm_gateway)]
+WebhookRepositoryDep = Annotated[WebhookRepository, Depends(get_webhook_repository)]
+WebhookDispatcherDep = Annotated[WebhookDispatcherLike | None, Depends(get_webhook_dispatcher)]
+RateLimiterDep = Annotated[SlidingWindowLimiter, Depends(get_rate_limiter)]

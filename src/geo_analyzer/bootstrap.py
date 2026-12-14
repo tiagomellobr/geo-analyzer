@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from geo_analyzer.application.use_cases.notify_webhooks import NotifyJobWebhooksUseCase
 from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.infrastructure.db.engine import create_engine, create_session_factory
 from geo_analyzer.infrastructure.db.repositories import (
@@ -30,11 +31,14 @@ from geo_analyzer.infrastructure.db.repositories import (
     SqlRecommendationStatusRepository,
     SqlRewriteSuggestionRepository,
     SqlScheduleRepository,
+    SqlWebhookRepository,
     SqlWorkerHeartbeats,
 )
 from geo_analyzer.infrastructure.llm.availability import ModelCheck, check_model
 from geo_analyzer.infrastructure.llm.factory import build_llm_gateway
 from geo_analyzer.infrastructure.llm.openrouter import OpenRouterGateway
+from geo_analyzer.infrastructure.webhooks.dispatcher import WebhookDispatcher
+from geo_analyzer.infrastructure.webhooks.poster import HttpxWebhookPoster
 from geo_analyzer.interface.runner import AnalysisRunner
 from geo_analyzer.settings import Settings
 
@@ -71,6 +75,10 @@ class Runtime:
     """Slots de crawl simultaneo por dominio (SPEC-012)."""
     idempotency: SqlIdempotencyKeys
     """Chaves `Idempotency-Key` ja usadas (CA-014.2)."""
+    webhooks: SqlWebhookRepository
+    """Endpoints de notificacao e historico de entregas (SPEC-016)."""
+    dispatcher: WebhookDispatcher
+    """Quem enfileira e entrega os eventos dos webhooks (CA-016.2)."""
     llm_gateway: LlmGateway
     model_check: ModelCheck
     runner: AnalysisRunner
@@ -82,10 +90,13 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
     engine = create_engine(settings)
     session_factory = create_session_factory(engine)
     http_gateway, llm_gateway = build_llm_gateway(settings, session_factory=session_factory)
+    poster = HttpxWebhookPoster()
     try:
         model_check = await check_model_on_boot(http_gateway)
         jobs = SqlJobRepository(session_factory)
         pages = SqlPageRepository(session_factory)
+        webhooks = SqlWebhookRepository(session_factory)
+        dispatcher = WebhookDispatcher(webhooks=webhooks, poster=poster)
         # CA-002.3: modelo inutilizavel significa modo heuristico de verdade.
         # Deixar o gateway ligado custaria 4 chamadas fadadas ao erro por pagina.
         runner = AnalysisRunner(
@@ -94,6 +105,7 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
             pages=pages,
             llm=llm_gateway,
             llm_disabled_warning=llm_disabled_warning(model_check),
+            notify=NotifyJobWebhooksUseCase(sink=dispatcher, pages=pages),
         )
         yield Runtime(
             settings=settings,
@@ -110,12 +122,15 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
             heartbeats=SqlWorkerHeartbeats(session_factory),
             domain_locks=SqlDomainLocks(session_factory),
             idempotency=SqlIdempotencyKeys(session_factory),
+            webhooks=webhooks,
+            dispatcher=dispatcher,
             llm_gateway=llm_gateway,
             model_check=model_check,
             runner=runner,
         )
     finally:
         await http_gateway.aclose()
+        await poster.aclose()
         await engine.dispose()
 
 

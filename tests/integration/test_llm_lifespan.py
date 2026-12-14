@@ -46,3 +46,21 @@ async def test_sem_chave_nao_ha_verificacao() -> None:
         assert route.call_count == 0
         assert app.state.model_check.checked is False
         assert app.state.llm_gateway.enabled is False
+
+
+@respx.mock
+async def test_lifespan_monta_os_webhooks_e_o_dispatcher() -> None:
+    """SPEC-016: as rotas e o worker encontram o dispatcher ja montado.
+
+    O engine conecta sob demanda, entao isto exercita a montagem sem banco: o
+    que esta sob teste e o fio entre `open_runtime` e `app.state`.
+    """
+    respx.get(MODELS_URL).mock(return_value=httpx.Response(200, json={"data": [{"id": MODEL}]}))
+    app = create_app(make_settings())
+
+    assert app.state.webhook_dispatcher is None, "antes do lifespan nao ha dispatcher"
+
+    async with app.router.lifespan_context(app):
+        assert app.state.webhook_repository is not None
+        assert app.state.webhook_dispatcher is not None
+        assert app.state.api_rate_limiter.limit == app.state.settings.API_RATE_LIMIT

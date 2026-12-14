@@ -20,6 +20,13 @@ from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
+from geo_analyzer.domain.entities.webhook import (
+    Webhook,
+    WebhookDelivery,
+    WebhookEvent,
+    WebhookStatus,
+    events_to_values,
+)
 from geo_analyzer.infrastructure.db.models import (
     ActivityLogRow,
     BenchmarkCompetitorRow,
@@ -32,6 +39,8 @@ from geo_analyzer.infrastructure.db.models import (
     RecommendationStatusRow,
     RewriteSuggestionRow,
     ScheduledAnalysisRow,
+    WebhookDeliveryRow,
+    WebhookRow,
 )
 
 
@@ -337,3 +346,99 @@ def activity_to_row(entry: ActivityEntry) -> ActivityLogRow:
     if entry.created_at is not None:
         row.created_at = entry.created_at
     return row
+
+
+def webhook_to_entity(row: WebhookRow) -> Webhook:
+    """DBO -> entidade. Evento desconhecido na coluna e descartado.
+
+    A lista e dado gravado, e uma versao futura pode ter escrito um evento que
+    esta versao nao conhece (ou o contrario, depois de um downgrade). Levantar
+    aqui tornaria a tela de webhooks inacessivel por causa de uma linha; o
+    descarte deixa o endpoint assinando o que ainda existe.
+    """
+    return Webhook(
+        id=row.id,
+        url=row.url,
+        events=tuple(_known_events(row.events)),
+        secret=row.secret,
+        active=row.active,
+        status=WebhookStatus(row.status),
+        failure_count=row.failure_count,
+        created_at=row.created_at,
+    )
+
+
+def webhook_to_row(webhook: Webhook) -> WebhookRow:
+    return WebhookRow(
+        id=webhook.id,
+        url=webhook.url,
+        events=events_to_values(webhook.events),
+        secret=webhook.secret,
+        active=webhook.active,
+        status=webhook.status.value,
+        failure_count=webhook.failure_count,
+    )
+
+
+def apply_webhook_to_row(webhook: Webhook, row: WebhookRow) -> WebhookRow:
+    """Copia para a linha o que o usuario e as entregas mudam.
+
+    `url`, `secret` e `created_at` ficam de fora: trocar a URL de um webhook e
+    cadastrar outro endpoint (o segredo ja combinado nao vale para ele), e o
+    segredo e exibido uma unica vez (CA-016.1) — regrava-lo nao teria como ser
+    comunicado a quem valida a assinatura.
+    """
+    row.events = events_to_values(webhook.events)
+    row.active = webhook.active
+    row.status = webhook.status.value
+    row.failure_count = webhook.failure_count
+    return row
+
+
+def delivery_to_entity(row: WebhookDeliveryRow) -> WebhookDelivery:
+    return WebhookDelivery(
+        id=row.id,
+        webhook_id=row.webhook_id,
+        event=WebhookEvent(row.event),
+        payload=dict(row.payload or {}),
+        status_code=row.status_code,
+        response_ms=row.response_ms,
+        error=row.error,
+        attempt=row.attempt,
+        next_retry_at=row.next_retry_at,
+        created_at=row.created_at,
+    )
+
+
+def delivery_to_row(delivery: WebhookDelivery) -> WebhookDeliveryRow:
+    return WebhookDeliveryRow(
+        id=delivery.id,
+        webhook_id=delivery.webhook_id,
+        event=delivery.event.value,
+        payload=dict(delivery.payload),
+        status_code=delivery.status_code,
+        response_ms=delivery.response_ms,
+        error=delivery.error,
+        attempt=delivery.attempt,
+        next_retry_at=delivery.next_retry_at,
+    )
+
+
+def apply_delivery_to_row(delivery: WebhookDelivery, row: WebhookDeliveryRow) -> WebhookDeliveryRow:
+    """Copia o resultado do envio. `event`, `payload` e `created_at` nao mudam."""
+    row.status_code = delivery.status_code
+    row.response_ms = delivery.response_ms
+    row.error = delivery.error
+    row.attempt = delivery.attempt
+    row.next_retry_at = delivery.next_retry_at
+    return row
+
+
+def _known_events(raw: list[str] | None) -> list[WebhookEvent]:
+    known: list[WebhookEvent] = []
+    for value in raw or []:
+        try:
+            known.append(WebhookEvent(value))
+        except ValueError:
+            continue
+    return known
