@@ -699,34 +699,49 @@ Uma análise isolada diz como o site está; o valor do produto aparece na **segu
 
 ### SPEC-009 — Benchmark Competitivo
 
-**Status:** ready
+**Status:** done
 **Fase:** 9 — Benchmark Competitivo
 
 #### Critérios de Aceitação
 
 **CA-009.1 — Criação e gestão de benchmarks**
 - `GET /benchmarks/new?url=<site>` + `POST /benchmarks`: cria benchmark; se o site ainda não foi analisado, enfileira job automaticamente
-- `POST /benchmarks/{id}/competitors`: adiciona concorrente e enfileira job em background
+- `POST /benchmarks/{id}/competitors`: adiciona concorrente; enfileira job em background só quando o site não tem análise concluída
 - `POST /benchmarks/{id}/competitors/{competitor_id}/delete` e `POST /benchmarks/{id}/delete` (CASCADE em `benchmark_competitors`)
 - `GET /benchmarks`: lista todos os benchmarks (não há escopo por usuário ou organização)
+- `GET /benchmarks/{id}`: a tela da comparação, alvo do redirecionamento das rotas acima
+- As URLs de referência e de concorrente passam pela política de URL da CA-001.2 **no cadastro**: as duas podem disparar crawl
+- **Reaproveitamento, a mesma regra dos dois lados:** referência e concorrente usam a execução `completed` mais recente do site; só site sem nenhuma enfileira análise. `reanalyze=true` (caixa explícita no formulário) força análise nova mesmo havendo uma
+- `JobRepository.list_analyzed_sites`: um registro por URL com job concluído, do mais recente para o mais antigo. As duas telas oferecem esses sites como botões que preenchem o campo, e a do benchmark exclui quem já está nele
+- **O cadastro do concorrente acontece antes de qualquer crawl ser disparado** (`add_competitor` → `set_competitor_job`): URL repetida e URL igual à da referência são recusadas com 400 inline **sem** ter enfileirado análise
+- `CompetitorIsReference`: a referência não é concorrente dela mesma — seria uma coluna idêntica, com gap zero em todos os critérios
+- Job **novo** herda o perfil de peso da referência, para que a coluna de GEO Score médio seja comparável; análise **reaproveitada** mantém o perfil com que rodou, e a tela avisa quando divergem
+- Cada participante medido mostra a data da análise que o mede (coluna `Analisado em` no PDF): com reaproveitamento, número antigo não pode parecer número de agora
+- Nome em branco vira o domínio da referência
 
 **CA-009.2 — Análise comparativa**
-- `get_job_criterion_averages`: média dos 8 critérios pontuáveis de um job concluído (mais a severidade média de `keyword_stuffing`, exibida separadamente)
+- `get_job_criterion_averages`: média dos 8 critérios pontuáveis de um job concluído (mais a severidade média de `keyword_stuffing`, exibida separadamente), **ignorando páginas com `fetch_error`**
 - Tabela comparativa com barras de progresso coloridas (verde ≥ 65, amarelo ≥ 40, vermelho < 40) por critério
-- `CriterionGap`: `gap = melhor_concorrente − referência` por critério
+- `CriterionGap`: `gap = melhor_concorrente − referência` por critério, ordenado pelo maior gap; critério sem medição dos dois lados vai para o fim, nunca para o topo com `None` tratado como zero
+- Só job `completed` fornece números; participante em andamento, falho ou sem job não entra no cálculo nem como zero
 - Status em tempo real para jobs de concorrentes em andamento, com link para a tela de progresso
+- Aviso quando os participantes medidos têm perfis de peso diferentes: a tabela por critério continua válida (critério não leva peso), o GEO Score médio não
 
 **CA-009.3 — Relatório de oportunidades**
 - "⚠️ Oportunidades de Melhoria": critérios com gap > 10 pontos, com ação específica sugerida
-- "✅ Suas Vantagens": critérios em que a referência lidera com score ≥ 55
+- "✅ Suas Vantagens": critérios em que a referência lidera com score ≥ 55 (empate não é liderança)
 - Link "🏆 Benchmark" no dashboard pré-popula a URL de referência
+- Sem concorrente medido não há oportunidade nem vantagem: a tela explica o que falta em vez de tabelar
 
 **CA-009.4 — Exportação PDF do benchmark**
 - `GET /benchmarks/{id}/export`: PDF com capa, tabela comparativa e análise de gaps
 - Disponível sempre (sem verificação de plano)
+- **Sem cache**, ao contrário do PDF de job (CA-004.2): o conteúdo muda a cada concorrente cadastrado e a cada análise que termina, e o `PdfCache` é chaveado e invalidado por `job_id`, que aqui não identifica o documento
 
 #### Restrições Técnicas
-- Migração `0007_benchmarks` — tabelas `benchmarks`, `benchmark_competitors`
+- Migração `0007_benchmarks` — tabelas `benchmarks(id, name, reference_url, reference_job_id, created_at)` e `benchmark_competitors(id, benchmark_id, url, job_id, created_at)`. Leva o número `0007` (reservado para esta fase) e encadeia depois do head da vez, `0006_action_plan`
+- FKs para `jobs` com `ON DELETE SET NULL`: excluir uma análise (CA-001.10) não apaga a comparação
+- `benchmark_competitors` único por `(benchmark_id, url)`
 
 #### Dependências
 - SPEC-001, SPEC-004

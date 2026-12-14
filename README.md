@@ -432,6 +432,56 @@ Gerar de novo substitui as sugestões anteriores da página: a tela mostra sempr
 
 ---
 
+## Benchmark competitivo
+
+O link **🏆 Benchmark**, no resultado de qualquer análise, abre `/benchmarks/new` com o seu site já
+preenchido como referência; **Benchmarks**, no topo de qualquer página, lista todos os que existem.
+
+**Site que você já analisou entra sem nova análise.** As duas telas — a de criar e a do próprio
+benchmark — listam os sites com execução concluída como botões que preenchem o campo da URL, e o
+benchmark reaproveita a execução mais recente de cada um: montar a comparação a partir do que já foi
+analisado não dispara crawl nenhum. Vale igual para a referência e para os concorrentes.
+
+Endereço ainda não analisado entra com uma análise em segundo plano, que escolhe as páginas sozinha
+— enquanto ela roda, o card dele mostra o estado atual com link para a tela de progresso, e a página
+se atualiza a cada 5 segundos.
+
+Quando o conteúdo mudou desde a última execução, marque **Analisar de novo mesmo que o site já
+tenha análise concluída**: aí a análise é refeita mesmo havendo uma. Como a análise reaproveitada
+pode ser antiga, cada card mostra a data em que ela terminou — e o PDF, a coluna `Analisado em`.
+
+A comparação é **critério a critério**, com a nota de 0 a 100 que cada site tirou em cada um dos 8
+critérios do estudo, e a coluna **Gap** = melhor concorrente − referência, ordenada pelo maior gap.
+Daí saem dois blocos de leitura:
+
+- **⚠️ Oportunidades de Melhoria** — critérios em que o melhor concorrente lidera por mais de 10
+  pontos, cada um com a ação específica sugerida e o esforço estimado;
+- **✅ Suas Vantagens** — critérios em que você lidera com nota 55 ou mais (empate não conta).
+
+O `keyword stuffing` fica num bloco separado, em severidade média: ele é o único método do estudo
+que **reduziu** a visibilidade, e ali menor é melhor — misturá-lo à tabela faria a mesma coluna
+significar duas coisas opostas.
+
+Duas regras valem a pena saber:
+
+- **só análise concluída entra na conta.** Concorrente com job em andamento, que falhou ou que teve
+  o job excluído aparece como "sem medição", e não como nota zero: ele não é um concorrente ruim, é
+  um concorrente desconhecido. Páginas que não baixaram ficam fora da média de cada critério;
+- **a nota de um critério não depende do perfil de peso**, então a tabela é comparável mesmo entre
+  análises de perfis diferentes. O GEO Score médio de cada card *depende*, e a tela avisa quando os
+  perfis divergem. Por isso uma análise nova de concorrente roda no perfil da referência; uma
+  análise reaproveitada mantém o perfil com que rodou, porque reescrevê-lo mentiria sobre como
+  aqueles números foram calculados.
+
+**Exportar PDF** gera o relatório com capa, tabela comparativa e análise de gaps. Ele é gerado na
+hora, sem cache: o conteúdo muda a cada concorrente adicionado e a cada análise que termina.
+
+Excluir o benchmark leva os concorrentes junto, mas **não** apaga as análises: os jobs continuam na
+lista da página inicial. O inverso também vale — excluir uma análise não apaga o benchmark, que só
+fica sem os números daquele lado até o site ser analisado de novo.
+
+---
+
 ## Usando pela linha de comando (curl)
 
 A API REST `/api/v1` chega na Fase 13. Até lá, as mesmas rotas da interface servem para scripts:
@@ -526,6 +576,40 @@ curl -s "$APP/schedules" | grep -o 'data-schedule="[^"]*"'
 SCH="<id do agendamento>"
 curl -X POST "$APP/schedules/$SCH/toggle"
 curl -X POST "$APP/schedules/$SCH/delete"
+```
+
+Benchmark competitivo:
+
+```bash
+# cria o benchmark (reaproveita a analise do site; enfileira uma se nao houver)
+curl -i -X POST "$APP/benchmarks" \
+     -d "url=https://exemplo.com" -d "name=Eu x concorrentes" | grep -i location
+
+# forca analise nova mesmo havendo uma concluida
+curl -i -X POST "$APP/benchmarks" \
+     -d "url=https://exemplo.com" -d "reanalyze=true" | grep -i location
+
+# lista os benchmarks e pega o id de cada um
+curl -s "$APP/benchmarks" | grep -o 'data-benchmark="[^"]*"'
+
+BM="<id do benchmark>"
+
+# adiciona um concorrente: reaproveita a analise dele, ou dispara uma
+curl -X POST "$APP/benchmarks/$BM/competitors" -d "url=https://concorrente.com"
+
+# mesmo concorrente, forcando analise nova
+curl -X POST "$APP/benchmarks/$BM/competitors" \
+     -d "url=https://concorrente.com" -d "reanalyze=true"
+
+# le os gaps por criterio ja ordenados
+curl -s "$APP/benchmarks/$BM" | grep -o 'data-criterion="[^"]*"'
+
+# PDF do benchmark
+curl -s -o benchmark.pdf "$APP/benchmarks/$BM/export"
+
+# remove um concorrente (o job dele continua na lista de analises) e o benchmark
+curl -X POST "$APP/benchmarks/$BM/competitors/<id do concorrente>/delete"
+curl -X POST "$APP/benchmarks/$BM/delete"
 ```
 
 ---

@@ -15,6 +15,8 @@
       <a id="compare-link" class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/compare">↔ Comparar</a>
       {% endif %}
       <a id="history-link" class="rounded-md border border-slate-300 px-3 py-2" href="/history?url={{ view.job.url | urlencode }}">📈 Histórico</a>
+      {# CA-009.3: pré-popula a URL de referência na criação do benchmark. #}
+      <a id="benchmark-link" class="rounded-md border border-slate-300 px-3 py-2" href="/benchmarks/new?url={{ view.job.url | urlencode }}">🏆 Benchmark</a>
       <a class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=csv">Exportar CSV</a>
       <a class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=json">Exportar JSON</a>
       <a id="export-pdf" class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=pdf">Exportar PDF</a>

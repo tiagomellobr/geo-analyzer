@@ -10,13 +10,14 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
+from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
-from geo_analyzer.domain.entities.job import Job, JobStatus
+from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
-from geo_analyzer.domain.errors import ScheduleAlreadyExists
+from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
 from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
 
 
@@ -96,6 +97,33 @@ class InMemoryJobRepository:
             if job.url == site_url and (status is None or job.status is status)
         )
         return found[offset : offset + limit]
+
+    async def list_analyzed_sites(self, *, limit: int = 50) -> Sequence[AnalyzedSite]:
+        """Um registro por URL concluida, mais recente primeiro, como o SQL."""
+        por_url: dict[str, list[Job]] = {}
+        for job in self.jobs.values():
+            if job.status is JobStatus.COMPLETED:
+                por_url.setdefault(job.url, []).append(job)
+
+        sites = [
+            AnalyzedSite(
+                url=url,
+                last_analyzed_at=max(
+                    (job.finished_at or job.created_at for job in found),
+                    key=lambda moment: moment.timestamp() if moment else float("-inf"),
+                ),
+                runs=len(found),
+            )
+            for url, found in por_url.items()
+        ]
+        sites.sort(
+            key=lambda site: (
+                site.last_analyzed_at.timestamp() if site.last_analyzed_at else float("-inf"),
+                site.url,
+            ),
+            reverse=True,
+        )
+        return sites[:limit]
 
     async def previous_completed(self, site_url: str, *, before: datetime) -> Job | None:
         anteriores = _newest_first(
@@ -233,6 +261,16 @@ class InMemoryPageRepository:
                 somas.setdefault(page.job_id, []).append(page.geo_score)
         return {job_id: sum(scores) / len(scores) for job_id, scores in somas.items()}
 
+    async def get_job_criterion_averages(self, job_id: str) -> dict[CriterionName, float]:
+        """Mesmo contrato do SQL: pagina com `fetch_error` fica de fora (CA-009.2)."""
+        somas: dict[CriterionName, list[float]] = {}
+        for page in self.pages.values():
+            if page.job_id != job_id or not page.analyzed:
+                continue
+            for name, result in self.results.get(page.id, {}).items():
+                somas.setdefault(name, []).append(result.score)
+        return {name: sum(scores) / len(scores) for name, scores in somas.items()}
+
 
 class InMemoryRewriteSuggestionRepository:
     """`RewriteSuggestionRepository` em memoria (CA-008.2).
@@ -347,3 +385,84 @@ class StubResolver:
     async def resolve(self, host: str) -> tuple[str, ...]:
         self.calls.append(host)
         return self._ips.get(host, self._default)
+
+
+class InMemoryBenchmarkRepository:
+    """`BenchmarkRepository` em dicionario, com as mesmas ordens do SQL."""
+
+    def __init__(self) -> None:
+        self.benchmarks: dict[str, Benchmark] = {}
+        self.competitors: dict[str, BenchmarkCompetitor] = {}
+
+    async def add(self, benchmark: Benchmark) -> Benchmark:
+        self.benchmarks[benchmark.id] = benchmark
+        return benchmark
+
+    async def get(self, benchmark_id: str) -> Benchmark | None:
+        return self.benchmarks.get(benchmark_id)
+
+    async def list_all(self) -> Sequence[Benchmark]:
+        """Mais recente primeiro, como o SQL (`created_at DESC, id DESC`)."""
+        return sorted(
+            self.benchmarks.values(),
+            key=lambda item: (
+                item.created_at.timestamp() if item.created_at else float("-inf"),
+                item.id,
+            ),
+            reverse=True,
+        )
+
+    async def delete(self, benchmark_id: str) -> bool:
+        """Apaga tambem os concorrentes: e o CASCADE da FK no banco."""
+        for competitor_id in [
+            key for key, item in self.competitors.items() if item.benchmark_id == benchmark_id
+        ]:
+            del self.competitors[competitor_id]
+        return self.benchmarks.pop(benchmark_id, None) is not None
+
+    async def add_competitor(self, competitor: BenchmarkCompetitor) -> BenchmarkCompetitor:
+        if any(
+            item.benchmark_id == competitor.benchmark_id and item.url == competitor.url
+            for item in self.competitors.values()
+        ):
+            raise CompetitorAlreadyExists(f"{competitor.url} ja esta neste benchmark")
+        self.competitors[competitor.id] = competitor
+        return competitor
+
+    async def set_competitor_job(
+        self, benchmark_id: str, competitor_id: str, job_id: str
+    ) -> BenchmarkCompetitor | None:
+        from dataclasses import replace
+
+        found = self.competitors.get(competitor_id)
+        if found is None or found.benchmark_id != benchmark_id:
+            return None
+        updated = replace(found, job_id=job_id)
+        self.competitors[competitor_id] = updated
+        return updated
+
+    async def list_competitors(self, benchmark_id: str) -> Sequence[BenchmarkCompetitor]:
+        """Na ordem de cadastro, como o SQL (`created_at, id`)."""
+        return sorted(
+            (item for item in self.competitors.values() if item.benchmark_id == benchmark_id),
+            key=lambda item: (
+                item.created_at.timestamp() if item.created_at else float("-inf"),
+                item.id,
+            ),
+        )
+
+    async def delete_competitor(self, benchmark_id: str, competitor_id: str) -> bool:
+        found = self.competitors.get(competitor_id)
+        if found is None or found.benchmark_id != benchmark_id:
+            return False
+        del self.competitors[competitor_id]
+        return True
+
+    async def count_competitors(self, benchmark_ids: Sequence[str]) -> dict[str, int]:
+        """Benchmark sem concorrente fica fora do mapa, como o `GROUP BY`."""
+        wanted = set(benchmark_ids)
+        counts: dict[str, int] = {}
+        for item in self.competitors.values():
+            if item.benchmark_id in wanted:
+                counts[item.benchmark_id] = counts.get(item.benchmark_id, 0) + 1
+        return counts

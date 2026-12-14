@@ -1,0 +1,281 @@
+{% extends "base.html" %}
+{% block title %}Benchmark — {{ benchmark.name }}{% endblock %}
+{% block content %}
+<div id="benchmark-report"
+     {% if view.pending %}
+     {# CA-009.2: enquanto houver análise em andamento, a tela se atualiza sozinha. #}
+     hx-get="/benchmarks/{{ benchmark.id }}"
+     hx-trigger="every {{ poll_secs }}s"
+     hx-select="#benchmark-report"
+     hx-target="#benchmark-report"
+     hx-swap="outerHTML"
+     {% endif %}>
+
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <div class="flex flex-wrap items-start justify-between gap-4">
+    <div>
+      <h1 class="text-xl font-semibold">{{ benchmark.name }}</h1>
+      <p class="text-xs text-slate-500">
+        referência: <strong>{{ benchmark.reference_url }}</strong> &middot;
+        {{ view.competitors | length }} concorrente(s) &middot;
+        criado em {{ format_moment(benchmark.created_at) }}
+      </p>
+    </div>
+    <div class="flex flex-wrap gap-2 text-xs">
+      <a id="export-benchmark-pdf" class="rounded-md border border-slate-300 px-3 py-2" href="/benchmarks/{{ benchmark.id }}/export">Exportar PDF</a>
+      <a class="rounded-md border border-slate-300 px-3 py-2" href="/benchmarks">Todos os benchmarks</a>
+    </div>
+  </div>
+
+  {% if view.pending %}
+  <p id="benchmark-pending" class="mt-4 rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+    <span aria-hidden="true">⏳</span>
+    Há análise em andamento. Esta tela se atualiza a cada {{ poll_secs }} segundos.
+  </p>
+  {% endif %}
+
+  {% if view.mixed_profiles %}
+  {# Regra firmada na Fase 7: score de perfis de peso diferentes não se compara. #}
+  <p id="mixed-profiles" class="mt-4 rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+    <span aria-hidden="true">⚠️</span>
+    Os participantes foram analisados em perfis de peso diferentes
+    ({{ view.profiles | join(", ") }}). A tabela por critério continua válida — critério
+    não leva peso —, mas o <strong>GEO Score médio</strong> abaixo não se compara entre eles.
+  </p>
+  {% endif %}
+
+  <div class="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+    {% for participant in [view.reference] + view.competitors | list %}
+    <div data-participant="{{ participant.url }}"
+         class="rounded-md border px-3 py-2 {{ 'border-slate-900 bg-slate-100' if loop.first else 'border-slate-200 bg-white' }}">
+      <p class="text-xs uppercase tracking-wide text-slate-500">
+        {{ "referência" if loop.first else "concorrente" }}
+      </p>
+      <p class="truncate text-sm font-medium" title="{{ participant.url }}">{{ participant.label }}</p>
+      {% if participant.measured %}
+      <p class="text-lg font-semibold">
+        {{ "%.1f"|format(participant.average_score) if participant.average_score is not none else "—" }}
+        {% if participant.badge %}
+        <span class="ml-1 rounded-full px-2 py-0.5 text-xs ring-1 {{ BADGE_CLASSES[participant.badge.value] }}">
+          {{ BADGE_LABELS[participant.badge.value] }}
+        </span>
+        {% endif %}
+      </p>
+      <p class="text-xs text-slate-500">
+        análise de {{ format_moment(participant.analyzed_at) }}
+        {% if participant.weight_profile %}&middot; perfil {{ participant.weight_profile }}{% endif %}
+      </p>
+      {% elif participant.running %}
+      <p class="text-sm text-amber-800">
+        <a class="underline" href="/jobs/{{ participant.job_id }}/progress">
+          {{ status_labels.get(participant.job_status.value, participant.job_status.value) }} →
+        </a>
+      </p>
+      {% elif participant.failed %}
+      <p class="text-sm text-rose-800">análise sem resultado ({{ participant.job_status.value }})</p>
+      {% else %}
+      <p class="text-sm text-slate-500">sem análise</p>
+      {% endif %}
+      {% if not loop.first %}
+      <form method="post" action="/benchmarks/{{ benchmark.id }}/competitors/{{ participant.competitor_id }}/delete" class="mt-1">
+        <button class="text-xs text-rose-700 underline" type="submit">remover</button>
+      </form>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+
+
+  <div class="mt-4">{% include "_proxy_notice.html" %}</div>
+</section>
+
+{% if not view.comparable %}
+<section id="benchmark-incomparable" class="mt-8 rounded-lg border border-slate-200 bg-white p-6">
+  <p class="text-sm text-slate-600">
+    {% if not view.reference.measured %}
+    A referência ainda não tem uma análise concluída. Assim que ela terminar, a tabela
+    comparativa aparece aqui.
+    {% else %}
+    Nenhum concorrente analisado ainda. Adicione pelo menos um concorrente para ver os gaps
+    por critério.
+    {% endif %}
+  </p>
+</section>
+{% else %}
+
+<section id="benchmark-table" class="mt-8">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">Comparação por critério</h2>
+  <p class="mt-1 text-xs text-slate-500">
+    Nota de 0 a 100 por critério, média das páginas analisadas de cada site.
+    <strong>Gap</strong> = melhor concorrente − referência. Ordenado pelo maior gap.
+  </p>
+  <div class="mt-3 overflow-x-auto">
+    <table class="w-full overflow-hidden rounded-lg border border-slate-200 bg-white text-sm">
+      <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+        <tr>
+          <th class="px-4 py-2">Critério</th>
+          <th class="px-4 py-2">Peso</th>
+          <th class="px-4 py-2">{{ view.reference.label }} (você)</th>
+          {% for competitor in view.competitors %}
+          <th class="px-4 py-2">{{ competitor.label }}</th>
+          {% endfor %}
+          <th class="px-4 py-2">Gap</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-200">
+        {% for row in view.criteria %}
+        <tr data-criterion="{{ row.name.value }}">
+          <td class="px-4 py-2">
+            {{ row.label }}
+            {% if row.has_caveat %}<span title="{{ row.paper_note }}" aria-hidden="true">⚠</span>{% endif %}
+          </td>
+          <td class="whitespace-nowrap px-4 py-2 text-xs text-slate-500">{{ "%.0f"|format(row.weight * 100) }}%</td>
+          <td class="px-4 py-2">
+            {% with score = row.reference_score %}{% include "_benchmark_bar.html" %}{% endwith %}
+          </td>
+          {% for item in row.competitors %}
+          <td class="px-4 py-2">
+            {% with score = item.score %}{% include "_benchmark_bar.html" %}{% endwith %}
+          </td>
+          {% endfor %}
+          <td class="whitespace-nowrap px-4 py-2 font-medium">
+            {% if row.gap is none %}
+            <span class="text-slate-400">—</span>
+            {% elif row.gap > 0 %}
+            <span class="text-rose-700">{{ format_delta(row.gap) }}</span>
+            {% else %}
+            <span class="text-emerald-700">{{ format_delta(row.gap) }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{% if view.stuffing_participants %}
+<section id="benchmark-stuffing" class="mt-8 rounded-lg border border-slate-200 bg-white p-6">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
+    Anti-padrão: keyword stuffing
+  </h2>
+  <p class="mt-1 text-xs text-slate-500">
+    Fora da tabela acima porque a leitura é invertida: aqui <strong>menor é melhor</strong>.
+    É a única técnica do estudo que reduziu a visibilidade (−8,7% de PAWC).
+  </p>
+  <ul class="mt-3 space-y-1 text-sm">
+    {% for participant in view.stuffing_participants %}
+    <li data-stuffing="{{ participant.url }}">
+      <span class="text-slate-600">{{ participant.label }}</span> —
+      severidade média <strong>{{ "%.2f"|format(participant.stuffing_severity) }}</strong>
+      {% if participant.stuffing_detected %}
+      <span class="ml-1 rounded-full bg-rose-100 px-2 py-0.5 text-xs text-rose-800 ring-1 ring-rose-600/20">detectado</span>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<section id="opportunities" class="mt-8 rounded-lg border border-amber-200 bg-white p-6">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
+    ⚠️ Oportunidades de Melhoria ({{ view.opportunities | length }})
+  </h2>
+  <p class="mt-1 text-xs text-slate-500">
+    Critérios em que o melhor concorrente lidera por mais de {{ "%.0f"|format(GAP_THRESHOLD) }} pontos.
+  </p>
+  {% if view.opportunities %}
+  <ul class="mt-4 space-y-4">
+    {% for row in view.opportunities %}
+    <li data-opportunity="{{ row.name.value }}" class="rounded-md border border-amber-200 bg-amber-50 px-3 py-2">
+      <p class="text-sm font-medium">
+        {{ row.label }}
+        <span class="ml-1 rounded-full bg-rose-100 px-2 py-0.5 text-xs text-rose-800 ring-1 ring-rose-600/20">
+          gap {{ format_delta(row.gap) }}
+        </span>
+        <span class="ml-1 rounded-full px-2 py-0.5 text-xs ring-1 {{ EFFORT_CLASSES[criterion_effort(row.name.value)] }}">
+          {{ EFFORT_LABELS[criterion_effort(row.name.value)] }}
+        </span>
+      </p>
+      <p class="mt-1 text-sm text-slate-700">{{ row.action }}</p>
+      <p class="mt-1 text-xs text-slate-500">
+        você {{ "%.1f"|format(row.reference_score) }} ·
+        {{ row.best.participant.label }} {{ "%.1f"|format(row.best_score) }}
+      </p>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="mt-4 text-sm text-slate-600">
+    Nenhum critério com gap acima de {{ "%.0f"|format(GAP_THRESHOLD) }} pontos.
+  </p>
+  {% endif %}
+</section>
+
+<section id="advantages" class="mt-8 rounded-lg border border-emerald-200 bg-white p-6">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
+    ✅ Suas Vantagens ({{ view.advantages | length }})
+  </h2>
+  <p class="mt-1 text-xs text-slate-500">
+    Critérios em que você lidera com nota igual ou maior que {{ "%.0f"|format(ADVANTAGE_MIN_SCORE) }}.
+  </p>
+  {% if view.advantages %}
+  <ul class="mt-4 space-y-2 text-sm">
+    {% for row in view.advantages %}
+    <li data-advantage="{{ row.name.value }}">
+      <strong>{{ row.label }}</strong> — você {{ "%.1f"|format(row.reference_score) }},
+      melhor concorrente {{ "%.1f"|format(row.best_score) }}
+      <span class="text-emerald-700">({{ format_delta(row.reference_score - row.best_score) }})</span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="mt-4 text-sm text-slate-600">
+    Nenhum critério em que você lidere com nota igual ou maior que
+    {{ "%.0f"|format(ADVANTAGE_MIN_SCORE) }}.
+  </p>
+  {% endif %}
+</section>
+{% endif %}
+</div>
+
+{# Fora do bloco que o poll substitui: enquanto uma análise roda, o htmx troca
+   `#benchmark-report` inteiro a cada poll, e um formulário lá dentro perderia o
+   endereço digitado e a caixa marcada a cada troca. #}
+<section class="mt-8 rounded-lg border border-slate-200 bg-white p-6">
+  <form method="post" action="/benchmarks/{{ benchmark.id }}/competitors">
+    <h2 class="text-sm font-semibold">Adicionar concorrente</h2>
+
+    {% if error %}
+    <p id="benchmark-error" class="mt-3 rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-800">{{ error }}</p>
+    {% endif %}
+    <p class="mt-1 text-sm text-slate-600">
+      <strong>Site que você já analisou entra na hora:</strong> o benchmark reaproveita a execução
+      concluída mais recente dele, sem novo crawl. Endereço ainda não analisado entra com uma
+      análise em segundo plano, que escolhe as páginas sozinha.
+    </p>
+
+    <div class="mt-3 flex flex-col gap-3 sm:flex-row sm:items-end">
+      <label class="flex-1">
+        <span class="text-xs font-medium text-slate-700">URL de um concorrente</span>
+        <input id="competitor-url" name="url" type="text" required placeholder="https://concorrente.com"
+               value="{{ url or '' }}"
+               class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+      </label>
+      <button type="submit" class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white">
+        Adicionar
+      </button>
+    </div>
+
+    {% with field = "competitor-url" %}{% include "_analyzed_sites.html" %}{% endwith %}
+
+    <label class="mt-3 flex items-start gap-2 text-xs text-slate-600">
+      <input type="checkbox" name="reanalyze" value="true" class="mt-0.5">
+      <span>
+        Analisar de novo mesmo que o site já tenha análise concluída — use quando o conteúdo
+        mudou desde a última execução.
+      </span>
+    </label>
+  </form>
+</section>
+{% endblock %}

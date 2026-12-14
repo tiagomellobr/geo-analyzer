@@ -14,6 +14,7 @@ from fastapi import Depends, Request
 from geo_analyzer.domain.ports.fetcher import HostResolver
 from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.domain.ports.repositories import (
+    BenchmarkRepository,
     JobRepository,
     PageRepository,
     RewriteSuggestionRepository,
@@ -42,6 +43,12 @@ def get_page_repository(request: Request) -> PageRepository:
 def get_schedule_repository(request: Request) -> ScheduleRepository:
     """Agendamentos de reanalise (CA-007.4)."""
     repository: ScheduleRepository = request.app.state.schedule_repository
+    return repository
+
+
+def get_benchmark_repository(request: Request) -> BenchmarkRepository:
+    """Benchmarks competitivos (CA-009.1)."""
+    repository: BenchmarkRepository = request.app.state.benchmark_repository
     return repository
 
 
@@ -94,4 +101,5 @@ WorkerHeartbeatsDep = Annotated[WorkerHeartbeats | None, Depends(get_worker_hear
 HostResolverDep = Annotated[HostResolver, Depends(get_host_resolver)]
 PdfCacheDep = Annotated[PdfCache, Depends(get_pdf_cache)]
 RewriteRepositoryDep = Annotated[RewriteSuggestionRepository, Depends(get_rewrite_repository)]
+BenchmarkRepositoryDep = Annotated[BenchmarkRepository, Depends(get_benchmark_repository)]
 LlmGatewayDep = Annotated[LlmGateway | None, Depends(get_llm_gateway)]

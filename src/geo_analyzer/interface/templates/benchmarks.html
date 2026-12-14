@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}Benchmarks{% endblock %}
+{% block content %}
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <div class="flex flex-wrap items-start justify-between gap-4">
+    <div>
+      <h1 class="text-xl font-semibold">Benchmarks competitivos</h1>
+      <p class="mt-1 text-sm text-slate-600">
+        Compare os critérios GEO do seu site com os dos concorrentes, critério a critério.
+      </p>
+    </div>
+    <a id="new-benchmark" class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white" href="/benchmarks/new">
+      🏆 Novo benchmark
+    </a>
+  </div>
+</section>
+
+<section class="mt-8">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
+    Benchmarks ({{ benchmarks | length }})
+  </h2>
+  <table id="benchmarks-table" class="mt-3 w-full overflow-hidden rounded-lg border border-slate-200 bg-white text-sm">
+    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr>
+        <th class="px-4 py-2">Nome</th>
+        <th class="px-4 py-2">Site de referência</th>
+        <th class="px-4 py-2">Concorrentes</th>
+        <th class="px-4 py-2">Criado em</th>
+        <th class="px-4 py-2"></th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-200">
+      {% for benchmark in benchmarks %}
+      <tr data-benchmark="{{ benchmark.id }}">
+        <td class="px-4 py-2">
+          <a class="font-medium underline" href="/benchmarks/{{ benchmark.id }}">{{ benchmark.name }}</a>
+        </td>
+        <td class="max-w-md truncate px-4 py-2 text-slate-600">{{ benchmark.reference_url }}</td>
+        <td class="px-4 py-2">{{ counts.get(benchmark.id, 0) }}</td>
+        <td class="whitespace-nowrap px-4 py-2">{{ format_moment(benchmark.created_at) }}</td>
+        <td class="whitespace-nowrap px-4 py-2 text-xs">
+          <a class="underline" href="/benchmarks/{{ benchmark.id }}/export">PDF</a>
+          <form method="post" action="/benchmarks/{{ benchmark.id }}/delete" class="ml-2 inline">
+            <button class="text-rose-700 underline" type="submit">excluir</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td class="px-4 py-6 text-slate-500" colspan="5">Nenhum benchmark ainda.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

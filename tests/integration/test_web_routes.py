@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from geo_analyzer.domain.criteria.score import PROXY_LABEL
+from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
@@ -33,6 +34,7 @@ from geo_analyzer.domain.ports.llm import RewriteDraft
 from geo_analyzer.infrastructure.pdf import report as pdf_report
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.deps import (
+    get_benchmark_repository,
     get_host_resolver,
     get_job_repository,
     get_llm_gateway,
@@ -48,6 +50,7 @@ from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
 from tests.builders import page_content, settings_with
 from tests.doubles import (
+    InMemoryBenchmarkRepository,
     InMemoryJobRepository,
     InMemoryPageRepository,
     InMemoryRewriteSuggestionRepository,
@@ -116,6 +119,11 @@ def rewrites() -> InMemoryRewriteSuggestionRepository:
 
 
 @pytest.fixture
+def benchmarks() -> InMemoryBenchmarkRepository:
+    return InMemoryBenchmarkRepository()
+
+
+@pytest.fixture
 def pdf_cache(tmp_path: Path) -> PdfCache:
     """Cache de PDF isolado por teste: nada vai para o temporario do sistema."""
     return PdfCache(tmp_path / "pdf-cache")
@@ -127,6 +135,7 @@ def web_app(
     pages: InMemoryPageRepository,
     schedules: InMemoryScheduleRepository,
     rewrites: InMemoryRewriteSuggestionRepository,
+    benchmarks: InMemoryBenchmarkRepository,
     queue: SpyQueue,
     pdf_cache: PdfCache,
 ) -> FastAPI:
@@ -141,6 +150,7 @@ def web_app(
     app.dependency_overrides[get_page_repository] = lambda: pages
     app.dependency_overrides[get_schedule_repository] = lambda: schedules
     app.dependency_overrides[get_rewrite_repository] = lambda: rewrites
+    app.dependency_overrides[get_benchmark_repository] = lambda: benchmarks
     app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     # resolver dublado por padrao: nenhum teste faz DNS de verdade
@@ -2129,3 +2139,597 @@ async def test_post_rewrite_revalida_a_politica_de_url(
     assert "não passa mais na política de URL" in resposta.text
     assert llm.calls == 0
     assert rewrites.by_page.get("p1") in (None, [])
+
+
+# ------------------------------------------------------ benchmark (SPEC-009)
+
+
+async def _benchmark_pronto(
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """Um benchmark com referência e um concorrente, os dois já analisados."""
+    await _seed(jobs, pages)  # job j1 do SITE, concluído
+    await jobs.add(
+        Job(
+            id="j2",
+            url="https://rival.com/",
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 12, 10, 9, 0, tzinfo=UTC),
+        )
+    )
+    await pages.add(
+        Page(
+            id="p-rival",
+            job_id="j2",
+            url="https://rival.com/a",
+            title="Rival",
+            word_count=500,
+            geo_score=88.0,
+            badge=Badge.GREEN,
+        ),
+        [
+            CriterionResult(
+                name=CriterionName.CITE_SOURCES, score=95.0, passed=True, details="rival"
+            )
+        ],
+    )
+    await benchmarks.add(
+        Benchmark(
+            id="b1",
+            name="Meu benchmark",
+            reference_url=SITE,
+            reference_job_id="j1",
+            created_at=datetime(2026, 12, 14, 9, 0, tzinfo=UTC),
+        )
+    )
+    await benchmarks.add_competitor(
+        BenchmarkCompetitor(
+            id="c1",
+            benchmark_id="b1",
+            url="https://rival.com/",
+            job_id="j2",
+            created_at=datetime(2026, 12, 14, 9, 5, tzinfo=UTC),
+        )
+    )
+
+
+async def test_lista_de_benchmarks_mostra_contagem_de_concorrentes(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-009.1: listagem global, sem escopo de usuário."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    response = await web.get("/benchmarks")
+
+    assert response.status_code == 200
+    assert 'data-benchmark="b1"' in response.text
+    assert "Meu benchmark" in response.text
+
+
+async def test_lista_vazia_explica(web: AsyncClient) -> None:
+    assert "Nenhum benchmark ainda." in (await web.get("/benchmarks")).text
+
+
+async def test_formulario_novo_pre_popula_a_referencia(web: AsyncClient) -> None:
+    """CA-009.3: é o link 🏆 do dashboard que chega aqui."""
+    response = await web.get("/benchmarks/new", params={"url": SITE})
+
+    assert response.status_code == 200
+    assert f'value="{SITE}"' in response.text
+
+
+async def test_dashboard_tem_o_link_de_benchmark(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """T-009.7: o link pré-popula a URL de referência."""
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/jobs/j1")).text
+
+    assert 'id="benchmark-link"' in corpo
+    assert "/benchmarks/new?url=" in corpo
+
+
+async def test_navbar_tem_benchmarks(web: AsyncClient) -> None:
+    assert '<a class="underline" href="/benchmarks">Benchmarks</a>' in (await web.get("/")).text
+
+
+async def test_criar_benchmark_de_site_novo_enfileira_job(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    queue: SpyQueue,
+) -> None:
+    """CA-009.1 — critério de conclusão da T-009.2."""
+    response = await web.post("/benchmarks", data={"url": "https://novo.com", "name": "Novo"})
+
+    assert response.status_code == 303
+    criado = next(iter(benchmarks.benchmarks.values()))
+    assert response.headers["location"] == f"/benchmarks/{criado.id}"
+    assert len(jobs.jobs) == 1
+    assert next(iter(jobs.jobs.values())).status is JobStatus.PENDING
+    assert queue.notified == 1
+
+
+async def test_criar_benchmark_de_site_analisado_nao_enfileira(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    queue: SpyQueue,
+) -> None:
+    await _seed(jobs, pages)
+
+    response = await web.post("/benchmarks", data={"url": SITE, "name": ""})
+
+    assert response.status_code == 303
+    assert len(jobs.jobs) == 1  # só o job que já existia
+    assert queue.notified == 0
+
+
+async def test_criar_benchmark_com_url_bloqueada_devolve_400(
+    web_app: FastAPI, web: AsyncClient, benchmarks: InMemoryBenchmarkRepository
+) -> None:
+    """CA-001.2: a criação pode disparar um crawl, então a URL é checada aqui."""
+    web_app.dependency_overrides[get_host_resolver] = lambda: StubResolver(default=("127.0.0.1",))
+
+    response = await web.post("/benchmarks", data={"url": "http://interno/", "name": "x"})
+
+    assert response.status_code == 400
+    assert 'id="benchmark-error"' in response.text
+    assert benchmarks.benchmarks == {}
+
+
+async def test_relatorio_mostra_tabela_gaps_oportunidades_e_vantagens(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-009.2 e CA-009.3 verificadas no HTML."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    response = await web.get("/benchmarks/b1")
+    corpo = response.text
+
+    assert response.status_code == 200
+    assert 'id="benchmark-table"' in corpo
+    assert 'data-criterion="cite_sources"' in corpo
+    assert 'id="opportunities"' in corpo
+    assert 'id="advantages"' in corpo
+    assert PROXY_LABEL in corpo
+
+
+async def test_relatorio_colore_as_barras_por_faixa(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-009.2: verde ≥ 65, amarelo ≥ 40, vermelho abaixo."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    corpo = (await web.get("/benchmarks/b1")).text
+
+    assert "bg-emerald-500" in corpo  # o concorrente tem 95 em cite_sources
+    assert "bg-slate-300" in corpo  # critérios sem medição
+
+
+async def test_relatorio_acompanha_concorrente_em_andamento(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-009.2: status em tempo real, com link para a tela de progresso."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+    await jobs.add(
+        Job(
+            id="j3",
+            url="https://lento.com/",
+            status=JobStatus.CRAWLING,
+            created_at=datetime(2026, 12, 14, 9, 10, tzinfo=UTC),
+        )
+    )
+    await benchmarks.add_competitor(
+        BenchmarkCompetitor(
+            id="c2",
+            benchmark_id="b1",
+            url="https://lento.com/",
+            job_id="j3",
+            created_at=datetime(2026, 12, 14, 9, 10, tzinfo=UTC),
+        )
+    )
+
+    corpo = (await web.get("/benchmarks/b1")).text
+
+    assert 'id="benchmark-pending"' in corpo
+    assert 'hx-trigger="every' in corpo
+    assert "/jobs/j3/progress" in corpo
+
+
+async def test_relatorio_sem_concorrente_explica(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _seed(jobs, pages)
+    await benchmarks.add(
+        Benchmark(id="b2", name="Sozinho", reference_url=SITE, reference_job_id="j1")
+    )
+
+    corpo = (await web.get("/benchmarks/b2")).text
+
+    assert 'id="benchmark-incomparable"' in corpo
+    assert 'id="benchmark-table"' not in corpo
+
+
+async def test_relatorio_de_benchmark_inexistente_e_404(web: AsyncClient) -> None:
+    assert (await web.get("/benchmarks/nao-existe")).status_code == 404
+
+
+async def test_adicionar_concorrente_enfileira_e_redireciona(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    queue: SpyQueue,
+) -> None:
+    """CA-009.1: cadastra e analisa em background."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    response = await web.post("/benchmarks/b1/competitors", data={"url": "https://outro.com"})
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/benchmarks/b1"
+    assert len(await benchmarks.list_competitors("b1")) == 2
+    assert queue.notified == 1
+
+
+async def test_adicionar_concorrente_com_url_bloqueada_devolve_400(
+    web_app: FastAPI,
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _benchmark_pronto(benchmarks, jobs, pages)
+    web_app.dependency_overrides[get_host_resolver] = lambda: StubResolver(default=("127.0.0.1",))
+
+    response = await web.post("/benchmarks/b1/competitors", data={"url": "http://interno/"})
+
+    assert response.status_code == 400
+    assert 'id="benchmark-error"' in response.text
+    assert len(await benchmarks.list_competitors("b1")) == 1
+
+
+async def test_adicionar_concorrente_repetido_devolve_400(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    response = await web.post("/benchmarks/b1/competitors", data={"url": "https://rival.com/"})
+
+    assert response.status_code == 400
+    assert 'id="benchmark-error"' in response.text
+    assert len(await benchmarks.list_competitors("b1")) == 1
+
+
+async def test_adicionar_concorrente_em_benchmark_inexistente_e_404(
+    web: AsyncClient,
+) -> None:
+    response = await web.post(
+        "/benchmarks/nao-existe/competitors", data={"url": "https://outro.com"}
+    )
+
+    assert response.status_code == 404
+
+
+async def test_excluir_concorrente(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    response = await web.post("/benchmarks/b1/competitors/c1/delete")
+
+    assert response.status_code == 303
+    assert await benchmarks.list_competitors("b1") == []
+    assert "j2" in jobs.jobs  # o job do concorrente continua sendo uma análise
+
+
+async def test_excluir_concorrente_inexistente_e_404(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    assert (await web.post("/benchmarks/b1/competitors/nao-existe/delete")).status_code == 404
+
+
+async def test_excluir_benchmark_leva_os_concorrentes(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    response = await web.post("/benchmarks/b1/delete")
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/benchmarks"
+    assert benchmarks.benchmarks == {}
+    assert benchmarks.competitors == {}
+
+
+async def test_excluir_benchmark_inexistente_e_404(web: AsyncClient) -> None:
+    assert (await web.post("/benchmarks/nao-existe/delete")).status_code == 404
+
+
+async def test_export_pdf_do_benchmark(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-009.4: sempre disponível, sem verificação de plano."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    response = await web.get("/benchmarks/b1/export")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    assert "geo-analyzer-benchmark-b1.pdf" in response.headers["content-disposition"]
+    assert response.content.startswith(b"%PDF-")
+
+
+async def test_export_pdf_de_benchmark_inexistente_e_404(web: AsyncClient) -> None:
+    assert (await web.get("/benchmarks/nao-existe/export")).status_code == 404
+
+
+# --------------------------------- benchmark com sites já analisados (CA-009.1)
+
+
+async def test_form_novo_oferece_os_sites_ja_analisados(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """A tela diz, e mostra, quais sites entram sem nova análise."""
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/benchmarks/new")).text
+
+    assert f'data-analyzed-url="{SITE}"' in corpo
+    assert "já analisou" in corpo
+    assert "sem nova análise" in corpo
+
+
+async def test_form_novo_sem_analise_nao_mostra_a_lista(web: AsyncClient) -> None:
+    corpo = (await web.get("/benchmarks/new")).text
+
+    assert "data-analyzed-sites" not in corpo
+    assert 'id="reference-url"' in corpo
+
+
+async def test_tela_do_benchmark_oferece_sites_ja_analisados(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """O formulário de concorrente explica o reaproveitamento e lista os candidatos."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+    await jobs.add(
+        Job(
+            id="j9",
+            url="https://terceiro.com/",
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 12, 11, 9, 0, tzinfo=UTC),
+            finished_at=datetime(2026, 12, 11, 9, 30, tzinfo=UTC),
+        )
+    )
+
+    corpo = (await web.get("/benchmarks/b1")).text
+
+    assert 'data-analyzed-url="https://terceiro.com/"' in corpo
+    assert "entra na hora" in corpo
+    assert 'id="competitor-url"' in corpo
+
+
+async def test_tela_do_benchmark_nao_oferece_quem_ja_esta_nela(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """Oferecer a referência ou um concorrente já cadastrado é oferecer erro."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    corpo = (await web.get("/benchmarks/b1")).text
+
+    assert f'data-analyzed-url="{SITE}"' not in corpo
+    assert 'data-analyzed-url="https://rival.com/"' not in corpo
+
+
+async def test_concorrente_ja_analisado_nao_enfileira_nem_acorda_o_worker(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    queue: SpyQueue,
+) -> None:
+    """O caso pedido: comparar sites que já foram analisados, sem novo crawl."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+    await jobs.add(
+        Job(
+            id="j9",
+            url="https://terceiro.com/",
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 12, 11, 9, 0, tzinfo=UTC),
+        )
+    )
+    antes = len(jobs.jobs)
+
+    response = await web.post("/benchmarks/b1/competitors", data={"url": "https://terceiro.com/"})
+
+    assert response.status_code == 303
+    assert len(jobs.jobs) == antes, "nenhum job novo"
+    assert queue.notified == 0
+    competidores = await benchmarks.list_competitors("b1")
+    assert competidores[-1].job_id == "j9"
+
+
+async def test_marcar_analisar_de_novo_enfileira(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    queue: SpyQueue,
+) -> None:
+    await _benchmark_pronto(benchmarks, jobs, pages)
+    await jobs.add(
+        Job(
+            id="j9",
+            url="https://terceiro.com/",
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 12, 11, 9, 0, tzinfo=UTC),
+        )
+    )
+    antes = len(jobs.jobs)
+
+    response = await web.post(
+        "/benchmarks/b1/competitors",
+        data={"url": "https://terceiro.com/", "reanalyze": "true"},
+    )
+
+    assert response.status_code == 303
+    assert len(jobs.jobs) == antes + 1
+    assert queue.notified == 1
+
+
+async def test_criar_benchmark_com_analisar_de_novo_enfileira(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    queue: SpyQueue,
+) -> None:
+    await _seed(jobs, pages)
+
+    response = await web.post("/benchmarks", data={"url": SITE, "name": "", "reanalyze": "true"})
+
+    assert response.status_code == 303
+    assert len(jobs.jobs) == 2
+    assert queue.notified == 1
+
+
+async def test_card_do_participante_mostra_a_data_da_analise(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """Análise reaproveitada pode ser antiga: a data tem de estar à vista."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+
+    corpo = (await web.get("/benchmarks/b1")).text
+
+    assert "análise de" in corpo
+
+
+async def test_formulario_de_concorrente_fica_fora_do_bloco_atualizado(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """O poll troca `#benchmark-report` inteiro: formulário lá dentro perderia o
+    endereço digitado e a caixa marcada a cada 5 segundos."""
+    await _benchmark_pronto(benchmarks, jobs, pages)
+    await jobs.add(
+        Job(
+            id="j3",
+            url="https://lento.com/",
+            status=JobStatus.CRAWLING,
+            created_at=datetime(2026, 12, 14, 9, 10, tzinfo=UTC),
+        )
+    )
+    await benchmarks.add_competitor(
+        BenchmarkCompetitor(
+            id="c2",
+            benchmark_id="b1",
+            url="https://lento.com/",
+            job_id="j3",
+            created_at=datetime(2026, 12, 14, 9, 10, tzinfo=UTC),
+        )
+    )
+
+    corpo = (await web.get("/benchmarks/b1")).text
+
+    assert 'hx-trigger="every' in corpo, "o acompanhamento está ligado neste cenário"
+    assert not _dentro_de(corpo, "benchmark-report", "competitor-url")
+    # o que muda com a análise continua dentro do bloco trocado
+    assert _dentro_de(corpo, "benchmark-report", "benchmark-table")
+
+
+def _dentro_de(corpo: str, ancestral_id: str, filho_id: str) -> bool:
+    """O elemento `filho_id` está dentro de `ancestral_id` na árvore do HTML?
+
+    Contar `</div>` não serve: a pergunta é de aninhamento, e o documento tem
+    dezenas de divs equilibradas entre os dois pontos.
+    """
+    from html.parser import HTMLParser
+
+    class Arvore(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.pilha: list[str | None] = []
+            self.dentro = False
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag in {"input", "br", "img", "meta", "link", "hr"}:
+                if dict(attrs).get("id") == filho_id and ancestral_id in self.pilha:
+                    self.dentro = True
+                return
+            identificador = dict(attrs).get("id")
+            if identificador == filho_id and ancestral_id in self.pilha:
+                self.dentro = True
+            self.pilha.append(identificador)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag not in {"input", "br", "img", "meta", "link", "hr"} and self.pilha:
+                self.pilha.pop()
+
+    arvore = Arvore()
+    arvore.feed(corpo)
+    return arvore.dentro
+
+
+async def test_adicionar_a_propria_referencia_como_concorrente_devolve_400(
+    web: AsyncClient,
+    benchmarks: InMemoryBenchmarkRepository,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _benchmark_pronto(benchmarks, jobs, pages)
+    antes = len(jobs.jobs)
+
+    response = await web.post("/benchmarks/b1/competitors", data={"url": SITE})
+
+    assert response.status_code == 400
+    assert 'id="benchmark-error"' in response.text
+    assert len(await benchmarks.list_competitors("b1")) == 1
+    assert len(jobs.jobs) == antes

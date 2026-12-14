@@ -21,3 +21,7 @@ class JobAlreadyFinished(ApplicationError):
 
 class JobNotAwaitingSelection(ApplicationError):
     """Job que nao espera selecao de paginas: ja seguiu, foi cancelado ou terminou."""
+
+
+class BenchmarkNotFound(ApplicationError):
+    """Nenhum benchmark com o id informado (CA-009.1)."""

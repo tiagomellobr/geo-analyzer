@@ -18,6 +18,22 @@ from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.errors import EmptySelection, InvalidStatusTransition
 
 
+@dataclass(frozen=True, slots=True)
+class AnalyzedSite:
+    """Um site que ja tem analise concluida, para escolher sem digitar a URL.
+
+    Existe porque montar um benchmark a partir do que ja foi analisado e o caso
+    comum: quem acabou de analisar o proprio site e tres concorrentes nao deveria
+    disparar quatro crawls de novo para compara-los.
+    """
+
+    url: str
+    last_analyzed_at: datetime | None
+    """Quando terminou a analise concluida mais recente deste site."""
+    runs: int = 1
+    """Quantas execucoes concluidas o site tem."""
+
+
 class JobStatus(StrEnum):
     """Estados do job (CA-006.1, CA-012.1, CA-013.1)."""
 

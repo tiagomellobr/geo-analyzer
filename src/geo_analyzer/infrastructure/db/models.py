@@ -266,3 +266,49 @@ class ScheduledAnalysisRow(Base):
     "ultima execucao", e isso nao se deduz de `jobs`: as execucoes manuais do
     mesmo site estao lado a lado com as agendadas e nada as distingue la.
     """
+
+
+class BenchmarkRow(Base):
+    """Um benchmark competitivo (CA-009.1).
+
+    Sem escopo de usuario ou organizacao: o sistema e single-user (premissa
+    global 2), entao `GET /benchmarks` lista todos.
+    """
+
+    __tablename__ = "benchmarks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    reference_url: Mapped[str] = mapped_column(Text, nullable=False)
+    reference_job_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    """`SET NULL`, nao CASCADE: excluir um job e uma acao sobre a analise
+    (CA-001.10), e nao um pedido para apagar a comparacao inteira. O benchmark
+    sobrevive sem numeros e volta a ter quando o site for reanalisado."""
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+
+
+class BenchmarkCompetitorRow(Base):
+    """Um concorrente de um benchmark (CA-009.1).
+
+    Unico por `(benchmark_id, url)`: o mesmo concorrente duas vezes duplicaria
+    uma coluna identica na tabela comparativa e dobraria o crawl do site dele.
+    """
+
+    __tablename__ = "benchmark_competitors"
+    __table_args__ = (UniqueConstraint("benchmark_id", "url", name="uq_benchmark_competitors_url"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    benchmark_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("benchmarks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    job_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

@@ -15,6 +15,11 @@ from geo_analyzer.application.queries.action_plan import (
     INFORMATIVE_BLOCK_NOTE,
     INFORMATIVE_BLOCK_TITLE,
 )
+from geo_analyzer.application.queries.benchmark import (
+    ADVANTAGE_MIN_SCORE,
+    GAP_THRESHOLD,
+    bar_class,
+)
 from geo_analyzer.domain.criteria.catalog import CATALOG
 from geo_analyzer.domain.criteria.score import PROXY_LABEL, SCORE_TYPE
 from geo_analyzer.domain.entities.criterion import CriterionKind
@@ -73,6 +78,14 @@ def criterion_kind(name: str) -> str:
     return CriterionKind.INFORMATIVE.value
 
 
+def criterion_effort(name: str) -> str:
+    """Esforco estimado de implementacao do criterio, vindo do catalogo (CA-008.1)."""
+    for criterion, spec in CATALOG.items():
+        if criterion.value == name:
+            return spec.effort
+    return "medio"
+
+
 def format_moment(moment: datetime | None) -> str:
     """Data e hora legiveis, ou travessao.
 
@@ -115,6 +128,7 @@ def build_templates() -> Jinja2Templates:
         BADGE_LABELS=BADGE_LABELS,
         criterion_label=criterion_label,
         criterion_kind=criterion_kind,
+        criterion_effort=criterion_effort,
         format_moment=format_moment,
         format_delta=format_delta,
         format_points=format_points,
@@ -125,5 +139,10 @@ def build_templates() -> Jinja2Templates:
         FABRICATION_NOTICE=FABRICATION_NOTICE,
         INFORMATIVE_TITLE=INFORMATIVE_BLOCK_TITLE,
         INFORMATIVE_NOTE=INFORMATIVE_BLOCK_NOTE,
+        # CA-009.2/CA-009.3: a cor da barra e os cortes do benchmark sao regra
+        # testada na query, nao condicional no Jinja.
+        bar_class=bar_class,
+        GAP_THRESHOLD=GAP_THRESHOLD,
+        ADVANTAGE_MIN_SCORE=ADVANTAGE_MIN_SCORE,
     )
     return templates

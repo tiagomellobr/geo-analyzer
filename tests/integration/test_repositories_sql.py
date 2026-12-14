@@ -17,6 +17,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
@@ -24,9 +25,11 @@ from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
-from geo_analyzer.domain.errors import ScheduleAlreadyExists
+from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
 from geo_analyzer.infrastructure.db.engine import create_session_factory
 from geo_analyzer.infrastructure.db.models import (
+    BenchmarkCompetitorRow,
+    BenchmarkRow,
     CriterionResultRow,
     JobDiscoveredUrlRow,
     JobRow,
@@ -36,6 +39,7 @@ from geo_analyzer.infrastructure.db.models import (
     ScheduledAnalysisRow,
 )
 from geo_analyzer.infrastructure.db.repositories import (
+    SqlBenchmarkRepository,
     SqlJobRepository,
     SqlPageRepository,
     SqlRewriteSuggestionRepository,
@@ -62,6 +66,8 @@ async def session_factory(
             JobDiscoveredUrlRow.__table__,
             ScheduledAnalysisRow.__table__,
             RewriteSuggestionRow.__table__,
+            BenchmarkRow.__table__,
+            BenchmarkCompetitorRow.__table__,
         ):
             await conn.run_sync(table.create, checkfirst=True)
 
@@ -74,6 +80,9 @@ async def session_factory(
             delete(ScheduledAnalysisRow).where(
                 ScheduledAnalysisRow.site_url.like("https://repo-test%")
             )
+        )
+        await session.execute(
+            delete(BenchmarkRow).where(BenchmarkRow.reference_url.like("https://repo-test%"))
         )
         await session.commit()
 
@@ -960,3 +969,263 @@ async def test_excluir_job_leva_as_sugestoes(
             .all()
         )
     assert restantes == []
+
+
+# ------------------------------------------------------------------ benchmarks (SPEC-009)
+
+
+async def _benchmark_com_analise(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    job_id: str = "bench-j1",
+    reference_url: str = SITE,
+) -> Benchmark:
+    """Um job concluido e um benchmark que aponta para ele."""
+    await SqlJobRepository(session_factory).add(
+        _job(job_id, url=reference_url, status=JobStatus.COMPLETED)
+    )
+    return await SqlBenchmarkRepository(session_factory).add(
+        Benchmark(
+            id=f"b-{job_id}",
+            name="Benchmark de teste",
+            reference_url=reference_url,
+            reference_job_id=job_id,
+            created_at=AGORA,
+        )
+    )
+
+
+async def test_benchmark_round_trip(session_factory: async_sessionmaker[AsyncSession]) -> None:
+    repo = SqlBenchmarkRepository(session_factory)
+
+    criado = await _benchmark_com_analise(session_factory)
+    recuperado = await repo.get(criado.id)
+
+    assert recuperado is not None
+    assert recuperado.name == "Benchmark de teste"
+    assert recuperado.reference_url == SITE
+    assert recuperado.reference_job_id == "bench-j1"
+
+
+async def test_list_all_mais_recente_primeiro(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlBenchmarkRepository(session_factory)
+    await repo.add(Benchmark(id="b-velho", name="velho", reference_url=SITE, created_at=AGORA))
+    await repo.add(
+        Benchmark(
+            id="b-novo",
+            name="novo",
+            reference_url=SITE,
+            created_at=AGORA + timedelta(hours=1),
+        )
+    )
+
+    listados = [item.id for item in await repo.list_all()]
+
+    assert listados.index("b-novo") < listados.index("b-velho")
+
+
+async def test_concorrente_duplicado_e_recusado(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A unicidade e `(benchmark_id, url)`, nao a URL global."""
+    repo = SqlBenchmarkRepository(session_factory)
+    benchmark = await _benchmark_com_analise(session_factory)
+    await repo.add_competitor(
+        BenchmarkCompetitor(
+            id="c1", benchmark_id=benchmark.id, url=f"{SITE}rival", created_at=AGORA
+        )
+    )
+
+    with pytest.raises(CompetitorAlreadyExists):
+        await repo.add_competitor(
+            BenchmarkCompetitor(
+                id="c2", benchmark_id=benchmark.id, url=f"{SITE}rival", created_at=AGORA
+            )
+        )
+
+
+async def test_delete_competitor_exige_o_benchmark_certo(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Id errado de benchmark nao apaga o concorrente de outro."""
+    repo = SqlBenchmarkRepository(session_factory)
+    benchmark = await _benchmark_com_analise(session_factory)
+    await repo.add_competitor(
+        BenchmarkCompetitor(
+            id="c1", benchmark_id=benchmark.id, url=f"{SITE}rival", created_at=AGORA
+        )
+    )
+
+    assert await repo.delete_competitor("outro-benchmark", "c1") is False
+    assert await repo.delete_competitor(benchmark.id, "c1") is True
+    assert await repo.list_competitors(benchmark.id) == []
+
+
+async def test_excluir_benchmark_leva_os_concorrentes(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CASCADE da FK: concorrente sem benchmark nao tem leitura possivel."""
+    repo = SqlBenchmarkRepository(session_factory)
+    benchmark = await _benchmark_com_analise(session_factory)
+    await repo.add_competitor(
+        BenchmarkCompetitor(
+            id="c1", benchmark_id=benchmark.id, url=f"{SITE}rival", created_at=AGORA
+        )
+    )
+
+    assert await repo.delete(benchmark.id) is True
+
+    async with session_factory() as session:
+        sobrou = (
+            (
+                await session.execute(
+                    select(BenchmarkCompetitorRow).where(BenchmarkCompetitorRow.id == "c1")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert sobrou == []
+
+
+async def test_excluir_job_nao_apaga_o_benchmark(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """`SET NULL`: excluir a analise (CA-001.10) nao apaga a comparacao."""
+    repo = SqlBenchmarkRepository(session_factory)
+    benchmark = await _benchmark_com_analise(session_factory)
+
+    assert await SqlJobRepository(session_factory).delete("bench-j1") is True
+    recuperado = await repo.get(benchmark.id)
+
+    assert recuperado is not None
+    assert recuperado.reference_job_id is None
+
+
+async def test_count_competitors_em_uma_consulta(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlBenchmarkRepository(session_factory)
+    com = await _benchmark_com_analise(session_factory)
+    sem = await repo.add(Benchmark(id="b-sem", name="sem", reference_url=SITE, created_at=AGORA))
+    for indice in range(2):
+        await repo.add_competitor(
+            BenchmarkCompetitor(
+                id=f"c{indice}",
+                benchmark_id=com.id,
+                url=f"{SITE}rival{indice}",
+                created_at=AGORA,
+            )
+        )
+
+    counts = await repo.count_competitors([com.id, sem.id])
+
+    assert counts == {com.id: 2}
+
+
+async def test_criterion_averages_ignora_pagina_com_erro(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-009.2 — criterio de conclusao da T-009.3.
+
+    Duas paginas analisadas (30 e 70) e uma que nao baixou, com o criterio
+    gravado em zero: a media tem de ser 50, nao 33,3.
+    """
+    jobs = SqlJobRepository(session_factory)
+    pages = SqlPageRepository(session_factory)
+    await jobs.add(_job("avg-j1", status=JobStatus.COMPLETED))
+
+    for page_id, score in (("avg-p1", 30.0), ("avg-p2", 70.0)):
+        await pages.add(
+            _page(page_id, "avg-j1", score=score),
+            [
+                CriterionResult(
+                    name=CriterionName.CITE_SOURCES,
+                    score=score,
+                    passed=score >= 50,
+                    details="ok",
+                )
+            ],
+        )
+    await pages.add(
+        replace(_page("avg-p3", "avg-j1"), fetch_error="HTTP 500"),
+        [
+            CriterionResult(
+                name=CriterionName.CITE_SOURCES,
+                score=0.0,
+                passed=False,
+                details="nao baixou",
+            )
+        ],
+    )
+
+    medias = await pages.get_job_criterion_averages("avg-j1")
+
+    assert medias[CriterionName.CITE_SOURCES] == pytest.approx(50.0)
+
+
+async def test_criterion_averages_de_job_sem_pagina_e_vazio(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Criterio que nenhuma pagina tem fica fora do mapa, nao vem com zero."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("avg-j2", status=JobStatus.COMPLETED))
+
+    medias = await SqlPageRepository(session_factory).get_job_criterion_averages("avg-j2")
+
+    assert medias == {}
+
+
+async def test_list_analyzed_sites_agrupa_por_url(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-009.1: a tela de benchmark oferece *sites*, nao execucoes."""
+    repo = SqlJobRepository(session_factory)
+    for indice, momento in enumerate((AGORA, AGORA - timedelta(days=2))):
+        await repo.add(
+            replace(
+                _job(f"sites-j{indice}", status=JobStatus.COMPLETED),
+                created_at=momento,
+                finished_at=momento,
+            )
+        )
+    await repo.add(
+        replace(
+            _job("sites-outro", url=f"{SITE}rival", status=JobStatus.COMPLETED),
+            created_at=AGORA - timedelta(days=1),
+            finished_at=AGORA - timedelta(days=1),
+        )
+    )
+    await repo.add(_job("sites-andando", url=f"{SITE}andando", status=JobStatus.CRAWLING))
+
+    sites = [
+        site
+        for site in await repo.list_analyzed_sites()
+        if site.url.startswith("https://repo-test")
+    ]
+
+    assert [site.url for site in sites] == [SITE, f"{SITE}rival"]
+    assert sites[0].runs == 2
+    assert all(f"{SITE}andando" != site.url for site in sites)
+
+
+async def test_set_competitor_job_exige_o_benchmark_certo(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Mesma regra do delete: id errado de benchmark nao toca o concorrente de outro."""
+    repo = SqlBenchmarkRepository(session_factory)
+    benchmark = await _benchmark_com_analise(session_factory)
+    await repo.add_competitor(
+        BenchmarkCompetitor(
+            id="c1", benchmark_id=benchmark.id, url=f"{SITE}rival", created_at=AGORA
+        )
+    )
+
+    assert await repo.set_competitor_job("outro-benchmark", "c1", "bench-j1") is None
+
+    atualizado = await repo.set_competitor_job(benchmark.id, "c1", "bench-j1")
+    assert atualizado is not None
+    assert atualizado.job_id == "bench-j1"
+    assert (await repo.list_competitors(benchmark.id))[0].job_id == "bench-j1"

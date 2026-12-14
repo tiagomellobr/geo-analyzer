@@ -7,12 +7,13 @@ testar os casos de uso com dublês em memoria.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Protocol
 
+from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
-from geo_analyzer.domain.entities.job import Job, JobStatus
+from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
@@ -67,6 +68,19 @@ class JobRepository(Protocol):
 
     async def list_discovered(self, job_id: str) -> Sequence[str]:
         """URLs descobertas do job, na ordem de descoberta (CA-006.4)."""
+        ...
+
+    async def list_analyzed_sites(self, *, limit: int = 50) -> Sequence[AnalyzedSite]:
+        """Sites com analise concluida, da mais recente para a mais antiga (CA-009.1).
+
+        Um registro por URL, nao um por job: a tela de benchmark oferece *sites*
+        para comparar, e um site reanalisado toda semana apareceria dezenas de
+        vezes na mesma lista.
+
+        Agregada no banco (`GROUP BY url`), nao filtrada em memoria sobre
+        `list_recent`: as execucoes mais recentes podem ser todas do mesmo site,
+        e a lista sairia com uma opcao so.
+        """
         ...
 
     async def previous_completed(self, site_url: str, *, before: datetime) -> Job | None:
@@ -165,6 +179,24 @@ class PageRepository(Protocol):
         """
         ...
 
+    async def get_job_criterion_averages(self, job_id: str) -> Mapping[CriterionName, float]:
+        """Media de cada criterio nas paginas analisadas do job (CA-009.2).
+
+        Base da tabela comparativa do benchmark. Paginas com `fetch_error`
+        ficam de fora, pela mesma razao de `average_scores`: pagina que nao
+        baixou nao tem criterio avaliado, e conta-la como zero faria o site
+        parecer pior por um problema de rede.
+
+        Devolve todos os criterios gravados, pontuaveis e nao pontuaveis; quem
+        chama escolhe quais mostrar. Criterio que nenhuma pagina tem fica
+        **fora** do mapa, em vez de vir com zero.
+
+        Nao filtra por status do job: a CA-009.2 fala de job concluido, e quem
+        tem a entidade `Job` na mao — o caso de uso — e que sabe disso. O
+        repositorio responde sobre as paginas que existem.
+        """
+        ...
+
 
 class RewriteSuggestionRepository(Protocol):
     """Sugestoes de reescrita geradas sob demanda (CA-008.2)."""
@@ -213,5 +245,60 @@ class ScheduleRepository(Protocol):
         que o agendamento e selecionado, de modo que dois workers nunca
         enfileiram a mesma reanalise. Devolve o estado **anterior** ao avanco,
         que e o que descreve a execucao a disparar.
+        """
+        ...
+
+
+class BenchmarkRepository(Protocol):
+    """Benchmarks competitivos e seus concorrentes (CA-009.1)."""
+
+    async def add(self, benchmark: Benchmark) -> Benchmark: ...
+
+    async def get(self, benchmark_id: str) -> Benchmark | None: ...
+
+    async def list_all(self) -> Sequence[Benchmark]:
+        """Todos os benchmarks, do mais recente para o mais antigo.
+
+        Sem escopo de usuario ou organizacao (premissa global 2).
+        """
+        ...
+
+    async def delete(self, benchmark_id: str) -> bool:
+        """Remove o benchmark e, em cascata, os concorrentes. True se existia."""
+        ...
+
+    async def add_competitor(self, competitor: BenchmarkCompetitor) -> BenchmarkCompetitor:
+        """Levanta `CompetitorAlreadyExists` se a URL ja esta no benchmark."""
+        ...
+
+    async def set_competitor_job(
+        self, benchmark_id: str, competitor_id: str, job_id: str
+    ) -> BenchmarkCompetitor | None:
+        """Aponta o concorrente para a analise que vai medi-lo. None se nao existe.
+
+        Existe para que o cadastro aconteca **antes** de qualquer crawl ser
+        disparado: um `POST` repetido do mesmo concorrente tem de ser recusado
+        pela chave unica sem ter enfileirado uma analise que ninguem vai ler.
+        """
+        ...
+
+    async def list_competitors(self, benchmark_id: str) -> Sequence[BenchmarkCompetitor]:
+        """Concorrentes do benchmark, na ordem em que foram cadastrados."""
+        ...
+
+    async def delete_competitor(self, benchmark_id: str, competitor_id: str) -> bool:
+        """Remove o concorrente **daquele** benchmark. True se existia.
+
+        O `benchmark_id` nao e decorativo: sem ele a rota aninhada apagaria o
+        concorrente de outro benchmark se recebesse o id errado.
+        """
+        ...
+
+    async def count_competitors(self, benchmark_ids: Sequence[str]) -> Mapping[str, int]:
+        """Quantos concorrentes cada benchmark tem, em uma consulta so.
+
+        A tela de listagem mostra esse numero por linha; uma consulta por
+        benchmark multiplicaria idas ao banco pelo tamanho da lista. Benchmark
+        sem concorrente fica fora do mapa.
         """
         ...

@@ -8,7 +8,7 @@ nenhum dos dois gerencie transacao.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -17,15 +17,18 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
-from geo_analyzer.domain.entities.job import Job, JobStatus
+from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
-from geo_analyzer.domain.errors import ScheduleAlreadyExists
+from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
 from geo_analyzer.infrastructure.db import mappers
 from geo_analyzer.infrastructure.db.models import (
+    BenchmarkCompetitorRow,
+    BenchmarkRow,
     CriterionResultRow,
     JobDiscoveredUrlRow,
     JobRow,
@@ -87,6 +90,28 @@ class SqlJobRepository:
             stmt = stmt.order_by(JobRow.created_at.desc()).limit(limit).offset(offset)
             rows = (await session.execute(stmt)).scalars().all()
             return [mappers.job_to_entity(row) for row in rows]
+
+    async def list_analyzed_sites(self, *, limit: int = 50) -> Sequence[AnalyzedSite]:
+        """Um registro por URL com job `completed`, do mais recente para o mais antigo.
+
+        `MAX(finished_at)` ordena, com `MAX(created_at)` de reserva: job antigo
+        pode nao ter `finished_at` gravado, e ordenar por NULL jogaria o site
+        para o fim da lista como se nunca tivesse sido analisado.
+        """
+        recencia = func.coalesce(func.max(JobRow.finished_at), func.max(JobRow.created_at))
+        stmt = (
+            select(JobRow.url, recencia.label("recencia"), func.count().label("runs"))
+            .where(JobRow.status == JobStatus.COMPLETED.value)
+            .group_by(JobRow.url)
+            .order_by(recencia.desc())
+            .limit(limit)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        return [
+            AnalyzedSite(url=url, last_analyzed_at=recente, runs=int(runs))
+            for url, recente, runs in rows
+        ]
 
     async def delete(self, job_id: str) -> bool:
         """Remove o job; `pages`, `criterion_results` e `job_skipped_urls` caem por CASCADE."""
@@ -313,6 +338,29 @@ class SqlPageRepository:
             rows = (await session.execute(stmt)).all()
             return {job_id: float(average) for job_id, average in rows if average is not None}
 
+    async def get_job_criterion_averages(self, job_id: str) -> Mapping[CriterionName, float]:
+        """Media por criterio nas paginas analisadas do job (CA-009.2).
+
+        Um `GROUP BY criterion` no banco, nao uma leitura de todos os
+        resultados para somar em Python: a tabela comparativa do benchmark
+        consulta um job por participante, e um site de 100 paginas traria 1300
+        linhas por coluna da tabela.
+
+        O `fetch_error IS NULL` e a regra que a CA pede explicitamente: pagina
+        que nao baixou nao tem criterio avaliado.
+        """
+        stmt = (
+            select(CriterionResultRow.criterion, func.avg(CriterionResultRow.score))
+            .join(PageRow, PageRow.id == CriterionResultRow.page_id)
+            .where(PageRow.job_id == job_id, PageRow.fetch_error.is_(None))
+            .group_by(CriterionResultRow.criterion)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        return {
+            CriterionName(name): float(average) for name, average in rows if average is not None
+        }
+
 
 class SqlRewriteSuggestionRepository:
     """Sugestoes de reescrita em PostgreSQL (CA-008.2)."""
@@ -503,3 +551,107 @@ class SqlScheduleRepository:
                 mappers.apply_schedule_to_row(schedule.after_run(now), row)
             await session.flush()
             return claimed
+
+
+COMPETITOR_URL_UNIQUE = "uq_benchmark_competitors_url"
+"""Nome da constraint que o `add_competitor` traduz em `CompetitorAlreadyExists`."""
+
+
+class SqlBenchmarkRepository:
+    """Benchmarks competitivos em PostgreSQL (CA-009.1)."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def add(self, benchmark: Benchmark) -> Benchmark:
+        async with self._session_factory() as session, session.begin():
+            row = mappers.benchmark_to_row(benchmark)
+            session.add(row)
+            await session.flush()
+            return mappers.benchmark_to_entity(row)
+
+    async def get(self, benchmark_id: str) -> Benchmark | None:
+        async with self._session_factory() as session:
+            row = await session.get(BenchmarkRow, benchmark_id)
+            return mappers.benchmark_to_entity(row) if row else None
+
+    async def list_all(self) -> Sequence[Benchmark]:
+        """Mais recente primeiro, com o `id` desempatando dentro do mesmo instante."""
+        async with self._session_factory() as session:
+            stmt = select(BenchmarkRow).order_by(
+                BenchmarkRow.created_at.desc(), BenchmarkRow.id.desc()
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.benchmark_to_entity(row) for row in rows]
+
+    async def delete(self, benchmark_id: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(delete(BenchmarkRow).where(BenchmarkRow.id == benchmark_id)),
+            )
+            return bool(result.rowcount)
+
+    async def add_competitor(self, competitor: BenchmarkCompetitor) -> BenchmarkCompetitor:
+        """A unicidade e a propria constraint, como no `add` dos agendamentos.
+
+        Um `SELECT` antes do `INSERT` deixaria a janela em que dois cliques
+        seguidos no mesmo formulario inserem a mesma URL duas vezes.
+        """
+        try:
+            async with self._session_factory() as session, session.begin():
+                row = mappers.competitor_to_row(competitor)
+                session.add(row)
+                await session.flush()
+                return mappers.competitor_to_entity(row)
+        except IntegrityError as exc:
+            if not _violates(exc, COMPETITOR_URL_UNIQUE):
+                raise
+            raise CompetitorAlreadyExists(f"{competitor.url} ja esta neste benchmark") from exc
+
+    async def set_competitor_job(
+        self, benchmark_id: str, competitor_id: str, job_id: str
+    ) -> BenchmarkCompetitor | None:
+        """Grava o job do concorrente **daquele** benchmark, como o delete."""
+        async with self._session_factory() as session, session.begin():
+            row = await session.get(BenchmarkCompetitorRow, competitor_id)
+            if row is None or row.benchmark_id != benchmark_id:
+                return None
+            row.job_id = job_id
+            await session.flush()
+            return mappers.competitor_to_entity(row)
+
+    async def list_competitors(self, benchmark_id: str) -> Sequence[BenchmarkCompetitor]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(BenchmarkCompetitorRow)
+                .where(BenchmarkCompetitorRow.benchmark_id == benchmark_id)
+                .order_by(BenchmarkCompetitorRow.created_at, BenchmarkCompetitorRow.id)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.competitor_to_entity(row) for row in rows]
+
+    async def delete_competitor(self, benchmark_id: str, competitor_id: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(
+                    delete(BenchmarkCompetitorRow).where(
+                        BenchmarkCompetitorRow.id == competitor_id,
+                        BenchmarkCompetitorRow.benchmark_id == benchmark_id,
+                    )
+                ),
+            )
+            return bool(result.rowcount)
+
+    async def count_competitors(self, benchmark_ids: Sequence[str]) -> Mapping[str, int]:
+        if not benchmark_ids:
+            return {}
+        stmt = (
+            select(BenchmarkCompetitorRow.benchmark_id, func.count())
+            .where(BenchmarkCompetitorRow.benchmark_id.in_(list(benchmark_ids)))
+            .group_by(BenchmarkCompetitorRow.benchmark_id)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+            return {benchmark_id: int(total) for benchmark_id, total in rows}

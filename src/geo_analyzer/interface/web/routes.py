@@ -17,14 +17,25 @@ from typing import Annotated
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from geo_analyzer.application.errors import JobNotAwaitingSelection, JobNotFound
+from geo_analyzer.application.errors import (
+    BenchmarkNotFound,
+    JobNotAwaitingSelection,
+    JobNotFound,
+)
 from geo_analyzer.application.queries.action_plan import build_action_plan
+from geo_analyzer.application.queries.benchmark import GapAnalysis, host_label
 from geo_analyzer.application.queries.dashboard import build_dashboard
 from geo_analyzer.application.queries.history import build_history
 from geo_analyzer.application.queries.select_pages import build_select_pages
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
+from geo_analyzer.application.use_cases.benchmarks import (
+    AddCompetitorUseCase,
+    BuildBenchmarkReportUseCase,
+    CreateBenchmarkUseCase,
+    competitor_counts,
+)
 from geo_analyzer.application.use_cases.compare_jobs import CompareJobsUseCase, is_comparable
 from geo_analyzer.application.use_cases.generate_rewrite import (
     GenerateRewriteUseCase,
@@ -38,11 +49,14 @@ from geo_analyzer.domain.criteria.catalog import (
     scored_names,
 )
 from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, available_profiles
+from geo_analyzer.domain.entities.benchmark import Benchmark
 from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.schedule import Frequency, parse_frequency
 from geo_analyzer.domain.errors import (
+    CompetitorAlreadyExists,
+    CompetitorIsReference,
     EmptySelection,
     ScheduleAlreadyExists,
     UnknownFrequency,
@@ -50,9 +64,11 @@ from geo_analyzer.domain.errors import (
 )
 from geo_analyzer.domain.rank_advice import parse_rank, rank_options
 from geo_analyzer.infrastructure.http.fetcher import HttpxHtmlFetcher
+from geo_analyzer.infrastructure.pdf import benchmark as pdf_benchmark
 from geo_analyzer.infrastructure.svg.sparkline import render_sparkline
 from geo_analyzer.interface.deadline import within
 from geo_analyzer.interface.deps import (
+    BenchmarkRepositoryDep,
     HostResolverDep,
     JobRepositoryDep,
     LlmGatewayDep,
@@ -143,6 +159,15 @@ tabela deixa de ser legivel e a sparkline, de ter forma."""
 FREQUENCY_LABELS: tuple[tuple[str, str], ...] = tuple(
     (item.value, item.label) for item in Frequency
 )
+
+ANALYZED_SITES_LIMIT = 50
+"""Sites ja analisados oferecidos nas telas de benchmark (CA-009.1). Alem disso a
+lista deixa de ser escolhivel e vira rolagem."""
+
+BENCHMARK_POLL_SECS = 5
+"""Intervalo com que a tela do benchmark se atualiza enquanto ha job em andamento
+(CA-009.2). Mais curto que isso so consulta o banco mais vezes: o passo de um
+job e de segundos, nao de milissegundos."""
 
 
 @router.get("/")
@@ -575,6 +600,199 @@ async def toggle_schedule(schedule_id: str, schedules: ScheduleRepositoryDep) ->
     return RedirectResponse("/schedules", status_code=303)
 
 
+@router.get("/benchmarks")
+async def benchmarks_page(request: Request, benchmarks: BenchmarkRepositoryDep) -> HTMLResponse:
+    """CA-009.1: todos os benchmarks, sem escopo de usuario ou organizacao."""
+    found = list(await benchmarks.list_all())
+    return templates.TemplateResponse(
+        request,
+        "benchmarks.html",
+        {"benchmarks": found, "counts": await competitor_counts(benchmarks, found)},
+    )
+
+
+@router.get("/benchmarks/new")
+async def new_benchmark_form(
+    request: Request, jobs: JobRepositoryDep, url: Annotated[str, Query()] = ""
+) -> HTMLResponse:
+    """CA-009.3: o link do dashboard chega aqui com a referencia pre-populada.
+
+    A tela tambem oferece os sites que **ja tem analise concluida**: montar um
+    benchmark sobre o que ja foi analisado e o caso comum, e digitar a URL de
+    novo so para o app descobrir que ja a conhece nao ajuda ninguem.
+    """
+    return templates.TemplateResponse(
+        request,
+        "benchmark_new.html",
+        {
+            "url": url,
+            "name": host_label(url) if url else "",
+            "analyzed_sites": await jobs.list_analyzed_sites(limit=ANALYZED_SITES_LIMIT),
+        },
+    )
+
+
+@router.post("/benchmarks", response_model=None)
+async def create_benchmark(
+    request: Request,
+    benchmarks: BenchmarkRepositoryDep,
+    jobs: JobRepositoryDep,
+    queue: QueueNotifierDep,
+    settings: SettingsDep,
+    resolver: HostResolverDep,
+    url: Annotated[str, Form()],
+    name: Annotated[str, Form()] = "",
+    reanalyze: Annotated[bool, Form()] = False,
+) -> HTMLResponse | RedirectResponse:
+    """CA-009.1: cria o benchmark reaproveitando a analise do site, se houver uma.
+
+    Sem analise concluida — ou com `reanalyze=true` — enfileira uma.
+
+    A URL passa pela checagem de SSRF da CA-001.2 pela mesma razao do
+    `POST /schedules`: a criacao pode disparar um crawl, e e aqui que da para
+    recusar o endereco antes de qualquer requisicao sair.
+    """
+    try:
+        normalized = await _validate(url, resolver=resolver, settings=settings)
+    except UrlPolicyError as exc:
+        return templates.TemplateResponse(
+            request,
+            "benchmark_new.html",
+            {
+                "url": url,
+                "name": name,
+                "reanalyze": reanalyze,
+                "analyzed_sites": await jobs.list_analyzed_sites(limit=ANALYZED_SITES_LIMIT),
+                "error": str(exc),
+            },
+            status_code=400,
+        )
+
+    use_case = CreateBenchmarkUseCase(
+        benchmarks=benchmarks, jobs=jobs, weight_profile=settings.WEIGHT_PROFILE
+    )
+    benchmark, job = await use_case.execute(name.strip(), normalized, reanalyze=reanalyze)
+    if job is not None and queue is not None:
+        queue.notify()
+    return RedirectResponse(f"/benchmarks/{benchmark.id}", status_code=303)
+
+
+@router.get("/benchmarks/{benchmark_id}")
+async def benchmark_report(
+    request: Request,
+    benchmark_id: str,
+    benchmarks: BenchmarkRepositoryDep,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+) -> HTMLResponse:
+    """CA-009.2 e CA-009.3: tabela comparativa, gaps, oportunidades e vantagens."""
+    return templates.TemplateResponse(
+        request,
+        "benchmark_report.html",
+        await _benchmark_context(benchmarks, jobs, pages, benchmark_id),
+    )
+
+
+@router.post("/benchmarks/{benchmark_id}/competitors", response_model=None)
+async def add_competitor(
+    request: Request,
+    benchmark_id: str,
+    benchmarks: BenchmarkRepositoryDep,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    queue: QueueNotifierDep,
+    settings: SettingsDep,
+    resolver: HostResolverDep,
+    url: Annotated[str, Form()],
+    reanalyze: Annotated[bool, Form()] = False,
+) -> HTMLResponse | RedirectResponse:
+    """CA-009.1: cadastra o concorrente reaproveitando a analise dele, se houver.
+
+    Site sem analise concluida — ou `reanalyze=true` — entra com uma analise
+    enfileirada em background.
+    """
+    try:
+        normalized = await _validate(url, resolver=resolver, settings=settings)
+    except UrlPolicyError as exc:
+        return await _report_with_error(
+            request, benchmarks, jobs, pages, benchmark_id, str(exc), url=url
+        )
+
+    use_case = AddCompetitorUseCase(
+        benchmarks=benchmarks, jobs=jobs, weight_profile=settings.WEIGHT_PROFILE
+    )
+    try:
+        _, job = await use_case.execute(benchmark_id, normalized, reanalyze=reanalyze)
+    except BenchmarkNotFound as exc:
+        raise HTTPException(status_code=404, detail="benchmark nao encontrado") from exc
+    except (CompetitorAlreadyExists, CompetitorIsReference) as exc:
+        return await _report_with_error(
+            request, benchmarks, jobs, pages, benchmark_id, str(exc), url=url
+        )
+
+    # So acorda o worker quando ha o que processar: com a analise reaproveitada
+    # nenhum job entrou na fila.
+    if job is not None and queue is not None:
+        queue.notify()
+    return RedirectResponse(f"/benchmarks/{benchmark_id}", status_code=303)
+
+
+@router.post("/benchmarks/{benchmark_id}/competitors/{competitor_id}/delete")
+async def delete_competitor(
+    benchmark_id: str,
+    competitor_id: str,
+    benchmarks: BenchmarkRepositoryDep,
+) -> RedirectResponse:
+    """CA-009.1. Excluir o concorrente nao toca no job que analisou o site dele.
+
+    O job continua na lista de analises, como qualquer outro: ele e uma analise
+    de verdade, e o usuario pode te-lo aberto em outra aba.
+    """
+    if not await benchmarks.delete_competitor(benchmark_id, competitor_id):
+        raise HTTPException(status_code=404, detail="concorrente nao encontrado")
+    return RedirectResponse(f"/benchmarks/{benchmark_id}", status_code=303)
+
+
+@router.post("/benchmarks/{benchmark_id}/delete")
+async def delete_benchmark(
+    benchmark_id: str, benchmarks: BenchmarkRepositoryDep
+) -> RedirectResponse:
+    """CA-009.1: exclusao em cascata; os concorrentes caem com o benchmark."""
+    if not await benchmarks.delete(benchmark_id):
+        raise HTTPException(status_code=404, detail="benchmark nao encontrado")
+    return RedirectResponse("/benchmarks", status_code=303)
+
+
+@router.get("/benchmarks/{benchmark_id}/export")
+async def export_benchmark(
+    benchmark_id: str,
+    benchmarks: BenchmarkRepositoryDep,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+) -> Response:
+    """CA-009.4: PDF com capa, tabela comparativa e analise de gaps.
+
+    Sempre disponivel, sem verificacao de plano (premissa global 2: nao ha
+    planos). **Sem cache**, ao contrario do PDF de job (CA-004.2): o conteudo do
+    benchmark muda a cada concorrente cadastrado e a cada analise que termina, e
+    o cache e chaveado e invalidado por `job_id`, que aqui nao identifica o
+    documento.
+    """
+    benchmark, analysis = await _report(benchmarks, jobs, pages, benchmark_id)
+    body = await asyncio.to_thread(
+        pdf_benchmark.render_benchmark_report, benchmark, analysis, datetime.now(UTC)
+    )
+    return Response(
+        content=body,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="geo-analyzer-benchmark-{benchmark_id}.pdf"'
+            )
+        },
+    )
+
+
 @router.post("/jobs/{job_id}/delete")
 async def delete_job(
     job_id: str, jobs: JobRepositoryDep, pdf_cache: PdfCacheDep
@@ -609,6 +827,71 @@ async def _validate(raw: str, *, resolver: HostResolverDep, settings: SettingsDe
         allow_private_hosts=settings.ALLOW_PRIVATE_HOSTS,
     )
     return normalized
+
+
+async def _benchmark_context(
+    benchmarks: BenchmarkRepositoryDep,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    benchmark_id: str,
+) -> dict[str, object]:
+    """Contexto da tela do benchmark, usado pelo GET e pela reexibicao com erro.
+
+    `analyzed_sites` traz os sites com analise concluida que ainda **nao** estao
+    neste benchmark: oferecer a referencia ou um concorrente ja cadastrado seria
+    oferecer um clique que so pode dar erro.
+    """
+    benchmark, analysis = await _report(benchmarks, jobs, pages, benchmark_id)
+    presentes = {benchmark.reference_url, *(item.url for item in analysis.competitors)}
+    return {
+        "benchmark": benchmark,
+        "view": analysis,
+        "poll_secs": BENCHMARK_POLL_SECS,
+        "status_labels": STATUS_LABELS,
+        "analyzed_sites": [
+            site
+            for site in await jobs.list_analyzed_sites(limit=ANALYZED_SITES_LIMIT)
+            if site.url not in presentes
+        ],
+    }
+
+
+async def _report(
+    benchmarks: BenchmarkRepositoryDep,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    benchmark_id: str,
+) -> tuple[Benchmark, GapAnalysis]:
+    """O benchmark e a comparacao dele, ou 404."""
+    use_case = BuildBenchmarkReportUseCase(benchmarks=benchmarks, jobs=jobs, pages=pages)
+    try:
+        return await use_case.execute(benchmark_id)
+    except BenchmarkNotFound as exc:
+        raise HTTPException(status_code=404, detail="benchmark nao encontrado") from exc
+
+
+async def _report_with_error(
+    request: Request,
+    benchmarks: BenchmarkRepositoryDep,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    benchmark_id: str,
+    error: str,
+    *,
+    url: str,
+) -> HTMLResponse:
+    """Reexibe a tela do benchmark com a mensagem inline e 400.
+
+    Devolve a URL digitada: quem errou o endereco do concorrente nao tem por que
+    digita-lo de novo inteiro.
+    """
+    context = await _benchmark_context(benchmarks, jobs, pages, benchmark_id)
+    return templates.TemplateResponse(
+        request,
+        "benchmark_report.html",
+        {**context, "error": error, "url": url},
+        status_code=400,
+    )
 
 
 async def _schedules_with_error(

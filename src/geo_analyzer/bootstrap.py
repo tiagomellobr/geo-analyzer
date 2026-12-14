@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.infrastructure.db.engine import create_engine, create_session_factory
 from geo_analyzer.infrastructure.db.repositories import (
+    SqlBenchmarkRepository,
     SqlJobRepository,
     SqlPageRepository,
     SqlRewriteSuggestionRepository,
@@ -56,6 +57,7 @@ class Runtime:
     pages: SqlPageRepository
     schedules: SqlScheduleRepository
     rewrites: SqlRewriteSuggestionRepository
+    benchmarks: SqlBenchmarkRepository
     heartbeats: SqlWorkerHeartbeats
     llm_gateway: LlmGateway
     model_check: ModelCheck
@@ -89,6 +91,7 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
             pages=pages,
             schedules=SqlScheduleRepository(session_factory),
             rewrites=SqlRewriteSuggestionRepository(session_factory),
+            benchmarks=SqlBenchmarkRepository(session_factory),
             heartbeats=SqlWorkerHeartbeats(session_factory),
             llm_gateway=llm_gateway,
             model_check=model_check,

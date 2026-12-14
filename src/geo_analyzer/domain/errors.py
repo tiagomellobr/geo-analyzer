@@ -54,3 +54,23 @@ class ScheduleAlreadyExists(DomainError):
 
 class UnknownFrequency(DomainError, ValueError):
     """Periodicidade de agendamento inexistente."""
+
+
+class CompetitorAlreadyExists(DomainError):
+    """Este concorrente ja esta no benchmark (CA-009.1).
+
+    A chave unica e `(benchmark_id, url)`: o mesmo site duas vezes repetiria uma
+    coluna identica na tabela comparativa e dobraria o crawl sobre ele, sem
+    acrescentar informacao nenhuma. Mesma regra do `site_url` unico dos
+    agendamentos.
+    """
+
+
+class CompetitorIsReference(DomainError):
+    """O concorrente cadastrado e o proprio site de referencia (CA-009.1).
+
+    A tabela ganharia uma coluna identica a da referencia, com gap zero em todos
+    os criterios: nenhuma oportunidade, nenhuma vantagem e nenhuma informacao. A
+    lista de sites ja analisados nao oferece a referencia, mas o campo aceita
+    qualquer endereco digitado.
+    """

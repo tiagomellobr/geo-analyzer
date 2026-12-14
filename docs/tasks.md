@@ -26,14 +26,14 @@
 | Fase 6 | Seleção de Páginas | **7/7** | `concluída` ✔ |
 | Fase 7 | Histórico, Comparação e Agendamentos | **6/6** | `concluída` ✔ |
 | Fase 8 | Plano de Ação | **8/8** | `concluída` ✔ |
-| Fase 9 | Benchmark Competitivo | 0/7 | `não iniciada` |
+| Fase 9 | Benchmark Competitivo | **7/7** | `concluída` ✔ |
 | Fase 10 | Anotações e Acompanhamento | 0/5 | `não iniciada` |
 | Fase 11 | Fila de Jobs e Workers | 3/7 | `em andamento` (T-011.2, T-011.4, T-011.7 adiantadas na Fase 5; a fila ganhou o segundo estado pronto na Fase 6) |
 | Fase 12 | Controle de Crawling e Cancelamento | 0/11 | `não iniciada` |
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 2/20 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **70/145** | — |
+| **Total** | — | **77/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -918,34 +918,86 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-009 — Benchmark Competitivo
 
-- [ ] **T-009.1** Criar migração `0007_benchmarks`
+- [x] **T-009.1** Criar migração `0007_benchmarks`
   - `benchmarks(id, name, reference_url, reference_job_id, created_at)`, `benchmark_competitors(id, benchmark_id FK CASCADE, url, job_id, created_at)`
   - _Critério:_ migração sem erro
 
-- [ ] **T-009.2** Implementar rotas de benchmark
+- [x] **T-009.2** Implementar rotas de benchmark
   - `GET /benchmarks`, `GET /benchmarks/new`, `POST /benchmarks`, `POST /benchmarks/{id}/competitors`, `POST /benchmarks/{id}/competitors/{cid}/delete`, `POST /benchmarks/{id}/delete`
   - Listagem global (sem escopo de usuário/organização)
   - _Critério:_ CA-009.1 — criar benchmark de site não analisado enfileira job automaticamente
 
-- [ ] **T-009.3** Implementar `get_job_criterion_averages`
+- [x] **T-009.3** Implementar `get_job_criterion_averages`
   - Média dos 8 critérios pontuáveis de um job concluído; severidade média de `keyword_stuffing` exibida separadamente
   - _Critério (TDD):_ média correta ignorando páginas com erro de fetch
 
-- [ ] **T-009.4** Implementar `build_gaps_and_opportunities()`
+- [x] **T-009.4** Implementar `build_gaps_and_opportunities()`
   - `CriterionGap` por critério; ordenação por gap; oportunidades (gap > 10) e vantagens (score ≥ 55)
   - _Critério (TDD):_ CA-009.3 com dados sintéticos
 
-- [ ] **T-009.5** Criar templates `benchmarks.html`, `benchmark_new.html`, `benchmark_report.html`
+- [x] **T-009.5** Criar templates `benchmarks.html`, `benchmark_new.html`, `benchmark_report.html`
   - Barras de progresso coloridas (verde ≥ 65, amarelo ≥ 40, vermelho < 40); status em tempo real de concorrentes em andamento
   - _Critério:_ CA-009.2 verificado no HTML
 
-- [ ] **T-009.6** Implementar `GET /benchmarks/{id}/export` (PDF)
+- [x] **T-009.6** Implementar `GET /benchmarks/{id}/export` (PDF)
   - Capa, tabela comparativa e análise de gaps; sem verificação de plano
   - _Critério:_ CA-009.4 — PDF gerado com as três seções
 
-- [ ] **T-009.7** Adicionar link "🏆 Benchmark" no dashboard e "Benchmarks" na navbar
+- [x] **T-009.7** Adicionar link "🏆 Benchmark" no dashboard e "Benchmarks" na navbar
   - Pré-popula a URL de referência
   - _Critério:_ CA-009.3 verificado
+
+> **Fase 9 concluída.** `1161 testes passando`, `ruff` e `mypy --strict` limpos, migração
+> `0007_benchmarks` aplicada e revertida sem erro (`alembic check`: "No new upgrade operations
+> detected", head único). Verificada de ponta a ponta no app real, com dois sites locais — um
+> fraco em critérios GEO (`:8311`) e um com dados, citações e fontes (`:8312`):
+>
+> 1. criar benchmark de site **sem análise** enfileirou o job sozinho (log: "referencia sem
+>    analise, job … enfileirado") e a referência apareceu medida ao fim dele;
+> 2. criar benchmark de site **já analisado** reaproveitou o job, sem novo crawl;
+> 3. concorrente recém-adicionado apareceu como "análise em andamento" com link para
+>    `/jobs/{id}/progress` e a tela se atualizando a cada 5s; o aviso sumiu ao terminar;
+> 4. a tabela saiu ordenada pelo maior gap (`statistics_addition +100,0` → `unique_words +0,0`),
+>    com 7 oportunidades, 0 vantagens (a única liderança era um empate em 100) e o anti-padrão em
+>    bloco separado;
+> 5. PDF de 3 páginas com as três seções, acentuação correta e o rótulo de proxy;
+> 6. `POST /benchmarks` de `169.254.169.254` com `ALLOW_PRIVATE_HOSTS=false` devolveu 400 com a
+>    mensagem da CA-001.2; excluir o benchmark levou os concorrentes junto.
+>
+> **Correção vinda da volta no app real:** `host_label` devolvia só o host, e os dois sites de
+> teste — mesmo host, portas diferentes — ficaram com o rótulo `127.0.0.1` nas duas colunas da
+> tabela. A porta não padrão passou a entrar no rótulo.
+>
+> **Ajuste pedido depois da entrega (reaproveitar análises existentes):** o concorrente passou a
+> seguir a mesma regra da referência — reaproveita a execução `completed` mais recente do site e só
+> enfileira quando não há nenhuma. Antes ele **sempre** recrawleava, o que contrariava o caso de uso
+> principal: comparar sites que já foram analisados. Entraram com isso
+> `JobRepository.list_analyzed_sites` (um registro por URL concluída), os botões de site já
+> analisado nas duas telas, a caixa `Analisar de novo` e a data da análise em cada card e no PDF —
+> sem ela, número reaproveitado antigo pareceria número de agora. `1161 testes passando`; verificado
+> no app real com os dois sites locais já analisados: o benchmark saiu com a tabela pronta e
+> **nenhum job novo**, e `reanalyze=true` enfileirou um.
+>
+> **Auditoria da fase (revisão independente, 2026-12-14).** Os 7 critérios de conclusão e os 4 CA
+> conferidos contra o código, não contra o relato. Três defeitos encontrados e corrigidos:
+>
+> 1. **Job órfão no concorrente repetido** — `_resolve_job` rodava antes de `add_competitor`, então
+>    um duplo clique no formulário era recusado pela chave única **depois** de já ter enfileirado um
+>    crawl que ninguém leria. O cadastro passou a vir primeiro, com `job_id` nulo, e o job é apontado
+>    num segundo passo (`set_competitor_job`). Provado com teste que falhava antes (`2 == 1`) e
+>    confirmado no app real: POST repetido devolve 400 e a contagem de jobs não muda;
+> 2. **O poll apagava o formulário** — o `#benchmark-report` trocado a cada 5s continha o campo de
+>    URL e a caixa `Analisar de novo`, então quem digitasse enquanto uma análise rodava perdia o
+>    texto. O formulário saiu do bloco; um teste checa a **ancestralidade no HTML** (contar `</div>`
+>    não serve: há 82 divs equilibradas entre os dois pontos);
+> 3. **Referência como concorrente dela mesma** — era aceita e gerava uma coluna idêntica, com gap
+>    zero em todos os critérios: nenhuma oportunidade, nenhuma vantagem, nenhuma informação. Agora
+>    `CompetitorIsReference`, recusada com 400 inline e sem enfileirar nada.
+>
+> Também corrigidas as docstrings de `Benchmark.reference_job_id` e `BenchmarkCompetitor.job_id`,
+> que descreviam os casos de NULL de antes das mudanças. Verificado no final: `1161 testes
+> passando`, `ruff`/`mypy --strict` limpos, `alembic check` sem diferenças e head único, as 8 rotas
+> registradas com `/benchmarks/new` antes do path param.
 
 ---
 

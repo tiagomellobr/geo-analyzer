@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
@@ -18,6 +19,8 @@ from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.infrastructure.db.models import (
+    BenchmarkCompetitorRow,
+    BenchmarkRow,
     CriterionResultRow,
     JobRow,
     JobSkippedUrlRow,
@@ -219,4 +222,48 @@ def apply_schedule_to_row(
     row.last_run_at = schedule.last_run_at
     if schedule.created_at is not None:
         row.created_at = schedule.created_at
+    return row
+
+
+def benchmark_to_entity(row: BenchmarkRow) -> Benchmark:
+    return Benchmark(
+        id=row.id,
+        name=row.name,
+        reference_url=row.reference_url,
+        reference_job_id=row.reference_job_id,
+        created_at=row.created_at,
+    )
+
+
+def benchmark_to_row(benchmark: Benchmark) -> BenchmarkRow:
+    row = BenchmarkRow(
+        id=benchmark.id,
+        name=benchmark.name,
+        reference_url=benchmark.reference_url,
+        reference_job_id=benchmark.reference_job_id,
+    )
+    if benchmark.created_at is not None:
+        row.created_at = benchmark.created_at
+    return row
+
+
+def competitor_to_entity(row: BenchmarkCompetitorRow) -> BenchmarkCompetitor:
+    return BenchmarkCompetitor(
+        id=row.id,
+        benchmark_id=row.benchmark_id,
+        url=row.url,
+        job_id=row.job_id,
+        created_at=row.created_at,
+    )
+
+
+def competitor_to_row(competitor: BenchmarkCompetitor) -> BenchmarkCompetitorRow:
+    row = BenchmarkCompetitorRow(
+        id=competitor.id,
+        benchmark_id=competitor.benchmark_id,
+        url=competitor.url,
+        job_id=competitor.job_id,
+    )
+    if competitor.created_at is not None:
+        row.created_at = competitor.created_at
     return row
