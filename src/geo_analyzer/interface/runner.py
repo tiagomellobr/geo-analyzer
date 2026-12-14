@@ -1,8 +1,9 @@
-"""Disparo da analise a partir da borda HTTP.
+"""Execucao da analise de um job, montada a partir da configuracao.
 
-Fase 1 roda o job no proprio processo, em `BackgroundTasks`: a fila com worker
-dedicado e a Fase 11 (SPEC-011). O `AnalysisRunner` isola essa escolha, de modo
-que trocar background task por fila nao toque nas rotas.
+O `AnalysisRunner` isola *como* o job roda de *quem* pede que ele rode. Na Fase
+1 a borda HTTP o chamava em `BackgroundTasks`; desde a Fase 5 quem o chama e o
+`Worker`, que assume o job da fila — e a troca nao tocou nas rotas, que hoje so
+enfileiram (CA-011.1).
 """
 
 from __future__ import annotations

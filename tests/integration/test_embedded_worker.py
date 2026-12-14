@@ -18,7 +18,7 @@ import pytest
 import respx
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
+from sqlalchemy import delete, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from geo_analyzer.bootstrap import EXPOSED_WITHOUT_API_KEY_WARNING
@@ -156,6 +156,77 @@ async def test_shutdown_devolve_job_em_andamento_para_a_fila(
         assert await _status(clean_db, "em-andamento") is JobStatus.DISCOVERING
 
     assert await _status(clean_db, "em-andamento") is JobStatus.PENDING
+
+
+# -------------------------------------------- lease e tentativas (SPEC-011)
+
+
+@pytest.mark.db
+@respx.mock
+async def test_job_de_worker_morto_e_retomado_na_subida(
+    settings: Settings, clean_db: SqlJobRepository, db_engine: AsyncEngine
+) -> None:
+    """CA-011.5: maquina caiu no meio do job; ninguem o devolveu para a fila.
+
+    O job ficou gravado em `discovering`, com o lease do worker que morreu. E a
+    varredura da subida que o liberta — sem ela, ele esperaria para sempre: a
+    fila so olha `pending` e `selecting`.
+    """
+    _mock_site()
+    await clean_db.add(
+        Job(id="orfao", url=SITE, status=JobStatus.DISCOVERING, auto_select=True, attempts=1)
+    )
+    async with create_session_factory(db_engine)() as session, session.begin():
+        await session.execute(
+            text(
+                "UPDATE jobs SET locked_until = now() - interval '6 minutes', "
+                "lock_token = gen_random_uuid() WHERE id = 'orfao'"
+            )
+        )
+    app = _app(settings, RUN_EMBEDDED_WORKER=True)
+
+    async with app.router.lifespan_context(app):
+
+        async def concluido() -> bool:
+            return (await _status(clean_db, "orfao")).is_terminal
+
+        await _until(concluido)
+
+    job = await clean_db.get("orfao")
+    assert job is not None
+    assert job.status is JobStatus.COMPLETED
+    assert job.attempts == 2, "a retomada conta como mais uma tentativa"
+    assert job.lock_token is None
+
+
+@pytest.mark.db
+@respx.mock
+async def test_job_que_esgotou_as_tentativas_e_reprovado_na_subida(
+    settings: Settings, clean_db: SqlJobRepository
+) -> None:
+    """CA-011.5: `MAX_JOB_ATTEMPTS` gastas -> `failed` com a razao escrita.
+
+    Sem o corte, um job que derruba o worker o derrubaria para sempre, uma
+    retomada depois da outra.
+    """
+    _mock_site()
+    await clean_db.add(Job(id="insistente", url=SITE, auto_select=True, attempts=3))
+    app = _app(settings, RUN_EMBEDDED_WORKER=True, MAX_JOB_ATTEMPTS=3)
+
+    async with app.router.lifespan_context(app):
+
+        async def reprovado() -> bool:
+            return (await _status(clean_db, "insistente")).is_terminal
+
+        await _until(reprovado)
+
+    job = await clean_db.get("insistente")
+    assert job is not None
+    assert job.status is JobStatus.FAILED
+    assert job.error_message is not None
+    assert "MAX_JOB_ATTEMPTS" in job.error_message
+    assert job.attempts == 3, "nao ganhou uma quarta tentativa"
+    assert job.processed_pages == 0
 
 
 # ------------------------------------------------------------ separado

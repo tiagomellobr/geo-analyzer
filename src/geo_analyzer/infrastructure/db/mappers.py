@@ -46,6 +46,8 @@ def job_to_entity(row: JobRow) -> Job:
         total_pages=row.total_pages,
         processed_pages=row.processed_pages,
         attempts=row.attempts,
+        locked_until=row.locked_until,
+        lock_token=row.lock_token,
         created_at=row.created_at,
         updated_at=row.updated_at,
         finished_at=row.finished_at,
@@ -63,7 +65,15 @@ def job_to_row(job: Job) -> JobRow:
 
 
 def apply_job_to_row(job: Job, row: JobRow) -> JobRow:
-    """Copia o estado da entidade para a linha, preservando `id` e `created_at`."""
+    """Copia o estado da entidade para a linha, preservando `id` e `created_at`.
+
+    **Nao** copia o lease (`locked_until`/`lock_token`): ele e escrito so pelas
+    instrucoes da fila (`claim_next_ready`, `renew_lease`, `requeue_expired`).
+    O caso de uso segura uma entidade lida no inicio do processamento e a grava
+    varias vezes ao longo do job; copiar o lease dela de volta desfaria todos os
+    heartbeats dados desde a leitura e empurraria `locked_until` para o passado,
+    entregando a outro worker um job que esta sendo processado agora.
+    """
     row.url = job.url
     row.status = job.status.value
     row.weight_profile = job.weight_profile
@@ -80,6 +90,17 @@ def apply_job_to_row(job: Job, row: JobRow) -> JobRow:
     row.regression_note = regression_to_json(job.regression_note)
     if job.created_at is not None:
         row.created_at = job.created_at
+    return row
+
+
+def apply_lease_to_row(job: Job, row: JobRow) -> JobRow:
+    """Grava o lease da entidade na linha (CA-011.3).
+
+    Existe separado de `apply_job_to_row` justamente para que escrever o lease
+    seja sempre uma decisao explicita de quem opera a fila.
+    """
+    row.locked_until = job.locked_until
+    row.lock_token = job.lock_token
     return row
 
 

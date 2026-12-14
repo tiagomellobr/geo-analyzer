@@ -24,6 +24,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from geo_analyzer.infrastructure.db.base import Base
@@ -40,7 +41,10 @@ class JobRow(Base):
     """
 
     __tablename__ = "jobs"
-    __table_args__ = (Index("ix_jobs_url_created_at", "url", "created_at"),)
+    __table_args__ = (
+        Index("ix_jobs_url_created_at", "url", "created_at"),
+        Index("ix_jobs_locked_until", "locked_until"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
     url: Mapped[str] = mapped_column(Text, nullable=False)
@@ -60,6 +64,16 @@ class JobRow(Base):
     total_pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     processed_pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    """Ate quando vale o lease do worker que assumiu o job (CA-011.3).
+
+    Escrita **somente** pelas instrucoes da fila (`claim_next_ready`,
+    `renew_lease`, `requeue_expired`), nunca por `save`: o caso de uso guarda
+    uma entidade lida antes do ultimo heartbeat, e copiar o lease dela de volta
+    empurraria `locked_until` para o passado no meio do processamento.
+    """
+    lock_token: Mapped[str | None] = mapped_column(PgUUID(as_uuid=False), nullable=True)
+    """Qual assuncao detem o lease (CA-011.3); mesma regra de escrita."""
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )

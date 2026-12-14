@@ -13,6 +13,13 @@ modo que dois workers nunca pegam o mesmo job. A mesma fila serve as duas
 metades de um job com selecao manual: `pending` para descobrir e `selecting`
 com `pages_list` gravado para analisar (CA-006.3).
 
+Enquanto processa, o worker renova o lease do job a cada
+`JOB_HEARTBEAT_INTERVAL_SECS` (CA-011.3). Parar de renovar e como ele avisa que
+morreu: vencido o prazo, outro worker devolve o job para a fila
+(`requeue_expired`). Se a renovacao encontrar outro `lock_token`, o job ja foi
+reassumido e este worker aborta o processamento sem tocar no job — continuar
+escreveria por cima do trabalho do novo dono.
+
 Encerramento gracioso: o worker para de assumir jobs, espera os que estao em
 andamento por ate `SHUTDOWN_GRACE_SECS` e devolve para a fila os que nao
 terminaram. O proximo worker os retoma sem baixar de novo as paginas ja
@@ -23,8 +30,9 @@ O mesmo processo roda o agendador da CA-007.4: um laco paralelo que, a cada
 primeira verificacao acontece na subida, e nao cinco minutos depois, porque e
 exatamente ela que recupera o horario perdido enquanto o app esteve desligado.
 
-Lease por job, reassuncao de job de worker morto e limite de tentativas sao a
-Fase 11 (SPEC-011).
+Job que esgota `MAX_JOB_ATTEMPTS` nao volta para a fila: o claim o reprova com
+a razao escrita (CA-011.5). Sem isso, um job que derruba o worker o derrubaria
+para sempre, uma retomada depois da outra.
 """
 
 from __future__ import annotations
@@ -51,6 +59,15 @@ POLL_INTERVAL_SECS = 2.0
 """Fila vazia: espera isto antes de olhar de novo (ou menos, se acordado)."""
 HEARTBEAT_INTERVAL_SECS = 30.0
 """Intervalo do sinal de vida; o worker vira `stale` apos 60s sem sinal."""
+JOB_HEARTBEAT_INTERVAL_SECS = 30.0
+"""Intervalo de renovacao do lease do job em andamento (CA-011.3).
+
+Bem menor que `JOB_LEASE_SECS`: uma renovacao perdida por indisponibilidade
+momentanea do banco nao pode custar o job, e com 30s para 5 min de lease sao
+precisas nove falhas seguidas para isso acontecer.
+"""
+LEASE_REAP_INTERVAL_SECS = 60.0
+"""Intervalo entre varreduras por job de worker morto (CA-011.3)."""
 SHUTDOWN_GRACE_SECS = 5.0
 """Tempo que um job em andamento tem para terminar quando o worker para."""
 SCHEDULER_INTERVAL_SECS = 300.0
@@ -79,10 +96,13 @@ class Worker:
         runner: JobRunner,
         heartbeats: WorkerHeartbeats,
         concurrency: int,
+        max_attempts: int | None = None,
         scheduler: ScheduleTicker | None = None,
         worker_id: str | None = None,
         poll_interval: float = POLL_INTERVAL_SECS,
         heartbeat_interval: float = HEARTBEAT_INTERVAL_SECS,
+        job_heartbeat_interval: float = JOB_HEARTBEAT_INTERVAL_SECS,
+        lease_reap_interval: float = LEASE_REAP_INTERVAL_SECS,
         shutdown_grace: float = SHUTDOWN_GRACE_SECS,
         scheduler_interval: float = SCHEDULER_INTERVAL_SECS,
     ) -> None:
@@ -92,9 +112,13 @@ class Worker:
         self._scheduler = scheduler
         self._scheduler_interval = scheduler_interval
         self._concurrency = max(1, concurrency)
+        self._max_attempts = max_attempts
+        """`MAX_JOB_ATTEMPTS`; None desliga o limite (CA-011.5)."""
         self.worker_id = worker_id or default_worker_id()
         self._poll_interval = poll_interval
         self._heartbeat_interval = heartbeat_interval
+        self._job_heartbeat_interval = job_heartbeat_interval
+        self._lease_reap_interval = lease_reap_interval
         self._shutdown_grace = shutdown_grace
         self._stopping = asyncio.Event()
         self._wake = asyncio.Event()
@@ -122,7 +146,10 @@ class Worker:
         """Consome a fila ate `stop()`. Nunca levanta por falha de um job ou do banco."""
         if not self._announced:
             await self.announce()
-        background = [asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat")]
+        background = [
+            asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat"),
+            asyncio.create_task(self._lease_reaper_loop(), name="worker-lease-reaper"),
+        ]
         if self._scheduler is not None:
             background.append(asyncio.create_task(self._scheduler_loop(), name="worker-scheduler"))
         consumers = [
@@ -151,18 +178,42 @@ class Worker:
         )
         await self._safely(self._heartbeats.prune(older_than_secs=DEAD_WORKER_RETENTION_SECS))
         await self._safely(self._heartbeats.beat(self.worker_id))
+        # Na subida, antes de consumir: e esta varredura que retoma o job
+        # interrompido por uma queda de maquina, em que ninguem chegou a
+        # devolve-lo para a fila (CA-011.5).
+        await self.reap_expired_leases()
         self._announced = True
 
     async def process_next(self) -> bool:
-        """Assume e processa um job. False com a fila vazia."""
-        job = await self._jobs.claim_next_ready()
+        """Assume e processa um job. False com a fila vazia.
+
+        O processamento roda em uma task propria para que o heartbeat do job
+        possa aborta-lo: perdido o lease, quem manda no job e outro worker, e
+        este tem de parar na hora em vez de terminar e gravar por cima.
+        """
+        job = await self._jobs.claim_next_ready(max_attempts=self._max_attempts)
         if job is None:
             return False
         self.in_flight.add(job.id)
         logger.info("worker %s: assumiu o job %s (%s)", self.worker_id, job.id, job.url)
+        lost = asyncio.Event()
+        work = asyncio.create_task(self._runner.run(job.id), name=f"job-{job.id}")
+        lease = asyncio.create_task(self._keep_lease(job, work, lost), name=f"lease-{job.id}")
         try:
-            await self._runner.run(job.id)
+            await work
         except asyncio.CancelledError:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            if lost.is_set():
+                # Job reassumido por outro worker: nao se devolve para a fila
+                # nem se propaga o cancelamento. Mexer nele agora atrapalharia
+                # quem o esta processando, e o consumidor segue para o proximo.
+                logger.warning(
+                    "worker %s: job %s foi reassumido por outro worker; abortado aqui",
+                    self.worker_id,
+                    job.id,
+                )
+                return True
             if await self._safely(self._jobs.return_to_queue(job.id)):
                 logger.warning(
                     "worker %s: job %s interrompido pelo encerramento e devolvido para a fila",
@@ -171,8 +222,72 @@ class Worker:
                 )
             raise
         finally:
+            lease.cancel()
+            await asyncio.gather(lease, return_exceptions=True)
+            if job.lock_token is not None:
+                # Depois de cancelar a renovacao, nunca antes: solto primeiro, o
+                # heartbeat seguinte regravaria o lease de um job que este
+                # worker ja largou.
+                await self._safely(self._jobs.release_lease(job.id, token=job.lock_token))
             self.in_flight.discard(job.id)
         return True
+
+    async def _keep_lease(self, job: Job, work: asyncio.Task[None], lost: asyncio.Event) -> None:
+        """Renova o lease do job enquanto ele roda; aborta se o perdeu (CA-011.3).
+
+        Falha de banco nao aborta nada: a renovacao seguinte tenta de novo, e so
+        o silencio ate o fim do prazo entrega o job a outro worker. O que aborta
+        e a resposta clara de que o lease agora e de outra assuncao.
+        """
+        if job.lock_token is None:
+            return
+        while True:
+            await asyncio.sleep(self._job_heartbeat_interval)
+            try:
+                alive = await self._jobs.renew_lease(job.id, token=job.lock_token)
+            except Exception:  # noqa: BLE001 - banco fora nao tira o job do worker
+                logger.exception(
+                    "worker %s: falha ao renovar o lease do job %s", self.worker_id, job.id
+                )
+                continue
+            if alive:
+                continue
+            # Lease recusado tem duas causas, e so uma delas e perda do job: o
+            # job pode ter *concluido* entre a ultima renovacao e esta, e ao
+            # concluir ele solta o proprio lease. Abortar ai cancelaria a
+            # finalizacao do job e anunciaria uma reassuncao que nao houve.
+            if work.done():
+                return
+            terminado = await self._safely(self._jobs.get(job.id))
+            if terminado is not None and terminado.status.is_terminal:
+                return
+            lost.set()
+            work.cancel()
+            return
+
+    async def reap_expired_leases(self) -> int:
+        """Devolve para a fila os jobs de workers mortos; quantos voltaram.
+
+        Publico para que o teste exerca uma varredura sem esperar o laco. Nunca
+        levanta: a varredura e manutencao da fila e nao pode derrubar o worker.
+        """
+        requeued = await self._safely(self._jobs.requeue_expired()) or 0
+        if requeued:
+            logger.warning(
+                "worker %s: %s job(s) com lease vencido devolvidos para a fila",
+                self.worker_id,
+                requeued,
+            )
+            self.notify()
+        return requeued
+
+    async def _lease_reaper_loop(self) -> None:
+        while not self._stopping.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stopping.wait(), timeout=self._lease_reap_interval)
+            if self._stopping.is_set():
+                return
+            await self.reap_expired_leases()
 
     async def _consume(self) -> None:
         while not self._stopping.is_set():
@@ -253,6 +368,7 @@ async def serve(settings: Settings, *, install_signals: Callable[[Worker], None]
             runner=runtime.runner,
             heartbeats=runtime.heartbeats,
             concurrency=settings.WORKER_CONCURRENCY,
+            max_attempts=settings.MAX_JOB_ATTEMPTS,
             scheduler=RunDueSchedulesUseCase(
                 schedules=runtime.schedules,
                 jobs=runtime.jobs,

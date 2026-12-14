@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from geo_analyzer.domain.entities.job import ALLOWED_TRANSITIONS, Job, JobStatus
+from geo_analyzer.domain.entities.job import (
+    ALLOWED_TRANSITIONS,
+    JOB_LEASE_SECS,
+    Job,
+    JobStatus,
+)
 from geo_analyzer.domain.errors import EmptySelection, InvalidStatusTransition
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
@@ -314,3 +319,103 @@ class TestFilaDeAnalise:
         assert devolvido.status is JobStatus.SELECTING
         assert devolvido.ready_for_analysis is True
         assert devolvido.pages_list == ("https://e.com/a",)
+
+
+class TestLeaseDoJob:
+    """T-011.1/T-011.5 — o lease que diz qual worker detem o job (CA-011.3)."""
+
+    def test_job_novo_nasce_sem_lease(self) -> None:
+        job = _job()
+
+        assert job.locked_until is None
+        assert job.lock_token is None
+        assert job.lease_expired(now=NOW) is False
+
+    def test_lease_gravado_guarda_token_e_vencimento(self) -> None:
+        ate = NOW + timedelta(seconds=JOB_LEASE_SECS)
+
+        leased = _job().claimed(now=NOW).leased(token="tok-1", until=ate)
+
+        assert leased.lock_token == "tok-1"
+        assert leased.locked_until == ate
+        assert leased.lease_expired(now=NOW) is False
+        assert leased.lease_expired(now=ate - timedelta(seconds=1)) is False
+
+    def test_lease_vence_no_instante_do_prazo(self) -> None:
+        """No limite ele ja venceu: o prazo e ate quando o worker tinha de falar."""
+        ate = NOW + timedelta(seconds=JOB_LEASE_SECS)
+        leased = _job().leased(token="tok-1", until=ate)
+
+        assert leased.lease_expired(now=ate) is True
+        assert leased.lease_expired(now=ate + timedelta(seconds=1)) is True
+
+    def test_soltar_o_lease_nao_mexe_no_status(self) -> None:
+        processando = _job().claimed(now=NOW).leased(token="tok-1", until=NOW)
+
+        solto = processando.lease_released()
+
+        assert solto.lock_token is None
+        assert solto.locked_until is None
+        assert solto.status is JobStatus.DISCOVERING
+        assert solto.attempts == 1
+
+    def test_job_terminado_solta_o_lease(self) -> None:
+        """`completed` com dono gravado mentiria sobre quem o esta processando."""
+        processando = _job(JobStatus.ANALYZING).leased(
+            token="tok-1", until=NOW + timedelta(seconds=JOB_LEASE_SECS)
+        )
+
+        feito = processando.transition_to(JobStatus.COMPLETED, now=NOW)
+
+        assert feito.lock_token is None
+        assert feito.locked_until is None
+
+    def test_devolver_para_a_fila_solta_o_lease(self) -> None:
+        """Com lease no futuro, o job de volta na fila esperaria 5 min por nada."""
+        processando = _job(JobStatus.DISCOVERING).leased(
+            token="tok-1", until=NOW + timedelta(seconds=JOB_LEASE_SECS)
+        )
+
+        devolvido = processando.returned_to_queue(now=NOW)
+
+        assert devolvido.status is JobStatus.PENDING
+        assert devolvido.lock_token is None
+        assert devolvido.locked_until is None
+
+
+class TestLimiteDeTentativas:
+    """T-011.6 — job que esgota `MAX_JOB_ATTEMPTS` sai da fila (CA-011.5)."""
+
+    @pytest.mark.parametrize(
+        ("attempts", "esgotado"), [(0, False), (1, False), (2, False), (3, True), (4, True)]
+    )
+    def test_esgota_ao_atingir_o_limite(self, attempts: int, esgotado: bool) -> None:
+        """Comparado antes de contar a proxima: 3 tentativas gastas = acabou."""
+        job = replace(_job(), attempts=attempts)
+
+        assert job.attempts_exhausted(3) is esgotado
+
+    def test_limite_nao_positivo_desliga_o_corte(self) -> None:
+        job = replace(_job(), attempts=99)
+
+        assert job.attempts_exhausted(0) is False
+        assert job.attempts_exhausted(-1) is False
+
+    def test_reprovado_explica_a_causa(self) -> None:
+        job = replace(_job(), attempts=3)
+
+        reprovado = job.exhausted(max_attempts=3, now=NOW)
+
+        assert reprovado.status is JobStatus.FAILED
+        assert reprovado.finished_at == NOW
+        assert reprovado.error_message is not None
+        assert "3" in reprovado.error_message
+        assert "MAX_JOB_ATTEMPTS" in reprovado.error_message
+
+    def test_reprova_tambem_o_job_parado_na_selecao(self) -> None:
+        """A segunda metade do job tem o mesmo limite que a primeira."""
+        pronto = replace(_job(JobStatus.SELECTING), attempts=3, pages_list=("https://e.com/a",))
+
+        reprovado = pronto.exhausted(max_attempts=3, now=NOW)
+
+        assert reprovado.status is JobStatus.FAILED

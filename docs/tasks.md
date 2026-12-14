@@ -28,12 +28,12 @@
 | Fase 8 | Plano de Ação | **8/8** | `concluída` ✔ |
 | Fase 9 | Benchmark Competitivo | **7/7** | `concluída` ✔ |
 | Fase 10 | Anotações e Acompanhamento | **5/5** | `concluída` ✔ |
-| Fase 11 | Fila de Jobs e Workers | 3/7 | `em andamento` (T-011.2, T-011.4, T-011.7 adiantadas na Fase 5; a fila ganhou o segundo estado pronto na Fase 6) |
+| Fase 11 | Fila de Jobs e Workers | **7/7** | `concluída` ✔ (T-011.2, T-011.4 e T-011.7 saíram adiantadas na Fase 5; a fila ganhou o segundo estado pronto na Fase 6) |
 | Fase 12 | Controle de Crawling e Cancelamento | 0/11 | `não iniciada` |
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 2/20 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **82/145** | — |
+| **Total** | — | **86/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -1040,36 +1040,74 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-011 — Fila de Jobs com Workers Desacoplados
 
-- [ ] **T-011.1** Criar migração `0009_job_queue`
+- [x] **T-011.1** Criar migração `0009_job_queue`
   - `jobs.locked_until TIMESTAMPTZ`, `jobs.lock_token UUID` (`jobs.attempts` existe desde a `0001_initial`; `worker_heartbeats` foi criada pela `0016_worker_heartbeats` na Fase 5)
-  - _Critério:_ migração sem erro; jobs existentes não afetados
+  - Índice `ix_jobs_locked_until`: é por ele que a varredura de lease vencido (CA-011.3) encontra os jobs de worker morto; a condição da fila continua apoiada no índice de `status`
+  - _Critério:_ migração sem erro; jobs existentes não afetados — `alembic upgrade head` aplicado sobre banco com jobs gravados não mudou uma linha (as duas colunas nascem `NULL` = "nenhum worker detém este job"), `downgrade`/`upgrade` fecham o ciclo e `alembic check` não acusa divergência entre modelos e migrações
 
 - [x] **T-011.2** Garantir que handlers apenas enfileirem _(Fase 5)_
   - `POST /analyze` e `POST /api/v1/jobs` não executam análise; nenhuma task de análise criada no processo web (exceto via worker embutido)
   - _Critério:_ CA-011.1 — teste de handler retorna sem aguardar análise (`test_analyze_cria_job_e_redireciona`: job `pending`, worker só notificado). O `POST /api/v1/jobs` da Fase 13 nasce com a mesma regra
 
-- [ ] **T-011.3** Implementar `claim_next_job()` no repositório
+- [x] **T-011.3** Implementar `claim_next_job()` no repositório
   - `SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` + update de `locked_until`, `lock_token`, `attempts`
-  - Base pronta desde a Fase 5: `SqlJobRepository.claim_next_ready` (`claim_next_pending` até a Fase 6) já faz o `SKIP LOCKED`, conta `attempts` e tem o teste de claims concorrentes; falta gravar o lease e aceitar job com lease vencido
-  - Desde a Fase 6 o claim cobre **dois** estados prontos: `pending` (a descobrir) e `selecting` com `pages_list` (a analisar, CA-006.3). O lease precisa valer para os dois
-  - _Critério:_ CA-011.2 — teste de integração com duas conexões concorrentes: cada job é assumido uma única vez
+  - Base pronta desde a Fase 5: `SqlJobRepository.claim_next_ready` (`claim_next_pending` até a Fase 6) já fazia o `SKIP LOCKED`, contava `attempts` e tinha o teste de claims concorrentes; esta task acrescentou o lease e a condição `locked_until IS NULL OR locked_until < now()`
+  - Desde a Fase 6 o claim cobre **dois** estados prontos: `pending` (a descobrir) e `selecting` com `pages_list` (a analisar, CA-006.3). O lease vale para os dois
+  - O vencimento é calculado pelo relógio do **banco** (`select now()` na mesma transação), não pelo do processo: dois workers com relógios diferentes gravariam leases incomparáveis e um roubaria o job do outro sem que ninguém tivesse morrido — é a mesma razão que levou o heartbeat de worker da Fase 5 a medir a idade pelo relógio do banco
+  - _Critério:_ CA-011.2 — teste de integração com duas conexões concorrentes: cada job é assumido uma única vez (`test_claims_concorrentes_nunca_pegam_o_mesmo_job`, mantido). Lease: `test_claim_grava_o_lease_com_o_relogio_do_banco`, `test_cada_assuncao_tem_o_proprio_token`, `test_job_com_lease_em_vigor_nao_entra_na_fila` e `test_job_pending_com_lease_vencido_volta_para_a_fila`
 
 - [x] **T-011.4** Implementar `worker_loop()` em `worker.py` _(Fase 5: `Worker.run`)_
   - Claim → processa → libera; fila vazia dorme 2s; `WORKER_CONCURRENCY` tasks por processo; `SIGINT`/`SIGTERM` libera lock
-  - _Critério:_ CA-011.4 — com `WORKER_CONCURRENCY=4`, 4 jobs são processados em paralelo (`test_worker_concurrency_limita_jobs_simultaneos`, também com 2 e 1). "Libera o lock" hoje = devolver o job para a fila (`pending`, ou `selecting` quando a seleção já está gravada); com o lease da T-011.1 passa a limpar `lock_token`
+  - _Critério:_ CA-011.4 — com `WORKER_CONCURRENCY=4`, 4 jobs são processados em paralelo (`test_worker_concurrency_limita_jobs_simultaneos`, também com 2 e 1). "Libera o lock" = devolver o job para a fila (`pending`, ou `selecting` quando a seleção já está gravada); desde a T-011.1 isso também limpa `locked_until`/`lock_token`, e o fim normal do processamento solta o lease por `release_lease`
 
-- [ ] **T-011.5** Implementar heartbeat de job e de worker
-  - Job: `UPDATE ... SET locked_until = now() + 5min WHERE id=:id AND lock_token=:token` a cada 30s; token divergente aborta o processamento
-  - Worker: upsert em `worker_heartbeats` a cada 30s — **feito na Fase 5** (`SqlWorkerHeartbeats`), com `/healthz` já reportando `stale`; falta a parte do job
-  - _Critério:_ CA-011.3 — job com heartbeat parado por 5 min é reassumido; `/healthz` reporta `worker: stale`
+- [x] **T-011.5** Implementar heartbeat de job e de worker
+  - Job: `UPDATE ... SET locked_until = now() + 5min WHERE id=:id AND lock_token=:token` a cada 30s (`renew_lease`); token divergente aborta o processamento, sem devolver o job para a fila — ele já é de outro worker, e mexer nele atrapalharia quem o está processando
+  - Worker: upsert em `worker_heartbeats` a cada 30s — **feito na Fase 5** (`SqlWorkerHeartbeats`), com `/healthz` reportando `stale`
+  - Reassunção: `requeue_expired()` devolve para a fila o job cujo lease venceu, rodando na subida e a cada `LEASE_REAP_INTERVAL_SECS`. Job com `pages_list` volta para `selecting`, não para o início — a escolha do usuário continua valendo (CA-014.3)
+  - Falha de banco na renovação **não** aborta o job: a próxima tentativa renova, e só o silêncio até o fim do prazo entrega o job a outro worker (30s de intervalo para 5 min de lease = nove falhas seguidas)
+  - _Critério:_ CA-011.3 — job com heartbeat parado por 5 min é reassumido (`test_varredura_devolve_para_a_fila_o_job_de_lease_vencido`, `test_outro_worker_reassume_o_job_e_o_primeiro_aborta`, `test_job_de_worker_morto_e_retomado_na_subida` com app e banco reais); renovação em `test_worker_renova_o_lease_do_job_enquanto_ele_roda`; abandono em `test_token_divergente_aborta_o_processamento_sem_tocar_no_job`; `/healthz` reporta `worker: stale` (`test_healthz` da Fase 5)
 
-- [ ] **T-011.6** Implementar limite de tentativas
+- [x] **T-011.6** Implementar limite de tentativas
   - Após `MAX_JOB_ATTEMPTS` (default: 3), job vira `failed` com `error_message` explicativo
-  - _Critério:_ CA-011.5 verificado
+  - O corte acontece **no claim**, antes de contar a tentativa seguinte: job com 3 tentativas e limite 3 já teve as três chances. Reprovar não gasta uma quarta, e o claim segue para o próximo da fila em vez de devolver "fila vazia" — parar no esgotado deixaria o worker dormindo 2s com jobs bons esperando atrás dele
+  - _Critério:_ CA-011.5 verificado — `test_claim_reprova_o_job_que_esgotou_as_tentativas`, `test_claim_segue_a_fila_depois_de_reprovar`, `test_sem_max_attempts_o_job_e_sempre_reassumido` e, com app e banco reais, `test_job_que_esgotou_as_tentativas_e_reprovado_na_subida`
 
 - [x] **T-011.7** Exibir aviso de worker ausente na UI _(Fase 5)_
   - Sem heartbeat nos últimos 60s e `RUN_EMBEDDED_WORKER=false` → banner "Nenhum worker ativo: rode `make worker`"
   - _Critério:_ CA-011.6 verificado — `test_banner_de_worker_ausente` (5 cenários, 3 páginas) e `test_sem_worker_embutido_job_espera_e_ui_avisa_ate_o_worker_separado`
+
+> **Estado:** 7/7 — fase concluída. 1281 testes passando (`make check` limpo), 50 deles novos
+> nesta fase, entre unitários do domínio e do worker, integração com PostgreSQL real e dois testes
+> de app inteiro subindo com worker embutido.
+>
+> **Decisões tomadas na fase:**
+>
+> 1. **`save` não escreve o lease.** `apply_job_to_row` copia tudo da entidade menos
+>    `locked_until`/`lock_token`. O caso de uso guarda a entidade lida no início do job e a grava a
+>    cada página; copiar o lease dela de volta desfaria todos os heartbeats dados desde a leitura e
+>    empurraria `locked_until` para o passado — entregando a outro worker um job que está sendo
+>    processado agora. O lease é escrito só por `claim_next_ready`, `renew_lease`, `release_lease` e
+>    `requeue_expired`, e a exceção é o job **terminal**, cujo `save` solta o lease porque ele não
+>    está mais nas mãos de ninguém. Há teste contra o banco real para essa regra
+>    (`test_save_durante_o_processamento_nao_desfaz_o_heartbeat`).
+> 2. **Reassunção em dois passos, não na consulta da fila.** O job de worker morto está em
+>    `discovering`/`crawling`/`analyzing`, e não nos dois estados prontos. Em vez de alargar a
+>    consulta da CA-011.2 para aceitar job em andamento, uma varredura devolve o job vencido para a
+>    fila (`requeue_expired`) e o claim normal o assume em seguida. Assim a retomada reaproveita o
+>    caminho que já existia desde a Fase 5 — inclusive a regra de voltar para `selecting` quando a
+>    seleção está gravada — e `claim_next_ready` continua sendo exatamente a consulta da spec.
+> 3. **O fim do processamento solta o lease.** Sem isso, o job que para em `selecting` esperando a
+>    escolha do usuário ficaria cinco minutos sem poder ser assumido depois que a seleção chegasse:
+>    a segunda metade da análise esperaria o lease da primeira vencer. O teste de ponta a ponta da
+>    seleção manual (Fase 6) é quem pega essa regressão.
+> 4. **Token divergente não devolve o job para a fila.** Perder o lease significa que outro worker
+>    já assumiu o job; devolvê-lo à fila ou gravar qualquer coisa nele atrapalharia o novo dono.
+>    O worker aborta o processamento, não toca no job e segue para o próximo da fila.
+> 5. **O limite de tentativas corta no claim.** Reprovar o job esgotado é feito por quem tentaria
+>    assumi-lo, na mesma transação, e a fila **segue** para o próximo candidato em vez de devolver
+>    "fila vazia" — parar no esgotado deixaria o worker dormindo 2s com jobs bons atrás dele.
+>    Reprovar não conta mais uma tentativa: com `MAX_JOB_ATTEMPTS=3`, três execuções é o que o job
+>    teve.
 
 ---
 
@@ -1365,7 +1403,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 2. **Fase 1** — MVP heurístico end-to-end
 3. **Fase 5** — instalação/execução (antecipada: permite que o usuário rode o produto desde cedo)
 4. **Fase 2** → **Fase 3** → **Fase 4** — LLM, resiliência, PDF
-5. **Fase 11** — fila de jobs (desacopla web e worker antes de crescer em features)
+5. **Fase 11** — fila de jobs (desacopla web e worker antes de crescer em features) ✔
 6. **Fase 6** — seleção de páginas ✔
 7. **Fase 7** → **Fase 8** → **Fase 9** → **Fase 10** — histórico, plano de ação, benchmark, anotações
 8. **Fase 12** → **Fase 13** — controle de crawl/cancelamento, API e webhooks

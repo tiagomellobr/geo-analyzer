@@ -164,10 +164,11 @@ geo-analyzer/
 | Processo | Comando | Responsabilidade |
 |---|---|---|
 | **web** | `make dev` / `make run` (`uvicorn geo_analyzer.main:app`) | Serve HTML, SSE e export; só **enfileira** jobs (`pending`, e `selecting` ao receber a seleção de páginas) |
-| **worker** | `make worker` (`python -m geo_analyzer.worker`) | Assume jobs da fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`), faz crawl + análise; heartbeat a cada 30s |
+| **worker** | `make worker` (`python -m geo_analyzer.worker`) | Assume jobs da fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`), faz crawl + análise; heartbeat de worker e de job a cada 30s |
+| **lease reaper** | embutido no worker | Laço paralelo: na subida e a cada 60s devolve para a fila os jobs cujo worker parou de renovar o lease (Fase 11) |
 | **scheduler** | embutido no worker | Laço paralelo ao de heartbeat: a cada 5 min (e na subida) enfileira as reanálises agendadas vencidas (Fase 7); as rotinas de limpeza agendadas são a Fase 14 |
 
-Para uso simples em `localhost`, `RUN_EMBEDDED_WORKER=true` (default) sobe o mesmo `Worker` como task asyncio dentro do processo web (uma única linha de comando). Em servidor, `false` separa os processos; sem heartbeat de worker nos últimos 60s a UI avisa. Encerramento gracioso nos dois modos: o worker para de assumir jobs, espera 5s e devolve para a fila o que não terminou (`Job.returned_to_queue`); o próximo worker retoma sem baixar de novo as páginas gravadas. Lease por job e reassunção de worker morto são a Fase 11.
+Para uso simples em `localhost`, `RUN_EMBEDDED_WORKER=true` (default) sobe o mesmo `Worker` como task asyncio dentro do processo web (uma única linha de comando). Em servidor, `false` separa os processos; sem heartbeat de worker nos últimos 60s a UI avisa. Encerramento gracioso nos dois modos: o worker para de assumir jobs, espera 5s e devolve para a fila o que não terminou (`Job.returned_to_queue`); o próximo worker retoma sem baixar de novo as páginas gravadas. Desde a Fase 11, enquanto processa, o worker renova o lease do job a cada 30s; parando de renovar, o lease vence em 5 min e outro worker devolve o job para a fila e o retoma — na subida ou na varredura de cada minuto.
 
 ### 3.4. Fluxo de desenvolvimento TDD
 
@@ -354,7 +355,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-14):** Fases 0, 1, 2, 3, 4, 5, 6, 7, 8 e 9 concluídas; a Fase 5 adiantou 3 tasks da Fase 11 e 1 da Fase 14 (77/145 tasks), por isso as Fases 11 e 14 estão `em andamento`; as demais `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-14):** Fases 0 a 11 concluídas (86/145 tasks); a Fase 14 está `em andamento` porque a Fase 5 adiantou 1 task dela; as demais `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
 **Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Na Fase 1 o job rodava em `BackgroundTasks`; desde a Fase 5 a rota só enfileira e o worker (embutido ou separado) processa
@@ -384,7 +385,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ### Fase 5 — Instalação e Execução Local
 **Status:** `concluída` ✔ — README de instalação (Docker e nativo, servidor, exposição segura, curl, backup), `.env.example` comentado, Makefile com erros legíveis, Dockerfile multi-stage + compose com migração no entrypoint e healthcheck, `/healthz` com `worker`, avisos de subida e worker embutido/separado consumindo a fila no PostgreSQL. Verificada de ponta a ponta em cópia limpa do repositório e via `docker compose up -d`
-**Nota de fila:** para `RUN_EMBEDDED_WORKER=false` funcionar, `POST /analyze` passou a só gravar o job `pending`, e o `Worker` o assume com `SELECT ... FOR UPDATE SKIP LOCKED` (o job sai de `pending` no mesmo commit). Isso adianta CA-011.1, o núcleo da CA-011.2, a CA-011.4 e a CA-011.6. A Fase 11 acrescenta o lease (`locked_until`/`lock_token`), a reassunção de job de worker morto e o limite de tentativas
+**Nota de fila:** para `RUN_EMBEDDED_WORKER=false` funcionar, `POST /analyze` passou a só gravar o job `pending`, e o `Worker` o assume com `SELECT ... FOR UPDATE SKIP LOCKED` (o job sai de `pending` no mesmo commit). Isso adianta CA-011.1, o núcleo da CA-011.2, a CA-011.4 e a CA-011.6. A Fase 11 acrescentou o lease (`locked_until`/`lock_token`), a reassunção de job de worker morto e o limite de tentativas
 **Nota de schema:** `worker_heartbeats` estava na `0009_job_queue`, mas o `/healthz` e o aviso da UI são da Fase 5: foi criada como `0016_worker_heartbeats` (próximo número livre), encadeada após `0003_llm_summary`. A `0009` fica só com as colunas de lock (`jobs.attempts` já existe desde a `0001`)
 **Objetivo:** o usuário instala e roda tudo: pré-requisitos, `.env`, migrações, `make dev`, docker-compose opcional, `GET /healthz`, orientações de exposição segura.
 **Specs:** [SPEC-005](specs.md#spec-005--instalação-execução-local-e-configuração)
@@ -454,7 +455,11 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-010](specs.md#spec-010--anotações-status-de-recomendações-e-relatório-estático)
 
 ### Fase 11 — Fila de Jobs e Workers
-**Status:** `em andamento` — a Fase 5 entregou a fila básica (rota só enfileira, `claim_next_ready` com `SKIP LOCKED`, `WORKER_CONCURRENCY`, devolução à fila no encerramento, heartbeat de worker e aviso na UI) e a Fase 6 lhe acrescentou o segundo estado pronto (`selecting` com `pages_list`). Falta o lease por job (`locked_until`/`lock_token`, heartbeat de job a cada 30s), a reassunção de job de worker morto e o limite `MAX_JOB_ATTEMPTS`
+**Status:** `concluída` ✔ — a Fase 5 entregou a fila básica (rota só enfileira, `claim_next_ready` com `SKIP LOCKED`, `WORKER_CONCURRENCY`, devolução à fila no encerramento, heartbeat de worker e aviso na UI) e a Fase 6 lhe acrescentou o segundo estado pronto (`selecting` com `pages_list`). Esta fase fechou a spec: lease por job (`locked_until`/`lock_token`, renovado a cada 30s), reassunção de job de worker morto e limite `MAX_JOB_ATTEMPTS`
+**Nota de lease:** quem escreve `locked_until`/`lock_token` são **só** as operações da fila, nunca o `save` do caso de uso. O `RunAnalysisUseCase` guarda a entidade lida no início do job e a grava a cada página; se o `save` copiasse o lease dela, cada gravação desfaria as renovações feitas desde a leitura e entregaria a outro worker um job que está sendo processado agora. A exceção é o job terminal, cujo `save` solta o lease — ele não está mais nas mãos de ninguém
+**Nota de reassunção:** o job de worker morto está em `discovering`/`crawling`/`analyzing`, e não nos dois estados prontos. Em vez de alargar a consulta da fila para aceitar job em andamento, uma varredura devolve o vencido para a fila e o claim normal o assume em seguida — a retomada passa então pelo mesmo caminho da devolução no encerramento, que a Fase 5 já tinha, inclusive a regra de voltar para `selecting` quando a seleção está gravada. E `claim_next_ready` continua sendo exatamente a consulta da CA-011.2
+**Nota de lease perdido:** renovação recusada tem duas causas, e só uma é perda do job: o job pode ter **concluído** entre uma renovação e a seguinte, e ao concluir ele solta o próprio lease — abortar aí cancelaria a finalização e anunciaria uma reassunção que ninguém fez. Fora esse caso, recusa significa que outro worker já assumiu o job. O worker aborta o processamento e **não** o devolve para a fila: devolvê-lo, ou gravar qualquer coisa nele, atrapalharia o novo dono. Falha de banco na renovação é outra coisa — não aborta nada, porque só o silêncio até o fim do prazo deve custar o job
+**Nota de tentativas:** o corte do `MAX_JOB_ATTEMPTS` é feito no claim, antes de contar a tentativa seguinte, e a fila segue para o próximo candidato em vez de parar no esgotado. Um job que derruba o worker deixa de derrubá-lo para sempre, e um esgotado na frente não segura os jobs bons atrás dele
 **Objetivo:** desacoplar web e worker usando o PostgreSQL como fila (`FOR UPDATE SKIP LOCKED`), com heartbeat e retomada após restart.
 **Specs:** [SPEC-011](specs.md#spec-011--fila-de-jobs-com-workers-desacoplados)
 

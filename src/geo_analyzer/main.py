@@ -73,6 +73,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 runner=runtime.runner,
                 heartbeats=runtime.heartbeats,
                 concurrency=settings.WORKER_CONCURRENCY,
+                max_attempts=settings.MAX_JOB_ATTEMPTS,
                 scheduler=RunDueSchedulesUseCase(
                     schedules=runtime.schedules,
                     jobs=runtime.jobs,

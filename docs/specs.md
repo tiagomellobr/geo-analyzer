@@ -809,10 +809,10 @@ Uma análise isolada diz como o site está; o valor do produto aparece na **segu
 
 ### SPEC-011 — Fila de Jobs com Workers Desacoplados
 
-**Status:** in-progress
+**Status:** done
 **Fase:** 11 — Fila de Jobs e Workers
 
-> **Entregue na Fase 5 (SPEC-005):** CA-011.1 para `POST /analyze`; o `SELECT ... FOR UPDATE SKIP LOCKED` da CA-011.2 (sem `locked_until`/`lock_token`: o job sai de `pending` no mesmo commit, o que basta para dois workers não pegarem o mesmo job); fila vazia aguardando 2s; CA-011.4; CA-011.6; heartbeat de **worker** em `worker_heartbeats`; e encerramento por sinal devolvendo o job em andamento para a fila. Falta o lease por job (CA-011.3), a retomada de job de worker morto e o limite de tentativas (CA-011.5).
+> **Histórico:** a Fase 5 (SPEC-005) adiantou a CA-011.1 para `POST /analyze`; o `SELECT ... FOR UPDATE SKIP LOCKED` da CA-011.2 (sem `locked_until`/`lock_token`: o job sai de `pending` no mesmo commit, o que basta para dois workers não pegarem o mesmo job); fila vazia aguardando 2s; CA-011.4; CA-011.6; heartbeat de **worker** em `worker_heartbeats`; e encerramento por sinal devolvendo o job em andamento para a fila. A Fase 6 acrescentou o segundo estado pronto (`selecting` com `pages_list`, CA-006.3). A Fase 11 fechou a spec com o lease por job (CA-011.3), a reassunção de job de worker morto e o limite de tentativas (CA-011.5).
 
 #### Contexto
 Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em caso de restart. Uma fila formal no próprio PostgreSQL permite escalar workers, retomar jobs e manter o processo web leve — sem adicionar Redis ou Celery à instalação do usuário.
@@ -833,12 +833,16 @@ Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em 
 - O worker busca o próximo job com
   `SELECT id FROM jobs WHERE (status = 'pending' OR (status = 'selecting' AND pages_list IS NOT NULL)) AND (locked_until IS NULL OR locked_until < now()) ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`
 - Ao assumir: `attempts = attempts + 1`, `locked_until = now() + 5 min`, `lock_token = uuid4()`, e o status muda no **mesmo** commit — `pending → discovering`, `selecting → crawling`. Sem a mudança de status, um job pronto para análise continuaria visível na fila depois do commit e um segundo worker o assumiria também
+- O vencimento vem do relógio do **banco**, a mesma fonte que a condição acima consulta: relógios divergentes entre workers gravariam leases incomparáveis, e um roubaria o job do outro sem que ninguém tivesse morrido (mesma regra do heartbeat de worker, CA-005.7)
 - Fila vazia: aguarda 2s e tenta de novo
 
 **CA-011.3 — Heartbeat e reassunção**
 - Durante o processamento, a cada 30s: `UPDATE jobs SET locked_until = now() + interval '5 minutes' WHERE id = :id AND lock_token = :token`
-- Se o `lock_token` não corresponder (job foi reassumido por outro worker), o processamento é abortado
+- Se o `lock_token` não corresponder (job foi reassumido por outro worker), o processamento é abortado — e o job **não** é devolvido para a fila nem tocado de outra forma: ele já é de outro worker
+- Falha de banco na renovação não aborta o job: a próxima tentativa renova, e só o silêncio até o fim do prazo o entrega a outro worker
 - Worker morto → `locked_until` expira → outro worker assume; `SKIP LOCKED` garante que nunca há processamento duplo simultâneo
+- A reassunção é feita por `requeue_expired()`, uma varredura que devolve para a fila o job em andamento (`discovering`/`crawling`/`analyzing`) com lease vencido; roda na subida de cada worker e a cada 60s. Job com `pages_list` volta para `selecting`, preservando a escolha do usuário (CA-006.3, CA-014.3)
+- Terminado o processamento, o worker solta o lease (`release_lease`): sem isso o job parado em `selecting` esperaria o prazo vencer para que a segunda metade da análise pudesse ser assumida
 
 **CA-011.4 — Concorrência configurável**
 - `WORKER_CONCURRENCY` (default: 2) define quantas tasks asyncio de processamento rodam por processo worker
@@ -846,6 +850,7 @@ Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em 
 **CA-011.5 — Persistência após restart**
 - Jobs `pending` ou em andamento com `locked_until` expirado voltam a ser processados automaticamente na subida
 - Após `MAX_JOB_ATTEMPTS` (default: 3) tentativas, o job é marcado `failed` com `error_message` explicando o esgotamento
+- O corte acontece no próprio claim, antes de contar a tentativa seguinte (job com 3 tentativas e limite 3 já teve as três chances), e a fila segue para o próximo candidato em vez de parar: um esgotado na frente não pode segurar os jobs bons atrás dele
 
 **CA-011.6 — Worker embutido para uso local**
 - `RUN_EMBEDDED_WORKER=true` inicia o loop do worker como task asyncio no processo web (lifespan do FastAPI), encerrando-o graciosamente no shutdown
@@ -853,7 +858,8 @@ Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em 
 
 #### Restrições Técnicas
 - Fila implementada **somente** com PostgreSQL (`FOR UPDATE SKIP LOCKED`); sem Redis, RabbitMQ ou Celery
-- Migração `0009_job_queue` — colunas `locked_until TIMESTAMPTZ` e `lock_token UUID` em `jobs` (`jobs.attempts` já existe desde a `0001_initial`; a tabela `worker_heartbeats` foi criada pela `0016_worker_heartbeats`, na Fase 5)
+- Migração `0009_job_queue` — colunas `locked_until TIMESTAMPTZ` e `lock_token UUID` em `jobs`, mais o índice `ix_jobs_locked_until` usado pela varredura de lease vencido (`jobs.attempts` já existe desde a `0001_initial`; a tabela `worker_heartbeats` foi criada pela `0016_worker_heartbeats`, na Fase 5). As duas colunas nascem anuláveis: `NULL` significa "nenhum worker detém este job", que é o estado correto para todo job gravado antes da migração
+- O lease é escrito **somente** pelas operações da fila (`claim_next_ready`, `renew_lease`, `release_lease`, `requeue_expired`) e pelo `save` de um job terminal, que o solta. Um `save` comum não o copia da entidade: o caso de uso grava um job lido antes do último heartbeat, e copiar o lease dele desfaria as renovações já feitas
 - Encerramento por sinal (`SIGINT`/`SIGTERM`) libera o lock do job em andamento
 
 #### Dependências

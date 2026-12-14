@@ -146,6 +146,7 @@ deve querer mexer:
 | `WEIGHT_PROFILE` | `geral` | Perfil de pesos padrão do score |
 | `RUN_EMBEDDED_WORKER` | `true` | `true`: o servidor web também processa análises. `false`: rode `make worker` |
 | `WORKER_CONCURRENCY` | `2` | Análises simultâneas por processo worker |
+| `MAX_JOB_ATTEMPTS` | `3` | Vezes que uma análise pode ser retomada antes de ser marcada como falha |
 | `REGRESSION_THRESHOLD` | `5` | Queda em pontos que dispara o alerta 📉 ([acompanhando a evolução](#acompanhando-a-evolução-de-um-site)). `0` desliga |
 | `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | Endereço do `make run` |
 | `API_KEY` | vazia | Chave exigida pela API `/api/v1` (Fase 13) |
@@ -187,6 +188,16 @@ Sem nenhum worker vivo — nenhum sinal de vida nos últimos 60 segundos — a i
 **"Nenhum worker ativo: rode `make worker`"** e as análises esperam na fila. O worker para de forma
 limpa com `Ctrl+C` ou `SIGTERM`: termina o que está perto de acabar e devolve para a fila o que não
 terminou em 5 segundos, para o próximo worker retomar sem baixar de novo as páginas já analisadas.
+
+**Se um worker morre sem se despedir** — máquina desligada no tacape, processo morto com `kill -9`,
+contêiner removido —, a análise que ele estava processando não fica presa. Enquanto trabalha, o
+worker renova a cada 30 segundos uma reserva sobre a análise; parando de renovar, a reserva vence em
+5 minutos e o próximo worker a retoma de onde parou, sem baixar de novo as páginas já analisadas.
+A retomada também acontece na subida, então basta religar o app depois de uma queda.
+
+Cada retomada conta como uma tentativa. Depois de `MAX_JOB_ATTEMPTS` (3 por padrão), a análise é
+marcada como **falha**, com a explicação na própria tela — assim um site que derruba o worker não o
+derruba para sempre, uma retomada depois da outra.
 
 Exemplo com systemd (ajuste usuário e caminho):
 
@@ -754,6 +765,7 @@ docker compose up -d --build     # Docker; as migrações rodam na subida
 | `ERRO: ambiente nao instalado` | Rode `make install` antes dos outros alvos |
 | Porta 5433 ou 8000 já em uso | Pare o outro serviço, ou troque a porta no `docker-compose.yml` / `APP_PUBLISH_PORT` / `APP_PORT` |
 | Análise parada em "na fila" e aviso "Nenhum worker ativo" | `RUN_EMBEDDED_WORKER=false` sem worker: rode `make worker` (ou volte para `true`) |
+| Análise com "esgotou as 3 tentativas de processamento" | Ela foi retomada três vezes e nenhuma terminou — em geral o worker morre no meio (veja os logs dele). Analise nova para tentar outra vez; `MAX_JOB_ATTEMPTS` muda o limite |
 | Aviso "Análise de IA desabilitada" na análise | Chave inválida ou `OPENROUTER_MODEL` indisponível para ela; o motivo está no aviso e no log da subida |
 | `/healthz` responde `503` | O app não alcança o banco: veja `docker compose ps` ou o PostgreSQL local |
 

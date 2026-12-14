@@ -7,12 +7,13 @@ nenhum dos dois gerencie transacao.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, delete, func, or_, select
+from sqlalchemy import CursorResult, and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -21,7 +22,7 @@ from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity
 from geo_analyzer.domain.entities.annotation import PageNote, RecommendationStatus, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
-from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobStatus
+from geo_analyzer.domain.entities.job import JOB_LEASE_SECS, AnalyzedSite, Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
@@ -44,6 +45,50 @@ from geo_analyzer.infrastructure.db.models import (
     WorkerHeartbeatRow,
 )
 
+logger = logging.getLogger(__name__)
+
+HELD_BY_WORKER = (
+    JobStatus.DISCOVERING.value,
+    JobStatus.CRAWLING.value,
+    JobStatus.ANALYZING.value,
+)
+"""Os status em que um worker esta, agora, com o job nas maos.
+
+`queued_domain_limit` fica de fora de proposito: ele e espera por slot de
+dominio (SPEC-012), nao processamento, e nao tem worker para morrer.
+"""
+
+
+def _ready_for_claim() -> Any:
+    """A consulta da fila dos prontos (CA-011.2), uma linha por vez.
+
+    Dois estados prontos desde a SPEC-006 — `pending` e `selecting` com
+    `pages_list` — e, nos dois, nenhum lease em vigor: um job com `locked_until`
+    no futuro esta nas maos de um worker vivo e nao e da fila. O vencimento e
+    comparado com `now()` do banco, a mesma fonte que grava o lease.
+    """
+    return (
+        select(JobRow)
+        .where(
+            or_(
+                JobRow.status == JobStatus.PENDING.value,
+                and_(
+                    JobRow.status == JobStatus.SELECTING.value,
+                    JobRow.pages_list.is_not(None),
+                ),
+            ),
+            or_(JobRow.locked_until.is_(None), JobRow.locked_until < func.now()),
+        )
+        .order_by(JobRow.created_at, JobRow.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+
+
+def _lease_deadline() -> Any:
+    """`now() + JOB_LEASE_SECS` calculado pelo banco, para o UPDATE do heartbeat."""
+    return func.now() + func.make_interval(0, 0, 0, 0, 0, 0, float(JOB_LEASE_SECS))
+
 
 class SqlJobRepository:
     """Jobs em PostgreSQL."""
@@ -64,6 +109,13 @@ class SqlJobRepository:
             return mappers.job_to_entity(row) if row else None
 
     async def save(self, job: Job) -> Job:
+        """Grava o estado do job. O lease so e tocado quando o job termina.
+
+        `apply_job_to_row` nao copia o lease de proposito (veja o mapper); aqui
+        o job terminal e a unica excecao: ele nao esta mais nas maos de ninguem,
+        e deixar o lease gravado faria o `/healthz` e a fila lerem um dono que
+        nao existe mais.
+        """
         async with self._session_factory() as session, session.begin():
             row = await session.get(JobRow, job.id)
             if row is None:
@@ -71,6 +123,8 @@ class SqlJobRepository:
                 session.add(row)
             else:
                 mappers.apply_job_to_row(job, row)
+            if job.status.is_terminal:
+                mappers.apply_lease_to_row(job.lease_released(), row)
             await session.flush()
             return mappers.job_to_entity(row)
 
@@ -208,43 +262,116 @@ class SqlJobRepository:
             row = (await session.execute(stmt)).scalar_one_or_none()
             return mappers.job_to_entity(row) if row else None
 
-    async def claim_next_ready(self) -> Job | None:
+    async def claim_next_ready(self, *, max_attempts: int | None = None) -> Job | None:
         """`SELECT ... FOR UPDATE SKIP LOCKED`: o job pronto mais antigo, que
-        nenhuma outra transacao esta assumindo, muda de status no mesmo commit.
+        nenhuma outra transacao esta assumindo, muda de status e ganha o lease
+        no mesmo commit (CA-011.2).
 
         Pronto = `pending` (a descobrir) ou `selecting` com `pages_list` gravado
-        (a analisar, CA-006.3). Um `selecting` sem selecao espera o usuario e
-        nao aparece aqui.
+        (a analisar, CA-006.3), em ambos os casos sem lease em vigor. Um
+        `selecting` sem selecao espera o usuario e nao aparece aqui.
+
+        `max_attempts` reprova, em vez de assumir, o job que ja gastou as
+        tentativas (CA-011.5) e segue para o proximo da fila: parar no primeiro
+        esgotado deixaria o worker dormindo 2s com jobs bons esperando atras
+        dele. `None` desliga o limite.
+        """
+        async with self._session_factory() as session, session.begin():
+            while True:
+                row = (await session.execute(_ready_for_claim())).scalar_one_or_none()
+                if row is None:
+                    return None
+                job = mappers.job_to_entity(row)
+                now = (await session.execute(select(func.now()))).scalar_one()
+                if max_attempts is not None and job.attempts_exhausted(max_attempts):
+                    # Reprovado e flushado aqui mesmo: o proximo SELECT desta
+                    # transacao enxerga a propria escrita e nao o devolve de novo.
+                    mappers.apply_job_to_row(job.exhausted(max_attempts=max_attempts, now=now), row)
+                    mappers.apply_lease_to_row(job.lease_released(), row)
+                    await session.flush()
+                    logger.warning(
+                        "job %s reprovado: esgotou %s tentativa(s) de processamento",
+                        job.id,
+                        max_attempts,
+                    )
+                    continue
+                claimed = (
+                    job.claimed_for_analysis(now=now)
+                    if job.ready_for_analysis
+                    else job.claimed(now=now)
+                )
+                lease = claimed.leased(
+                    token=str(uuid.uuid4()), until=now + timedelta(seconds=JOB_LEASE_SECS)
+                )
+                mappers.apply_job_to_row(lease, row)
+                mappers.apply_lease_to_row(lease, row)
+                await session.flush()
+                return mappers.job_to_entity(row)
+
+    async def renew_lease(self, job_id: str, *, token: str) -> bool:
+        """Estende o lease do job por mais `JOB_LEASE_SECS` (CA-011.3).
+
+        False quando o token nao corresponde: ou o job ja foi reassumido por
+        outro worker, ou ja terminou e soltou o lease. Nos dois casos quem
+        chamou perdeu o job e tem de abortar o processamento.
+
+        O vencimento e calculado pelo relogio do banco (`now()`), a mesma fonte
+        que a fila consulta para decidir se um lease venceu — relogio de worker
+        adiantado nao compra tempo de lease, nem atrasado o perde.
+        """
+        async with self._session_factory() as session, session.begin():
+            stmt = (
+                update(JobRow)
+                .where(JobRow.id == job_id, JobRow.lock_token == token)
+                .values(locked_until=_lease_deadline())
+            )
+            result = cast(CursorResult[Any], await session.execute(stmt))
+            return result.rowcount == 1
+
+    async def release_lease(self, job_id: str, *, token: str) -> bool:
+        """Zera `locked_until`/`lock_token` se o lease ainda for de `token`."""
+        async with self._session_factory() as session, session.begin():
+            stmt = (
+                update(JobRow)
+                .where(JobRow.id == job_id, JobRow.lock_token == token)
+                .values(locked_until=None, lock_token=None)
+            )
+            result = cast(CursorResult[Any], await session.execute(stmt))
+            return result.rowcount == 1
+
+    async def requeue_expired(self) -> int:
+        """Devolve para a fila os jobs cujo worker parou de dar sinal (CA-011.3).
+
+        Worker morto para de renovar o lease; vencido o prazo, o job volta para
+        `pending` (ou `selecting`, se a selecao ja estava gravada) e o proximo
+        worker o retoma de onde parou, sem baixar de novo as paginas ja gravadas
+        (CA-014.3). `FOR UPDATE SKIP LOCKED` mantem a garantia de nunca haver
+        dois processamentos simultaneos: a linha que outra transacao esta
+        mexendo e pulada, e a tentativa seguinte a pega.
+
+        Devolve quantos jobs voltaram para a fila.
         """
         async with self._session_factory() as session, session.begin():
             stmt = (
                 select(JobRow)
                 .where(
-                    or_(
-                        JobRow.status == JobStatus.PENDING.value,
-                        and_(
-                            JobRow.status == JobStatus.SELECTING.value,
-                            JobRow.pages_list.is_not(None),
-                        ),
-                    )
+                    JobRow.status.in_(HELD_BY_WORKER),
+                    JobRow.locked_until.is_not(None),
+                    JobRow.locked_until < func.now(),
                 )
                 .order_by(JobRow.created_at, JobRow.id)
-                .limit(1)
                 .with_for_update(skip_locked=True)
             )
-            row = (await session.execute(stmt)).scalar_one_or_none()
-            if row is None:
-                return None
-            job = mappers.job_to_entity(row)
+            rows = (await session.execute(stmt)).scalars().all()
             now = datetime.now(UTC)
-            claimed = (
-                job.claimed_for_analysis(now=now)
-                if job.ready_for_analysis
-                else job.claimed(now=now)
-            )
-            mappers.apply_job_to_row(claimed, row)
-            await session.flush()
-            return mappers.job_to_entity(row)
+            for row in rows:
+                job = mappers.job_to_entity(row)
+                mappers.apply_job_to_row(job.returned_to_queue(now=now), row)
+                mappers.apply_lease_to_row(job.lease_released(), row)
+                logger.warning(
+                    "job %s: lease vencido em %s, devolvido para a fila", job.id, job.locked_until
+                )
+            return len(rows)
 
     async def return_to_queue(self, job_id: str) -> bool:
         async with self._session_factory() as session, session.begin():
@@ -255,7 +382,9 @@ class SqlJobRepository:
             job = mappers.job_to_entity(row)
             if job.status.is_terminal:
                 return False
-            mappers.apply_job_to_row(job.returned_to_queue(now=datetime.now(UTC)), row)
+            devolvido = job.returned_to_queue(now=datetime.now(UTC))
+            mappers.apply_job_to_row(devolvido, row)
+            mappers.apply_lease_to_row(devolvido, row)
             return True
 
     async def count_pages(self, job_id: str) -> int:

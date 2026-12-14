@@ -17,6 +17,20 @@ from types import MappingProxyType
 from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.errors import EmptySelection, InvalidStatusTransition
 
+JOB_LEASE_SECS = 300
+"""Validade do lease de um job assumido: 5 minutos (CA-011.3).
+
+Quem assume um job grava `locked_until = agora + isto` e o renova a cada
+`JOB_HEARTBEAT_INTERVAL_SECS`. Worker morto para de renovar, o lease vence e
+outro worker devolve o job para a fila.
+"""
+
+ATTEMPTS_EXHAUSTED = (
+    "Job esgotou as {max_attempts} tentativas de processamento (MAX_JOB_ATTEMPTS) "
+    "sem concluir. Nenhum worker vai assumi-lo de novo."
+)
+"""Mensagem do job reprovado por esgotamento de tentativas (CA-011.5)."""
+
 
 @dataclass(frozen=True, slots=True)
 class AnalyzedSite:
@@ -102,6 +116,20 @@ class Job:
     total_pages: int = 0
     processed_pages: int = 0
     attempts: int = 0
+    locked_until: datetime | None = None
+    """Ate quando vale o lease do worker que assumiu o job (CA-011.3).
+
+    `None` = ninguem o esta processando. Vencido = o worker que o assumiu parou
+    de dar sinal de vida, e o job pode ser devolvido para a fila.
+    """
+    lock_token: str | None = None
+    """Identifica *qual* assuncao detem o lease (CA-011.3).
+
+    O worker renova o lease informando o token; token divergente significa que
+    o job ja foi reassumido por outro worker e que este deve abortar. Sem ele,
+    um worker que voltou de uma pausa longa continuaria escrevendo sobre um job
+    que nao e mais dele.
+    """
     created_at: datetime | None = None
     updated_at: datetime | None = None
     finished_at: datetime | None = None
@@ -149,6 +177,11 @@ class Job:
         changes: dict[str, object] = {"status": status, "updated_at": now}
         if status.is_terminal:
             changes["finished_at"] = now
+            # Job terminado nao esta nas maos de worker nenhum: o lease morre
+            # com ele. Sem isso, um `completed` ficaria exibindo um lock_token
+            # de uma assuncao que ja acabou.
+            changes["locked_until"] = None
+            changes["lock_token"] = None
         if status is JobStatus.CANCELLED:
             changes["cancelled_at"] = now
         if error_message is not None:
@@ -174,6 +207,47 @@ class Job:
         if self.pages_list is None:
             raise InvalidStatusTransition("job sem selecao de paginas nao pode ser analisado")
         return replace(self.transition_to(JobStatus.CRAWLING, now=now), attempts=self.attempts + 1)
+
+    def leased(self, *, token: str, until: datetime) -> Job:
+        """Grava o lease da assuncao: `token` e ate quando ele vale (CA-011.3).
+
+        Separado de `claimed`/`claimed_for_analysis` porque quem decide o
+        instante de vencimento e o relogio do banco, nao o do processo: dois
+        workers com relogios diferentes gravariam leases incomparaveis, e um
+        deles roubaria o job do outro sem que ninguem tivesse morrido.
+        """
+        return replace(self, lock_token=token, locked_until=until)
+
+    def lease_released(self) -> Job:
+        """Solta o lease sem mexer no status: o job deixa de ter dono."""
+        return replace(self, lock_token=None, locked_until=None)
+
+    def lease_expired(self, *, now: datetime) -> bool:
+        """O lease venceu? Job sem lease nao esta nas maos de ninguem (False)."""
+        return self.locked_until is not None and self.locked_until <= now
+
+    def attempts_exhausted(self, max_attempts: int) -> bool:
+        """Ja gastou todas as tentativas de processamento (CA-011.5)?
+
+        Comparado **antes** de contar a tentativa seguinte: `claimed` incrementa
+        `attempts`, entao um job com 3 tentativas e `MAX_JOB_ATTEMPTS=3` ja teve
+        as tres chances e nao pode ganhar uma quarta.
+
+        `max_attempts` nao positivo desliga o limite: nunca esgota.
+        """
+        return max_attempts > 0 and self.attempts >= max_attempts
+
+    def exhausted(self, *, max_attempts: int, now: datetime | None = None) -> Job:
+        """Reprova o job que esgotou as tentativas, com a razao escrita (CA-011.5).
+
+        O job tem de sair da fila dizendo por que: sem a mensagem, o usuario ve
+        um `failed` sem causa, que e indistinguivel de um erro da pagina.
+        """
+        return self.transition_to(
+            JobStatus.FAILED,
+            now=now,
+            error_message=ATTEMPTS_EXHAUSTED.format(max_attempts=max_attempts),
+        )
 
     def with_selection(
         self, urls: Sequence[str], *, limit: int, now: datetime | None = None
@@ -210,8 +284,12 @@ class Job:
         Job que ja tem selecao volta para `selecting`, a fila dos prontos, e nao
         para o inicio: redescobrir nao acrescentaria nada e a escolha do usuario
         continua valendo.
+
+        Solta o lease junto: um job de volta na fila sem dono, mas com
+        `locked_until` no futuro, so seria assumido de novo depois de cinco
+        minutos de espera que nao servem a ninguem.
         """
         if self.status.is_terminal:
             raise InvalidStatusTransition(f"job {self.status.value} nao pode voltar para a fila")
         target = JobStatus.SELECTING if self.pages_list is not None else JobStatus.PENDING
-        return replace(self, status=target, updated_at=now)
+        return replace(self, status=target, updated_at=now, lock_token=None, locked_until=None)

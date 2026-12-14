@@ -76,16 +76,20 @@ def _worker(
         "concurrency": 1,
         "poll_interval": 0.01,
         "heartbeat_interval": 30.0,
+        "job_heartbeat_interval": 30.0,
+        "lease_reap_interval": 30.0,
         "shutdown_grace": 1.0,
         "scheduler_interval": 30.0,
     }
     options.update(kwargs)
+    max_attempts = options.pop("max_attempts", None)
     return Worker(
         jobs=jobs,
         runner=runner,
         heartbeats=heartbeats or InMemoryWorkerHeartbeats(),
         worker_id="teste:1:abc",
         concurrency=int(options.pop("concurrency")),
+        max_attempts=int(max_attempts) if max_attempts is not None else None,
         scheduler=scheduler,
         **options,
     )
@@ -177,7 +181,7 @@ async def test_falha_ao_consultar_a_fila_nao_derruba_o_worker() -> None:
     original = jobs.claim_next_ready
     falhas = 0
 
-    async def instavel() -> Job | None:
+    async def instavel(*, max_attempts: int | None = None) -> Job | None:
         nonlocal falhas
         if falhas < 2:
             falhas += 1
@@ -421,3 +425,314 @@ async def test_encerramento_para_o_laco_do_agendador() -> None:
     parado = scheduler.ticks
     await asyncio.sleep(0.05)
     assert scheduler.ticks == parado
+
+
+# ------------------------------------------------------- lease do job (CA-011.3)
+
+
+async def test_assumir_grava_o_lease_do_job() -> None:
+    jobs = InMemoryJobRepository()
+    await _enqueue(jobs, 1)
+    runner = GatedRunner(jobs)
+
+    worker = _worker(jobs, runner)
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: runner.running == 1)
+
+    assumido = jobs.jobs["j0"]
+    assert assumido.lock_token is not None
+    assert assumido.locked_until is not None
+    assert assumido.lease_expired(now=datetime.now(UTC)) is False
+
+    runner.gate.set()
+    await _until(lambda: jobs.jobs["j0"].status is JobStatus.COMPLETED)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+async def test_heartbeat_do_job_renova_o_lease_enquanto_ele_roda() -> None:
+    jobs = InMemoryJobRepository()
+    await _enqueue(jobs, 1)
+    runner = GatedRunner(jobs)
+    worker = _worker(jobs, runner, job_heartbeat_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: len(jobs.renewals) >= 3)
+
+    assert set(jobs.renewals) == {"j0"}
+    runner.gate.set()
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+async def test_lease_e_solto_ao_fim_do_processamento() -> None:
+    """Sem soltar, a segunda metade do job esperaria o lease vencer para rodar."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="j0", url="https://site.com/", created_at=BASE))
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    assert await _worker(jobs, runner).process_next() is True
+
+    assert jobs.jobs["j0"].lock_token is None
+    assert jobs.jobs["j0"].locked_until is None
+
+
+async def test_token_divergente_aborta_o_processamento_sem_tocar_no_job() -> None:
+    """CA-011.3: o job agora e de outro worker; mexer nele atrapalharia o dono."""
+    jobs = InMemoryJobRepository()
+    await _enqueue(jobs, 1)
+    runner = GatedRunner(jobs)  # gate nunca abre: so o lease perdido o interrompe
+    worker = _worker(jobs, runner, job_heartbeat_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: runner.running == 1)
+    # outro worker reassume: o token muda no banco
+    roubado = replace(jobs.jobs["j0"], lock_token="de-outro-worker")
+    jobs.jobs["j0"] = roubado
+
+    await _until(lambda: runner.cancelled == ["j0"])
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+    atual = jobs.jobs["j0"]
+    assert atual.lock_token == "de-outro-worker", "o lease do novo dono ficou intacto"
+    assert atual.status is JobStatus.DISCOVERING, "nao foi devolvido para a fila"
+    assert worker.in_flight == set()
+
+
+async def test_lease_perdido_nao_para_o_worker() -> None:
+    """Abortado um job, o consumidor segue para o proximo da fila."""
+    jobs = InMemoryJobRepository()
+    await _enqueue(jobs, 2)
+    runner = GatedRunner(jobs)
+    worker = _worker(jobs, runner, job_heartbeat_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: runner.running == 1)
+    jobs.jobs["j0"] = replace(jobs.jobs["j0"], lock_token="de-outro-worker")
+    await _until(lambda: runner.started == ["j0", "j1"])
+
+    runner.gate.set()
+    await _until(lambda: jobs.jobs["j1"].status is JobStatus.COMPLETED)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+async def test_falha_ao_renovar_o_lease_nao_aborta_o_job() -> None:
+    """Banco fora por um instante nao pode custar o job: a proxima tenta de novo."""
+    jobs = InMemoryJobRepository()
+    await _enqueue(jobs, 1)
+    runner = GatedRunner(jobs)
+    falhas = 0
+
+    async def instavel(job_id: str, *, token: str) -> bool:
+        nonlocal falhas
+        falhas += 1
+        raise ConnectionError("banco fora")
+
+    jobs.renew_lease = instavel  # type: ignore[method-assign]
+    worker = _worker(jobs, runner, job_heartbeat_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: falhas >= 3)
+
+    assert runner.cancelled == []
+    assert runner.running == 1
+    runner.gate.set()
+    await _until(lambda: jobs.jobs["j0"].status is JobStatus.COMPLETED)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+# ------------------------------------------- reassuncao de worker morto (CA-011.3)
+
+
+async def test_varredura_devolve_para_a_fila_o_job_de_worker_morto() -> None:
+    jobs = InMemoryJobRepository()
+    abandonado = Job(
+        id="morto",
+        url="https://site.com/",
+        status=JobStatus.ANALYZING,
+        pages_list=("https://site.com/a",),
+        attempts=1,
+        created_at=BASE,
+        lock_token="worker-que-morreu",
+        locked_until=datetime.now(UTC) - timedelta(minutes=1),
+    )
+    await jobs.add(abandonado)
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+    worker = _worker(jobs, runner)
+
+    assert await worker.reap_expired_leases() == 1
+
+    devolvido = jobs.jobs["morto"]
+    assert devolvido.status is JobStatus.SELECTING, "a escolha do usuario continua valendo"
+    assert devolvido.lock_token is None
+    assert await worker.process_next() is True
+    assert jobs.jobs["morto"].attempts == 2
+
+
+async def test_varredura_nao_toca_em_job_de_worker_vivo() -> None:
+    jobs = InMemoryJobRepository()
+    await _enqueue(jobs, 1)
+    runner = GatedRunner(jobs)
+    worker = _worker(jobs, runner)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: runner.running == 1)
+
+    assert await worker.reap_expired_leases() == 0
+    assert jobs.jobs["j0"].status is JobStatus.DISCOVERING
+
+    runner.gate.set()
+    await _until(lambda: jobs.jobs["j0"].status is JobStatus.COMPLETED)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+async def test_a_subida_retoma_job_interrompido_por_queda_de_maquina() -> None:
+    """CA-011.5: ninguem chegou a devolver o job; so o lease vencido o liberta."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(
+        Job(
+            id="orfao",
+            url="https://site.com/",
+            status=JobStatus.DISCOVERING,
+            attempts=1,
+            created_at=BASE,
+            lock_token="worker-que-morreu",
+            locked_until=datetime.now(UTC) - timedelta(minutes=10),
+        )
+    )
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    await _worker(jobs, runner).announce()
+
+    assert jobs.jobs["orfao"].status is JobStatus.PENDING
+
+
+async def test_laco_repete_a_varredura_no_intervalo() -> None:
+    jobs = InMemoryJobRepository()
+    varreduras = 0
+    original = jobs.requeue_expired
+
+    async def contando() -> int:
+        nonlocal varreduras
+        varreduras += 1
+        return await original()
+
+    jobs.requeue_expired = contando  # type: ignore[method-assign]
+    worker = _worker(jobs, GatedRunner(jobs), lease_reap_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: varreduras >= 3)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+    parado = varreduras
+    await asyncio.sleep(0.05)
+    assert varreduras == parado, "o encerramento para o laco"
+
+
+async def test_falha_na_varredura_nao_derruba_o_worker() -> None:
+    jobs = InMemoryJobRepository()
+    await _enqueue(jobs, 1)
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    async def quebrada() -> int:
+        raise ConnectionError("banco fora")
+
+    jobs.requeue_expired = quebrada  # type: ignore[method-assign]
+    worker = _worker(jobs, runner, lease_reap_interval=0.01)
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: runner.started == ["j0"])
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+
+# ------------------------------------------- limite de tentativas (CA-011.5)
+
+
+async def test_job_que_esgotou_as_tentativas_e_reprovado_e_nao_assumido() -> None:
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="insistente", url="https://site.com/", attempts=3, created_at=BASE))
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    assert await _worker(jobs, runner, max_attempts=3).process_next() is False
+
+    reprovado = jobs.jobs["insistente"]
+    assert reprovado.status is JobStatus.FAILED
+    assert reprovado.error_message is not None
+    assert "MAX_JOB_ATTEMPTS" in reprovado.error_message
+    assert runner.started == [], "nenhum worker o assumiu de novo"
+
+
+async def test_job_esgotado_nao_segura_a_fila_atras_dele() -> None:
+    """Parar no esgotado deixaria o worker dormindo com jobs bons esperando."""
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="insistente", url="https://a.com/", attempts=3, created_at=BASE))
+    await jobs.add(Job(id="bom", url="https://b.com/", created_at=BASE + timedelta(seconds=1)))
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    assert await _worker(jobs, runner, max_attempts=3).process_next() is True
+
+    assert runner.started == ["bom"]
+    assert jobs.jobs["insistente"].status is JobStatus.FAILED
+    assert jobs.jobs["bom"].status is JobStatus.COMPLETED
+
+
+async def test_sem_limite_configurado_o_job_e_sempre_reassumido() -> None:
+    jobs = InMemoryJobRepository()
+    await jobs.add(Job(id="veterano", url="https://a.com/", attempts=99, created_at=BASE))
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    assert await _worker(jobs, runner).process_next() is True
+
+    assert jobs.jobs["veterano"].attempts == 100
+    assert jobs.jobs["veterano"].status is JobStatus.COMPLETED
+
+
+async def test_lease_recusado_por_job_ja_concluido_nao_e_reassuncao() -> None:
+    """O job solta o proprio lease ao concluir; isso nao e perda do job.
+
+    Entre a conclusao e o fim da task do runner, a renovacao seguinte e recusada
+    — e abortar ali cancelaria a finalizacao e anunciaria uma reassuncao que
+    ninguem fez.
+    """
+    jobs = InMemoryJobRepository()
+    await _enqueue(jobs, 1)
+
+    class ConcluiEDemora:
+        """Conclui o job (soltando o lease) e so depois termina de arrumar a casa."""
+
+        def __init__(self) -> None:
+            self.cancelled: list[str] = []
+            self.finalizou = asyncio.Event()
+
+        async def run(self, job_id: str) -> None:
+            job = await jobs.get(job_id)
+            assert job is not None
+            await jobs.save(replace(job, status=JobStatus.COMPLETED).lease_released())
+            try:
+                await asyncio.sleep(0.2)  # limpeza do fetcher, no job real
+                self.finalizou.set()
+            except asyncio.CancelledError:
+                self.cancelled.append(job_id)
+                raise
+
+    runner = ConcluiEDemora()
+    worker = _worker(jobs, runner, job_heartbeat_interval=0.01)  # type: ignore[arg-type]
+
+    assert await worker.process_next() is True
+
+    assert runner.finalizou.is_set()
+    assert runner.cancelled == []
+    assert jobs.jobs["j0"].status is JobStatus.COMPLETED

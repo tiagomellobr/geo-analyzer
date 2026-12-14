@@ -9,20 +9,23 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity, ActivityEntry
 from geo_analyzer.domain.entities.annotation import PageNote, RecommendationStatus, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
-from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobStatus
+from geo_analyzer.domain.entities.job import JOB_LEASE_SECS, AnalyzedSite, Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
 from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
+
+_HELD_BY_WORKER = frozenset({JobStatus.DISCOVERING, JobStatus.CRAWLING, JobStatus.ANALYZING})
+"""Status em que um worker detem o job, como em `HELD_BY_WORKER` do SQL."""
 
 
 def _newest_first(jobs: Iterable[Job]) -> list[Job]:
@@ -56,6 +59,8 @@ class InMemoryJobRepository:
         (CA-006.4/CA-006.5).
         """
         self.saves = 0
+        self.renewals: list[str] = []
+        """Cada renovacao de lease aceita, na ordem (CA-011.3)."""
         self.skipped: dict[str, list[SkippedUrl]] = {}
         self.discovered: dict[str, list[str]] = {}
 
@@ -168,23 +173,67 @@ class InMemoryJobRepository:
     async def list_discovered(self, job_id: str) -> Sequence[str]:
         return list(self.discovered.get(job_id, []))
 
-    async def claim_next_ready(self) -> Job | None:
-        """Mais antigo primeiro (ordem de insercao quando `created_at` falta)."""
-        ready = [
+    async def claim_next_ready(self, *, max_attempts: int | None = None) -> Job | None:
+        """Mais antigo primeiro (ordem de insercao quando `created_at` falta).
+
+        Reproduz as duas regras do SQL que mudam o resultado: job com lease em
+        vigor nao esta na fila, e job que esgotou as tentativas e reprovado em
+        vez de assumido, seguindo a fila para o proximo (CA-011.5).
+        """
+        while True:
+            now = datetime.now(UTC)
+            ready = [
+                job
+                for job in self.jobs.values()
+                if (job.status is JobStatus.PENDING or job.ready_for_analysis)
+                and (job.locked_until is None or job.lease_expired(now=now))
+            ]
+            if not ready:
+                return None
+            oldest = min(ready, key=lambda job: job.created_at or datetime.min.replace(tzinfo=UTC))
+            if max_attempts is not None and oldest.attempts_exhausted(max_attempts):
+                await self.save(
+                    oldest.exhausted(max_attempts=max_attempts, now=now).lease_released()
+                )
+                continue
+            claimed = (
+                oldest.claimed_for_analysis(now=now)
+                if oldest.ready_for_analysis
+                else oldest.claimed(now=now)
+            )
+            return await self.save(
+                claimed.leased(
+                    token=str(uuid.uuid4()), until=now + timedelta(seconds=JOB_LEASE_SECS)
+                )
+            )
+
+    async def renew_lease(self, job_id: str, *, token: str) -> bool:
+        job = self.jobs.get(job_id)
+        if job is None or job.lock_token != token:
+            return False
+        await self.save(
+            job.leased(token=token, until=datetime.now(UTC) + timedelta(seconds=JOB_LEASE_SECS))
+        )
+        self.renewals.append(job_id)
+        return True
+
+    async def release_lease(self, job_id: str, *, token: str) -> bool:
+        job = self.jobs.get(job_id)
+        if job is None or job.lock_token != token:
+            return False
+        await self.save(job.lease_released())
+        return True
+
+    async def requeue_expired(self) -> int:
+        now = datetime.now(UTC)
+        vencidos = [
             job
             for job in self.jobs.values()
-            if job.status is JobStatus.PENDING or job.ready_for_analysis
+            if job.status in _HELD_BY_WORKER and job.lease_expired(now=now)
         ]
-        if not ready:
-            return None
-        oldest = min(ready, key=lambda job: job.created_at or datetime.min.replace(tzinfo=UTC))
-        now = datetime.now(UTC)
-        claimed = (
-            oldest.claimed_for_analysis(now=now)
-            if oldest.ready_for_analysis
-            else oldest.claimed(now=now)
-        )
-        return await self.save(claimed)
+        for job in vencidos:
+            await self.save(job.returned_to_queue(now=now))
+        return len(vencidos)
 
     async def return_to_queue(self, job_id: str) -> bool:
         job = self.jobs.get(job_id)

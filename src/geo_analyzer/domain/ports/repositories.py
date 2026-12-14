@@ -95,7 +95,7 @@ class JobRepository(Protocol):
         """
         ...
 
-    async def claim_next_ready(self) -> Job | None:
+    async def claim_next_ready(self, *, max_attempts: int | None = None) -> Job | None:
         """Assume o job pronto mais antigo, ou devolve None com a fila vazia.
 
         Dois estados tornam um job pronto para um worker:
@@ -104,8 +104,44 @@ class JobRepository(Protocol):
         - `selecting` com `pages_list` gravado, que ja teve a selecao enviada e
           espera a analise (`Job.claimed_for_analysis`).
 
-        Atomico nos dois casos: o job muda de status na mesma operacao que o
-        seleciona, de modo que dois workers nunca assumem o mesmo job.
+        Atomico nos dois casos: o job muda de status e ganha o lease
+        (`locked_until`/`lock_token`) na mesma operacao que o seleciona, de modo
+        que dois workers nunca assumem o mesmo job.
+
+        `max_attempts` reprova o job que ja gastou as tentativas, em vez de
+        assumi-lo, e segue para o proximo da fila (CA-011.5). `None` = sem limite.
+        """
+        ...
+
+    async def renew_lease(self, job_id: str, *, token: str) -> bool:
+        """Estende o lease do job em andamento (CA-011.3).
+
+        False quando `token` nao e o lease em vigor: o job foi reassumido por
+        outro worker ou ja terminou, e quem chamou tem de abortar — continuar
+        escreveria por cima do trabalho de outro worker.
+        """
+        ...
+
+    async def release_lease(self, job_id: str, *, token: str) -> bool:
+        """Solta o lease ao fim do processamento, sem mexer no status.
+
+        O worker nao detem mais o job: ou ele terminou, ou parou em um estado de
+        espera (`selecting`, aguardando a escolha do usuario). Enquanto o lease
+        ficar gravado, a segunda metade do job espera o prazo vencer para
+        encontrar um worker, e nada mais aconteceria pelos proximos cinco
+        minutos.
+
+        So solta o lease que e de `token`: um job ja reassumido por outro worker
+        nao pode ser destravado por quem o perdeu.
+        """
+        ...
+
+    async def requeue_expired(self) -> int:
+        """Devolve para a fila os jobs com lease vencido; quantos voltaram.
+
+        E assim que o job de um worker morto volta a ser processado (CA-011.3) e
+        que um job interrompido por queda de maquina retoma na subida seguinte
+        (CA-011.5): quem para de dar sinal perde o job no fim do prazo.
         """
         ...
 
