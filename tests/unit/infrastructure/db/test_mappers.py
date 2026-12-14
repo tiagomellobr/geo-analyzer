@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
+from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.infrastructure.db import mappers
 
 AGORA = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
@@ -102,3 +103,40 @@ def test_criterion_sem_evidencia_usa_tupla_vazia() -> None:
     row.evidence = []
 
     assert mappers.criterion_to_entity(row).evidence == ()
+
+
+def test_page_round_trip_preserva_rank_informado() -> None:
+    """CA-008.4 — `current_rank` atravessa os dois sentidos."""
+    page = Page(id="p1", job_id="j1", url="https://site.com/a", current_rank=2)
+
+    voltou = mappers.page_to_entity(mappers.page_to_row(page))
+
+    assert voltou.current_rank == 2
+
+
+def test_page_sem_rank_continua_desconhecida() -> None:
+    page = Page(id="p1", job_id="j1", url="https://site.com/a")
+
+    voltou = mappers.page_to_entity(mappers.page_to_row(page))
+
+    assert voltou.current_rank is None
+
+
+def test_rewrite_round_trip() -> None:
+    """CA-008.2 — o criterio alvo volta como enum, nao como string."""
+    suggestion = RewriteSuggestion(
+        id="s1",
+        page_id="p1",
+        target=CriterionName.CITE_SOURCES,
+        before="antes",
+        after="depois [INSERIR FONTE]",
+        has_placeholder=True,
+    )
+
+    row = mappers.rewrite_to_row(suggestion)
+    voltou = mappers.rewrite_to_entity(row)
+
+    assert row.target == "cite_sources"
+    assert voltou.target is CriterionName.CITE_SOURCES
+    assert voltou.has_placeholder
+    assert (voltou.before, voltou.after) == ("antes", "depois [INSERIR FONTE]")

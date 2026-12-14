@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.domain.errors import ScheduleAlreadyExists
@@ -212,6 +213,17 @@ class InMemoryPageRepository:
     async def exists(self, job_id: str, url: str) -> bool:
         return any(page.job_id == job_id and page.url == url for page in self.pages.values())
 
+    async def set_rank(self, page_id: str, rank: int | None) -> Page | None:
+        """Grava a posicao informada da pagina (CA-008.4)."""
+        from dataclasses import replace
+
+        page = self.pages.get(page_id)
+        if page is None:
+            return None
+        updated = replace(page, current_rank=rank)
+        self.pages[page_id] = updated
+        return updated
+
     async def average_scores(self, job_ids: Sequence[str]) -> dict[str, float]:
         """Mesmo contrato do SQL: job sem pagina analisada fica fora (CA-007.1)."""
         wanted = set(job_ids)
@@ -220,6 +232,33 @@ class InMemoryPageRepository:
             if page.job_id in wanted and page.analyzed and page.geo_score is not None:
                 somas.setdefault(page.job_id, []).append(page.geo_score)
         return {job_id: sum(scores) / len(scores) for job_id, scores in somas.items()}
+
+
+class InMemoryRewriteSuggestionRepository:
+    """`RewriteSuggestionRepository` em memoria (CA-008.2).
+
+    `list_for_page` devolve da mais recente para a mais antiga, como o SQL: a
+    tela mostra nessa ordem, e um duble em ordem de insercao esconderia a
+    diferenca.
+    """
+
+    def __init__(self) -> None:
+        self.by_page: dict[str, list[RewriteSuggestion]] = {}
+        self.replacements = 0
+
+    async def add(self, suggestion: RewriteSuggestion) -> RewriteSuggestion:
+        self.by_page.setdefault(suggestion.page_id, []).append(suggestion)
+        return suggestion
+
+    async def list_for_page(self, page_id: str) -> Sequence[RewriteSuggestion]:
+        return list(reversed(self.by_page.get(page_id, [])))
+
+    async def replace_for_page(
+        self, page_id: str, suggestions: Sequence[RewriteSuggestion]
+    ) -> Sequence[RewriteSuggestion]:
+        self.replacements += 1
+        self.by_page[page_id] = list(suggestions)
+        return list(suggestions)
 
 
 class InMemoryScheduleRepository:

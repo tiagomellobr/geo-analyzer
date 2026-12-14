@@ -34,6 +34,7 @@ from geo_analyzer.interface.deps import (
     get_job_repository,
     get_page_repository,
     get_queue_notifier,
+    get_rewrite_repository,
     get_schedule_repository,
 )
 from geo_analyzer.interface.runner import AnalysisRunner
@@ -43,6 +44,7 @@ from geo_analyzer.worker import Worker
 from tests.doubles import (
     InMemoryJobRepository,
     InMemoryPageRepository,
+    InMemoryRewriteSuggestionRepository,
     InMemoryScheduleRepository,
     InMemoryWorkerHeartbeats,
 )
@@ -139,6 +141,7 @@ def e2e_app(
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
     app.dependency_overrides[get_schedule_repository] = lambda: schedules
+    app.dependency_overrides[get_rewrite_repository] = InMemoryRewriteSuggestionRepository
     app.dependency_overrides[get_queue_notifier] = lambda: worker
     # sem lifespan, o state nao tem resolver: usa a classe real, cujo `resolve` o
     # teste monkeypatcha para nao fazer DNS

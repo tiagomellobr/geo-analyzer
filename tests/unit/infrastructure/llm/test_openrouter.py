@@ -361,3 +361,63 @@ async def test_summarize_page() -> None:
     await gateway.aclose()
 
     assert summary == "A pagina cita poucas fontes."
+
+
+@respx.mock
+async def test_suggest_rewrite() -> None:
+    """T-008.4 — o gateway devolve o par antes/depois ja parseado."""
+    respx.post(CHAT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": '{"before": "Frase antiga.", "after": "Frase nova."}'}}
+                ]
+            },
+        )
+    )
+    gateway = OpenRouterGateway(make_settings(), sleep=Sleeps())
+
+    draft = await gateway.suggest_rewrite(
+        criterion=CriterionName.CITE_SOURCES,
+        page_url="https://exemplo.com/a",
+        content_excerpt="Frase antiga.",
+    )
+    await gateway.aclose()
+
+    assert (draft.before, draft.after) == ("Frase antiga.", "Frase nova.")
+
+
+@respx.mock
+async def test_suggest_rewrite_manda_o_reforco_na_re_solicitacao() -> None:
+    """CA-008.5 — a segunda chamada leva o prompt reforcado."""
+    route = respx.post(CHAT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"before": "a b", "after": "c d"}'}}]},
+        )
+    )
+    gateway = OpenRouterGateway(make_settings(), sleep=Sleeps())
+
+    await gateway.suggest_rewrite(
+        criterion=CriterionName.CITE_SOURCES,
+        page_url="https://exemplo.com/a",
+        content_excerpt="a b",
+        retry=True,
+    )
+    await gateway.aclose()
+
+    enviado = json.loads(route.calls[0].request.content)
+    assert "RECUSADA" in enviado["messages"][1]["content"]
+
+
+async def test_suggest_rewrite_recusa_criterio_sem_objetivo() -> None:
+    gateway = OpenRouterGateway(make_settings(), sleep=Sleeps())
+
+    with pytest.raises(LlmUnavailable):
+        await gateway.suggest_rewrite(
+            criterion=CriterionName.CONTENT_STRUCTURE,
+            page_url="https://exemplo.com/a",
+            content_excerpt="x",
+        )
+    await gateway.aclose()

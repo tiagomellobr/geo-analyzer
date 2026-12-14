@@ -13,7 +13,7 @@ import json
 import re
 from typing import Any
 
-from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable
+from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable, RewriteDraft
 
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
@@ -22,6 +22,8 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 MAX_RECOMMENDATION_CHARS = 1200
 MAX_SUMMARY_CHARS = 1500
+MAX_REWRITE_CHARS = 2000
+"""Teto de cada lado do antes/depois: o trecho e um paragrafo, nao a pagina."""
 
 
 def parse_evaluation(raw: str) -> LlmEvaluation:
@@ -47,6 +49,25 @@ def parse_summary(raw: str) -> str:
     if len(text) > MAX_SUMMARY_CHARS:
         text = text[:MAX_SUMMARY_CHARS].rstrip() + "…"
     return text
+
+
+def parse_rewrite(raw: str) -> RewriteDraft:
+    """Converte a resposta do modelo em `RewriteDraft` (CA-008.2).
+
+    Campo ausente, vazio ou de tipo inesperado e indisponibilidade, nao
+    sugestao parcial: um "depois" sem o "antes" correspondente nao pode ser
+    mostrado no modo comparativo e nem validado contra o original.
+    """
+    data = _load_object(raw)
+    before = _coerce_excerpt(data.get("before"), field="before")
+    after = _coerce_excerpt(data.get("after"), field="after")
+    return RewriteDraft(before=before, after=after)
+
+
+def _coerce_excerpt(value: object, *, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise LlmUnavailable(f"campo '{field}' ausente na sugestao de reescrita")
+    return _WHITESPACE_RE.sub(" ", value).strip()[:MAX_REWRITE_CHARS]
 
 
 def _load_object(raw: str) -> dict[str, Any]:

@@ -20,21 +20,27 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from geo_analyzer.application.errors import JobNotAwaitingSelection, JobNotFound
+from geo_analyzer.application.queries.action_plan import build_action_plan
 from geo_analyzer.application.queries.dashboard import build_dashboard
 from geo_analyzer.application.queries.history import build_history
 from geo_analyzer.application.queries.select_pages import build_select_pages
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
 from geo_analyzer.application.use_cases.compare_jobs import CompareJobsUseCase, is_comparable
+from geo_analyzer.application.use_cases.generate_rewrite import (
+    GenerateRewriteUseCase,
+    RewriteOutcome,
+)
 from geo_analyzer.application.use_cases.schedules import CreateScheduleUseCase
 from geo_analyzer.application.use_cases.select_pages import SelectPagesUseCase
 from geo_analyzer.domain.criteria.catalog import (
     PAPER_DELTA_SUM,
     antipattern_names,
-    informative_names,
     scored_names,
 )
 from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, available_profiles
+from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.entities.job import Job, JobStatus
+from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.schedule import Frequency, parse_frequency
 from geo_analyzer.domain.errors import (
     EmptySelection,
@@ -42,14 +48,18 @@ from geo_analyzer.domain.errors import (
     UnknownFrequency,
     UrlPolicyError,
 )
+from geo_analyzer.domain.rank_advice import parse_rank, rank_options
+from geo_analyzer.infrastructure.http.fetcher import HttpxHtmlFetcher
 from geo_analyzer.infrastructure.svg.sparkline import render_sparkline
 from geo_analyzer.interface.deadline import within
 from geo_analyzer.interface.deps import (
     HostResolverDep,
     JobRepositoryDep,
+    LlmGatewayDep,
     PageRepositoryDep,
     PdfCacheDep,
     QueueNotifierDep,
+    RewriteRepositoryDep,
     ScheduleRepositoryDep,
     SettingsDep,
     WorkerHeartbeatsDep,
@@ -119,6 +129,12 @@ SORT_LABELS: tuple[tuple[str, str], ...] = (
     ("score_asc", "menor score"),
     ("url", "URL"),
 )
+
+BLOCKED_URL_WARNING = (
+    "A página não foi baixada para reescrita porque o endereço dela não passa "
+    "mais na política de URL: {reason}"
+)
+"""CA-001.2 aplicada ao fetch da reescrita, que acontece muito depois da análise."""
 
 HISTORY_LIMIT = 100
 """Execucoes mostradas no historico de um dominio (CA-007.1). Alem disso a
@@ -334,24 +350,104 @@ async def page_detail(
     page_id: str,
     jobs: JobRepositoryDep,
     pages: PageRepositoryDep,
+    rewrites: RewriteRepositoryDep,
+    llm: LlmGatewayDep,
 ) -> HTMLResponse:
-    """CA-001.8: score por criterio, recomendacao e evidencias."""
-    job = await _require_job(jobs, job_id)
-    found = await pages.get(page_id)
-    if found is None or found.job_id != job_id:
-        raise HTTPException(status_code=404, detail="pagina nao encontrada")
+    """CA-001.8: score por criterio, recomendacao e evidencias.
 
-    results = await pages.results_for_page(page_id)
-    groups = (
-        ("Critérios do estudo GEO", [results[n] for n in scored_names() if n in results]),
-        ("Anti-padrão", [results[n] for n in antipattern_names() if n in results]),
-        (
-            "SEO clássico (fora do GEO Score)",
-            [results[n] for n in informative_names() if n in results],
-        ),
+    A partir da Fase 8 a tela traz tambem o plano de acao da SPEC-008:
+    recomendacoes priorizadas por impacto, score potencial estimado, aviso de
+    posicao no ranking e as sugestoes de reescrita ja geradas.
+    """
+    job, found = await _require_page(jobs, pages, job_id, page_id)
+    return await _render_page_detail(
+        request, job=job, page=found, pages=pages, rewrites=rewrites, llm=llm
     )
-    return templates.TemplateResponse(
-        request, "page_detail.html", {"job": job, "page": found, "groups": groups}
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/rank", response_model=None)
+async def set_page_rank(
+    job_id: str,
+    page_id: str,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    current_rank: Annotated[str, Form()] = "",
+) -> RedirectResponse:
+    """CA-008.4: grava a posicao informada da pagina (1-5, ou desconhecida).
+
+    Valor fora de 1-5 e vazio sao a mesma coisa: "nao informado". O campo e uma
+    conveniencia para calibrar o aviso, nao um dado que valha recusar o POST.
+    """
+    await _require_page(jobs, pages, job_id, page_id)
+    await pages.set_rank(page_id, parse_rank(current_rank))
+    return RedirectResponse(f"/jobs/{job_id}/pages/{page_id}", status_code=303)
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/rewrite", response_model=None)
+async def rewrite_page(
+    request: Request,
+    job_id: str,
+    page_id: str,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    rewrites: RewriteRepositoryDep,
+    llm: LlmGatewayDep,
+    settings: SettingsDep,
+    resolver: HostResolverDep,
+    target: Annotated[str, Form()] = "",
+) -> HTMLResponse:
+    """CA-008.2: gera as sugestoes de reescrita da pagina, sob demanda.
+
+    `target` vazio reescreve os criterios criticos de maior impacto; com um
+    criterio, reescreve so aquele e preserva as sugestoes dos outros — e o que
+    torna alcancavel "cada criterio GEO" sem gerar o plano inteiro de uma vez.
+
+    Responde com a propria tela de detalhe reexibida, e nao com um 303: o
+    resultado da geracao (sugestoes novas, ou o aviso de descarte da CA-008.5)
+    precisa aparecer junto, e sem sessao nao ha onde guardar um aviso entre dois
+    requests.
+
+    Sem IA a resposta e 200 com o aviso, nao um erro: o botao ja chega
+    desabilitado na tela, e um POST assim so acontece fora dela.
+    """
+    job, found = await _require_page(jobs, pages, job_id, page_id)
+
+    try:
+        chosen = _rewrite_target(target)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="criterio desconhecido") from None
+
+    # A pagina e baixada de novo aqui, e nao no momento da analise: a politica
+    # de URL (CA-001.2) tem de valer tambem neste fetch. O endereco veio de uma
+    # descoberta validada, mas isso pode ter sido ha meses — e o DNS do host
+    # pode ter passado a apontar para um endereco privado desde entao.
+    try:
+        await _validate(found.url, resolver=resolver, settings=settings)
+    except UrlPolicyError as exc:
+        return await _render_page_detail(
+            request,
+            job=job,
+            page=found,
+            pages=pages,
+            rewrites=rewrites,
+            llm=llm,
+            outcome=RewriteOutcome(warning=BLOCKED_URL_WARNING.format(reason=exc)),
+        )
+
+    fetcher = HttpxHtmlFetcher(settings)
+    try:
+        use_case = GenerateRewriteUseCase(llm=llm, fetcher=fetcher, suggestions=rewrites)
+        outcome = await use_case.execute(
+            found,
+            await pages.results_for_page(page_id),
+            profile=job.weight_profile,
+            target=chosen,
+        )
+    finally:
+        await fetcher.aclose()
+
+    return await _render_page_detail(
+        request, job=job, page=found, pages=pages, rewrites=rewrites, llm=llm, outcome=outcome
     )
 
 
@@ -542,6 +638,76 @@ async def _schedules_with_error(
         },
         status_code=400,
     )
+
+
+async def _render_page_detail(
+    request: Request,
+    *,
+    job: Job,
+    page: Page,
+    pages: PageRepositoryDep,
+    rewrites: RewriteRepositoryDep,
+    llm: LlmGatewayDep,
+    outcome: RewriteOutcome | None = None,
+) -> HTMLResponse:
+    """Desenha o detalhe da pagina. Usada pelo GET e pelo POST de reescrita.
+
+    As sugestoes sao sempre lidas do repositorio, inclusive logo apos a
+    geracao: uma geracao que nao chegou a rodar (sem chave, pagina fora do ar)
+    nao substituiu nada, e mostrar o resultado vazio dela esconderia da tela
+    sugestoes que continuam gravadas.
+    """
+    results = await pages.results_for_page(page.id)
+    stored = await rewrites.list_for_page(page.id)
+    groups = (
+        ("Critérios do estudo GEO", [results[n] for n in scored_names() if n in results]),
+        ("Anti-padrão", [results[n] for n in antipattern_names() if n in results]),
+    )
+    view = build_action_plan(
+        page,
+        results,
+        profile=job.weight_profile,
+        suggestions=stored,
+        llm_enabled=llm is not None and llm.enabled,
+    )
+    return templates.TemplateResponse(
+        request,
+        "page_detail.html",
+        {
+            "job": job,
+            "page": page,
+            "groups": groups,
+            "view": view,
+            "outcome": outcome,
+            "rank_options": rank_options(),
+        },
+    )
+
+
+async def _require_page(
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    job_id: str,
+    page_id: str,
+) -> tuple[Job, Page]:
+    """O job e a pagina, ou 404. A pagina precisa ser **daquele** job."""
+    job = await _require_job(jobs, job_id)
+    found = await pages.get(page_id)
+    if found is None or found.job_id != job_id:
+        raise HTTPException(status_code=404, detail="pagina nao encontrada")
+    return job, found
+
+
+def _rewrite_target(raw: str) -> CriterionName | None:
+    """Le o criterio pedido no formulario. Vazio = os criticos de maior impacto.
+
+    Nome que nao existe no catalogo levanta `ValueError`, e a rota traduz em
+    400: ele so chega aqui por POST montado a mao, e silenciar isso mandaria o
+    usuario de volta a uma tela que nao explica nada.
+    """
+    if not raw.strip():
+        return None
+    return CriterionName(raw.strip())
 
 
 def _elsewhere(job: Job) -> RedirectResponse:

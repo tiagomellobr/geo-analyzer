@@ -25,7 +25,7 @@
 | Fase 5 | Instalação e Execução Local | **8/8** | `concluída` ✔ |
 | Fase 6 | Seleção de Páginas | **7/7** | `concluída` ✔ |
 | Fase 7 | Histórico, Comparação e Agendamentos | **6/6** | `concluída` ✔ |
-| Fase 8 | Plano de Ação | 0/8 | `não iniciada` |
+| Fase 8 | Plano de Ação | **8/8** | `concluída` ✔ |
 | Fase 9 | Benchmark Competitivo | 0/7 | `não iniciada` |
 | Fase 10 | Anotações e Acompanhamento | 0/5 | `não iniciada` |
 | Fase 11 | Fila de Jobs e Workers | 3/7 | `em andamento` (T-011.2, T-011.4, T-011.7 adiantadas na Fase 5; a fila ganhou o segundo estado pronto na Fase 6) |
@@ -33,7 +33,7 @@
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 2/20 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **62/145** | — |
+| **Total** | — | **70/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -765,44 +765,152 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-008 — Recomendações Acionáveis e Reescrita Assistida
 
-- [ ] **T-008.1** Implementar priorização de recomendações em `domain/recommendations.py`
+- [x] **T-008.1** Implementar priorização de recomendações em `domain/recommendations.py`
   - Ordena por `peso_do_critério × (100 − score)`; atribui esforço `baixo`/`médio`/`alto` por critério
   - Cada recomendação carrega o Δ PAWC do paper, a ressalva de `authoritative_tone` e a marca de baixo retorno de `unique_words`
-  - `keyword_stuffing` detectado gera recomendação de **remoção**, nunca de adição
+  - `keyword_stuffing` detectado gera recomendação de **remoção**, nunca de adição, com impacto medido na mesma unidade (pontos de score que a penalidade devolve)
   - _Critério (TDD):_ CA-008.1 — ordem esperada para um conjunto conhecido de scores; stuffing aparece como remoção
 
-- [ ] **T-008.2** Exibir evidências de falha inline no detalhe da página
-  - Trechos vindos de `criterion_results.evidence`; critérios informativos de SEO em bloco separado e rotulado
+- [x] **T-008.2** Exibir evidências de falha inline no detalhe da página
+  - Trechos vindos de `criterion_results.evidence`, inclusive dentro de cada recomendação do plano; critérios informativos de SEO em bloco próprio, rotulado "fora do GEO Score e fora do estudo"
   - _Critério:_ CA-008.1 — página com `cite_sources` zerado mostra os links externos ausentes/encontrados; informativos não se misturam ao plano GEO
 
-- [ ] **T-008.3** Criar migração `0006_action_plan`
+- [x] **T-008.3** Criar migração `0006_action_plan`
   - `rewrite_suggestions(id, page_id, target, before, after, has_placeholder, created_at)` + `pages.current_rank INT NULL`
   - _Critério:_ migração sem erro
 
-- [ ] **T-008.4** Implementar `POST /jobs/{id}/pages/{page_id}/rewrite`
+- [x] **T-008.4** Implementar `POST /jobs/{id}/pages/{page_id}/rewrite`
   - Gera sugestões para trechos críticos via LLM, sob demanda; persiste em `rewrite_suggestions`
+  - Dois alcances: sem `target`, os críticos de maior impacto (até 3) substituindo a rodada inteira; com `target=<critério>`, um critério só, preservando os demais — é o que torna alcançável "cada critério GEO"
+  - A página é rebaixada da rede (o texto não é persistido) e o endereço passa de novo pela política de URL da CA-001.2 no momento do clique
+  - Página com erro de download não gera nada e não mostra plano: sem análise, o diagnóstico seria inventado
   - Botão desabilitado com tooltip quando não há `OPENROUTER_API_KEY`
   - _Critério:_ CA-008.2 — sugestão persistida e exibida em modo antes/depois
 
-- [ ] **T-008.4b** Implementar a guarda anti-fabricação (restrição dura)
+- [x] **T-008.4b** Implementar a guarda anti-fabricação (restrição dura)
   - Prompt proíbe inventar dado, aspas, citação, fonte, autor ou instituição; exige placeholder marcado (ex.: `[INSERIR ESTATÍSTICA COM FONTE]`) quando o dado não existe
   - `validate_no_fabrication(original, suggestion)` em `domain/`: função pura que rejeita percentual, ano ou texto entre aspas ausente do original e não marcado como placeholder
   - Uma re-solicitação ao LLM em caso de falha; segunda falha descarta a sugestão com aviso
   - _Critério (TDD):_ CA-008.5 — página sem estatísticas e sem fontes externas produz sugestões só com placeholders, zero números e zero URLs inventados; teste da função pura com sugestão contendo `"73% dos especialistas"` ausente do original → rejeitada
 
-- [ ] **T-008.5** Implementar `estimate_potential_score()` em `domain/`
+- [x] **T-008.5** Implementar `estimate_potential_score()` em `domain/`
   - Recalcula `calculate_geo_score()` com os critérios recomendados elevados ao alvo — **não** soma ganhos isolados; teto 100
   - UI informa o achado de combinação não aditiva da §5.3 do paper
   - _Critério (TDD):_ CA-008.3 — resultado igual ao recálculo completo; rotulado "estimativa"
 
-- [ ] **T-008.6** Implementar o aviso de posição no ranking
+- [x] **T-008.6** Implementar o aviso de posição no ranking
   - Campo opcional `current_rank` (1–5 ou desconhecido) por página; avisos da Tabela 2 do paper conforme o valor
   - Rank 1–2 → aviso de perda potencial (−30,3% / −22,9% / −20,6%); rank 4–5 → ganho esperado (+115,1% / +99,7% / +97,9%); desconhecido → tabela completa
+  - Rota `POST /jobs/{id}/pages/{page_id}/rank` grava o campo; valor fora de 1–5 e vazio são o mesmo "não informado"
   - _Critério:_ CA-008.4 — aviso correto para cada faixa; nunca oculta recomendações
 
-- [ ] **T-008.7** Implementar a regra de critérios tensionados
+- [x] **T-008.7** Implementar a regra de critérios tensionados
   - `easy_to_understand` e `technical_terms` nunca recomendados juntos para elevação máxima; escolhe pelo peso do perfil ativo e apresenta o outro como alternativa com o trade-off explicado
   - _Critério (TDD):_ CA-008.6 — com ambos baixos no perfil `geral`, recomenda `technical_terms` (peso 0,10 > 0,08)
+
+> **Fase 8 concluída** — verificada em 2026-12-14: 1029 testes passando (897 → 1029), `ruff` e
+> `mypy --strict` limpos em 100 arquivos, `alembic check` sem drift, head único
+> `0006_action_plan` (upgrade → downgrade → upgrade, com `alembic check` depois de cada volta).
+> Os testes de `rewrite_suggestions` (round-trip, `replace_for_page`, CASCADE com o job) e de
+> `pages.current_rank` rodam contra o PostgreSQL real.
+>
+> **Verificado fora dos testes** — com o app real servindo um site local de 2 páginas (uma pobre em
+> fontes e dados, uma de keyword stuffing): o plano de ação da página pobre saiu na ordem
+> `quotation (+23,0) → statistics (+18,0) → cite_sources (+15,0) → fluency (+12,5) → technical
+> (+9,2) → authoritative (+6,2) → easy_to_understand (+4,0)`, cada item com esforço e Δ PAWC; a
+> página de stuffing trouxe **"Remover: Keyword stuffing"** na lista e score estimado 92,2 (não
+> 100, porque o par tensionado da CA-008.6 deixa um dos lados de fora), contra 100,0 da outra.
+> `POST .../rank` com `current_rank=1` devolveu 303 e o banner de perda ("Seu conteudo ja esta no
+> topo… 30,3%… 22,9%… 20,6%"), sem esconder o plano; `current_rank=42` voltou ao aviso de
+> posição desconhecida com a tabela completa. `POST .../rewrite` contra o OpenRouter real gerou as
+> 3 sugestões dos critérios críticos, **todas** com placeholder marcado e **zero** número ou URL
+> inventado (`[INSERIR CITACAO DIRETA COM AS PALAVRAS EXATAS DA FONTE]`,
+> `[INSERIR PERCENTUAL … COM FONTE DE PESQUISA]`), gravadas no banco com `has_placeholder = true`;
+> gerar de novo manteve 3 linhas, não 6. Com `OPENROUTER_API_KEY` vazia o botão veio `disabled`
+> com o tooltip e o POST respondeu 200 com aviso, **sem** apagar as sugestões já gravadas.
+>
+> **Decisões tomadas na fase:**
+>
+> 1. **O impacto é medido em pontos de GEO Score, não em "alta/média/baixa".** Subir um critério
+>    ao alvo acrescenta `peso × gap` ao somatório ponderado — é exatamente a conta da CA-008.1. O
+>    ganho de lado: o anti-padrão entra na **mesma** lista com unidade comparável, porque remover o
+>    stuffing devolve `0,09 × severidade × somatório` pontos.
+> 2. **O score potencial é recalculado, nunca somado.** Com stuffing remanescente (severidade
+>    abaixo do corte de recomendação) a penalidade multiplica o somatório, e a soma dos impactos
+>    deixa de bater com o recálculo — é o caso que o teste fixa.
+> 3. **Score atual da tela também sai do recálculo, não de `pages.geo_score`.** Comparar um número
+>    recalculado com outro gravado faria o "ganho estimado" carregar qualquer divergência de
+>    arredondamento ou de perfil entre as duas origens.
+> 4. **O par tensionado suprime um lado só quando os dois estão baixos.** Um deles já alto não
+>    cria contradição nenhuma: elevar o que falta é compatível com manter o que está bom. Fora
+>    desse caso nada é suprimido, e nenhuma alternativa é anexada.
+> 5. **A guarda anti-fabricação é função pura e verifica quatro coisas** — percentual, ano, trecho
+>    entre aspas e **URL**. A URL vai além da lista da CA-008.5 porque o teste de aceitação dela
+>    exige "zero URLs inventados", e fonte inventada é a fabricação mais cara em GEO.
+> 6. **Dado dentro de `[colchetes]` não é avaliado.** Placeholder marcado é um espaço a preencher,
+>    não uma afirmação do sistema. `Cresceu 73% [INSERIR FONTE]` continua recusado: o número está
+>    fora da marcação.
+> 7. **O `before` precisa ser cópia literal da página.** Inventar o ponto de partida é pior que
+>    inventar o resto: a tela mostraria lado a lado um texto que a página não tem e uma reescrita
+>    dele. A comparação ignora caixa e espaços, porque o modelo reformata quebra de linha mesmo
+>    copiando.
+> 8. **A reescrita rebaixa a página da rede.** `pages` guarda score, badge e resumo, não o texto —
+>    e sem o original não há como validar a sugestão contra ele. Validar é obrigatório, então
+>    buscar de novo é o preço.
+> 9. **A reescrita não passa pelo cache de LLM.** Servir a sugestão anterior faria "gerar de novo"
+>    não gerar nada, ainda por cima na re-solicitação da CA-008.5, que existe justamente para
+>    obter resposta **diferente** da recusada.
+> 10. **Gerar substitui a rodada anterior, em uma transação.** Duas rodadas do mesmo critério
+>    empilhadas na tela não dizem qual é a vigente, e a segunda é sempre a que o usuário acabou de
+>    pedir. Geração em que tudo foi recusado também limpa.
+> 11. **O POST de reescrita responde com a própria tela, não com 303.** Sem sessão não há onde
+>    guardar o aviso de descarte entre dois requests, e o aviso tem de aparecer junto do resultado.
+> 12. **A tela sempre lê as sugestões do repositório, inclusive logo após gerar.** Uma geração que
+>    nem chegou a rodar (sem chave, página fora do ar) não substituiu nada; mostrar o resultado
+>    vazio dela esconderia sugestões que continuam gravadas.
+> 13. **Rank inválido é "não informado", não erro de formulário.** O campo é conveniência para
+>    calibrar o aviso; recusar o POST por causa dele seria desproporcional. NULL é o default
+>    honesto — chutar uma posição inverteria o sinal do aviso.
+> 14. **O aviso de rank nunca oculta recomendação alguma**, nem com rank 1. Ele informa o risco
+>    medido na §5.2; a decisão continua sendo de quem escreve.
+> 15. **Rank 3 ganhou texto próprio.** A CA-008.4 descreve 1–2, 4–5 e desconhecido; cair no texto
+>    de desconhecido para quem informou a posição seria ignorar o que a pessoa acabou de dizer.
+> 16. **Os alvos da reescrita saem do mesmo `build_recommendations` da tela.** Calcular a lista
+>    duas vezes de formas diferentes faria o app recomendar uma coisa e reescrever outra.
+>
+> **Auditoria da fase (2026-12-14), e o que ela corrigiu.** Sete achados, três de substância:
+>
+> 1. **CA-008.2 estava entregue pela metade.** A CA pede "trechos críticos **de cada** critério
+>    GEO" e a implementação só alcançava os 3 de maior impacto — clicar de novo regenerava os
+>    mesmos 3, e `unique_words` era inalcançável. Entrou o alvo por critério (`target=`), com um
+>    botão em cada recomendação; o lote dos críticos continua existindo para quem quer o começo
+>    pronto. Gerar um critério **preserva** as sugestões dos outros; o lote continua substituindo
+>    tudo.
+> 2. **Plano de ação aparecia em página que falhou no download.** Com `results` vazio as funções
+>    puras tratam todo critério como zero, e a tela anunciava "score atual 0,0 → estimado 92,0"
+>    recomendando citações para um texto que o app nunca leu. `ActionPlanView.available` passou a
+>    refletir `Page.analyzed`, e o POST de reescrita recusa a página com a mesma razão.
+> 3. **O fetch da reescrita não revalidava a URL.** Toda outra entrada que dispara download aplica
+>    a CA-001.2 (`/analyze`, descoberta, `POST /schedules`); esta rebaixava `pages.url` sem
+>    checagem nenhuma, e o DNS do host pode ter mudado desde a análise. A rota agora valida antes
+>    de buscar e devolve aviso na própria tela.
+> 4. **Textos que a CA cita verbatim estavam sem acento** (`"Seu conteudo ja esta no topo"`,
+>    `"Sugestoes nunca inventam dados"`, `"1o lugar"`, `"secao 5.2"`). A convenção do projeto é a
+>    do `PROXY_LABEL`: texto que a CA cita vai acentuado, porque é contrato com quem lê a tela.
+>    Mensagem interna e `details` de critério continuam em ASCII.
+> 5. **Falso positivo na guarda anti-fabricação:** apóstrofo e aspas simples eram tratados como
+>    citação, então `'simples'` e `d'água` faziam o app dizer que o modelo insistiu em inventar
+>    dado sem ter inventado. A guarda passou a reconhecer só aspas duplas e guillemets.
+> 6. **Código morto removido:** `critical_targets` (docstring afirmava que a tela usava; não
+>    usava) e `strip_placeholders` (só o teste chamava). `MIN_QUOTE_CHARS` virou a fonte real do
+>    mínimo, em vez de constante decorativa com o número repetido no regex.
+> 7. **`validate_no_fabrication` rodava duas vezes** por sugestão aceita; agora o resultado é
+>    calculado uma vez e passado adiante.
+>
+> Depois das correções: **1047 testes passando**, `ruff` e `mypy --strict` limpos, e nova volta no
+> app real — geração de `unique_words` por critério acrescentou a 4ª sugestão sem apagar as 3
+> anteriores, página forçada a erro de download perdeu plano, score estimado, aviso de rank e bloco
+> de reescrita, e a tela passou a mostrar `§5.3`, `1º lugar` e os avisos acentuados.
 
 ---
 
@@ -1221,7 +1329,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | `0003_llm_summary` | SPEC-004 | `pages.llm_summary` — **criada**, encadeada após `0015_skipped_urls` |
 | `0004_discovered_pages` | SPEC-006 | `job_discovered_urls`, `jobs.pages_list`, `jobs.auto_select` — **criada** na Fase 6, encadeada após `0016_worker_heartbeats` |
 | `0005_history_schedules` | SPEC-007 | `scheduled_analyses` (+ `last_run_at`), `jobs.regression_note` — **criada** na Fase 7, encadeada após `0004_discovered_pages` |
-| `0006_action_plan` | SPEC-008 | `rewrite_suggestions`, `pages.current_rank` |
+| `0006_action_plan` | SPEC-008 | `rewrite_suggestions`, `pages.current_rank` — **criada** na Fase 8, encadeada após `0005_history_schedules` |
 | `0007_benchmarks` | SPEC-009 | `benchmarks`, `benchmark_competitors` |
 | `0008_notes_status_activity` | SPEC-010 | `page_notes`, `recommendation_status`, `activity_log` |
 | `0009_job_queue` | SPEC-011 | `jobs.locked_until/lock_token` (`attempts` já existe; `worker_heartbeats` foi para a `0016`) |

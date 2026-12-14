@@ -11,9 +11,14 @@ from pathlib import Path
 
 from fastapi.templating import Jinja2Templates
 
+from geo_analyzer.application.queries.action_plan import (
+    INFORMATIVE_BLOCK_NOTE,
+    INFORMATIVE_BLOCK_TITLE,
+)
 from geo_analyzer.domain.criteria.catalog import CATALOG
 from geo_analyzer.domain.criteria.score import PROXY_LABEL, SCORE_TYPE
 from geo_analyzer.domain.entities.criterion import CriterionKind
+from geo_analyzer.domain.fabrication import UI_NOTICE as FABRICATION_NOTICE
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 
@@ -22,6 +27,27 @@ BADGE_CLASSES = {
     "yellow": "bg-amber-100 text-amber-800 ring-amber-600/20",
     "red": "bg-rose-100 text-rose-800 ring-rose-600/20",
 }
+
+EFFORT_CLASSES = {
+    "baixo": "bg-emerald-50 text-emerald-700 ring-emerald-600/20",
+    "medio": "bg-amber-50 text-amber-700 ring-amber-600/20",
+    "alto": "bg-rose-50 text-rose-700 ring-rose-600/20",
+}
+"""Esforco estimado de implementacao pelo usuario (CA-008.1)."""
+
+EFFORT_LABELS = {
+    "baixo": "esforço baixo",
+    "medio": "esforço médio",
+    "alto": "esforço alto",
+}
+
+RANK_ADVICE_CLASSES = {
+    "loss": "border-rose-300 bg-rose-50 text-rose-900",
+    "gain": "border-emerald-300 bg-emerald-50 text-emerald-900",
+    "neutral": "border-slate-300 bg-slate-50 text-slate-800",
+    "unknown": "border-slate-300 bg-slate-50 text-slate-800",
+}
+"""CA-008.4: o aviso muda de cor com a faixa, porque muda de sinal."""
 
 BADGE_LABELS = {
     "green": "Bom",
@@ -59,6 +85,20 @@ def format_moment(moment: datetime | None) -> str:
     return moment.strftime("%d/%m/%Y %H:%M UTC")
 
 
+def format_points(points: float | None) -> str:
+    """Impacto em pontos de GEO Score, sempre com uma casa."""
+    if points is None:
+        return "—"
+    return f"{points:.1f}"
+
+
+def format_percent(value: float | None) -> str:
+    """Percentual do paper com sinal explicito (`+42,6%` / `-8,7%`)."""
+    if value is None:
+        return "—"
+    return f"{value:+.1f}%".replace(".", ",")
+
+
 def format_delta(delta: float | None) -> str:
     """Variacao com sinal explicito (`+3.2` / `-5.0`), ou travessao."""
     if delta is None:
@@ -77,5 +117,13 @@ def build_templates() -> Jinja2Templates:
         criterion_kind=criterion_kind,
         format_moment=format_moment,
         format_delta=format_delta,
+        format_points=format_points,
+        format_percent=format_percent,
+        EFFORT_CLASSES=EFFORT_CLASSES,
+        EFFORT_LABELS=EFFORT_LABELS,
+        RANK_ADVICE_CLASSES=RANK_ADVICE_CLASSES,
+        FABRICATION_NOTICE=FABRICATION_NOTICE,
+        INFORMATIVE_TITLE=INFORMATIVE_BLOCK_TITLE,
+        INFORMATIVE_NOTE=INFORMATIVE_BLOCK_NOTE,
     )
     return templates

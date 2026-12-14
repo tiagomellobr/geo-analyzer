@@ -17,9 +17,13 @@ from typing import Any, Final
 import httpx
 
 from geo_analyzer.domain.entities.criterion import CriterionName
-from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable
+from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable, RewriteDraft
 from geo_analyzer.infrastructure.llm import prompts
-from geo_analyzer.infrastructure.llm.parsing import parse_evaluation, parse_summary
+from geo_analyzer.infrastructure.llm.parsing import (
+    parse_evaluation,
+    parse_rewrite,
+    parse_summary,
+)
 from geo_analyzer.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -113,6 +117,29 @@ class OpenRouterGateway:
         )
         raw = await self._chat(messages, json_object=False)
         return parse_summary(raw)
+
+    async def suggest_rewrite(
+        self,
+        *,
+        criterion: CriterionName,
+        page_url: str,
+        content_excerpt: str,
+        retry: bool = False,
+    ) -> RewriteDraft:
+        """Sugere a reescrita de um trecho (CA-008.2). A guarda anti-fabricacao
+        da CA-008.5 e aplicada pelo caso de uso, depois do parse."""
+        if not prompts.supports_rewrite(criterion):
+            raise LlmUnavailable(f"{criterion.value} nao tem objetivo de reescrita")
+
+        messages = prompts.build_rewrite_messages(
+            criterion=criterion,
+            page_url=page_url,
+            content=content_excerpt,
+            max_chars=self._max_chars,
+            retry=retry,
+        )
+        raw = await self._chat(messages, json_object=True)
+        return parse_rewrite(raw)
 
     # ---------------------------------------------------------------- extras
 

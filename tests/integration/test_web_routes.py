@@ -25,26 +25,32 @@ from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResul
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
 from geo_analyzer.domain.entities.regression import RegressionNote
+from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
+from geo_analyzer.domain.ports.fetcher import FetchedPage
+from geo_analyzer.domain.ports.llm import RewriteDraft
 from geo_analyzer.infrastructure.pdf import report as pdf_report
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.deps import (
     get_host_resolver,
     get_job_repository,
+    get_llm_gateway,
     get_page_repository,
     get_pdf_cache,
     get_queue_notifier,
+    get_rewrite_repository,
     get_schedule_repository,
     get_settings,
 )
 from geo_analyzer.interface.web import routes
 from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
-from tests.builders import settings_with
+from tests.builders import page_content, settings_with
 from tests.doubles import (
     InMemoryJobRepository,
     InMemoryPageRepository,
+    InMemoryRewriteSuggestionRepository,
     InMemoryScheduleRepository,
     StubResolver,
 )
@@ -105,6 +111,11 @@ def schedules() -> InMemoryScheduleRepository:
 
 
 @pytest.fixture
+def rewrites() -> InMemoryRewriteSuggestionRepository:
+    return InMemoryRewriteSuggestionRepository()
+
+
+@pytest.fixture
 def pdf_cache(tmp_path: Path) -> PdfCache:
     """Cache de PDF isolado por teste: nada vai para o temporario do sistema."""
     return PdfCache(tmp_path / "pdf-cache")
@@ -115,6 +126,7 @@ def web_app(
     jobs: InMemoryJobRepository,
     pages: InMemoryPageRepository,
     schedules: InMemoryScheduleRepository,
+    rewrites: InMemoryRewriteSuggestionRepository,
     queue: SpyQueue,
     pdf_cache: PdfCache,
 ) -> FastAPI:
@@ -128,6 +140,7 @@ def web_app(
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
     app.dependency_overrides[get_schedule_repository] = lambda: schedules
+    app.dependency_overrides[get_rewrite_repository] = lambda: rewrites
     app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     # resolver dublado por padrao: nenhum teste faz DNS de verdade
@@ -686,7 +699,7 @@ async def test_detalhe_mostra_criterios_evidencias_e_grupos(
     assert "3 fontes externas" in corpo
     assert "https://a.org" in corpo
     assert "Critérios do estudo GEO" in corpo
-    assert "SEO clássico (fora do GEO Score)" in corpo
+    assert "SEO clássico (fora do GEO Score e fora do estudo)" in corpo
     assert PROXY_LABEL in corpo
 
 
@@ -1057,6 +1070,7 @@ async def test_allow_private_hosts_libera_a_intranet_no_analyze(
     app.dependency_overrides[get_job_repository] = lambda: jobs
     app.dependency_overrides[get_page_repository] = lambda: pages
     app.dependency_overrides[get_schedule_repository] = lambda: schedules
+    app.dependency_overrides[get_rewrite_repository] = lambda: rewrites
     app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     app.dependency_overrides[get_host_resolver] = lambda: StubResolver(
@@ -1769,3 +1783,349 @@ async def test_historico_e_comparacao_concordam_sobre_o_mesmo_job(
     assert "+18.0" not in historico
     assert "-2.0" in comparacao
     assert "/jobs/hc1" in comparacao
+
+
+# ------------------------------------------------ plano de acao (SPEC-008)
+
+
+class _StubRewriteLlm:
+    """Gateway de LLM dublado para a rota de reescrita."""
+
+    def __init__(self, *, enabled: bool = True, after: str = "Reescrito com cuidado.") -> None:
+        self._enabled = enabled
+        self._after = after
+        self.calls = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    async def evaluate_criterion(self, **kwargs: object) -> object:  # pragma: no cover
+        raise AssertionError("rota de reescrita nao avalia criterio")
+
+    async def summarize_page(self, **kwargs: object) -> str:  # pragma: no cover
+        raise AssertionError("rota de reescrita nao resume pagina")
+
+    async def suggest_rewrite(
+        self,
+        *,
+        criterion: CriterionName,
+        page_url: str,
+        content_excerpt: str,
+        retry: bool = False,
+    ) -> RewriteDraft:
+        self.calls += 1
+        return RewriteDraft(before="Trecho da pagina.", after=self._after)
+
+
+def _stub_fetcher_factory(text: str = "Trecho da pagina. Segue o corpo do artigo.") -> object:
+    """Fabrica usada no lugar do `HttpxHtmlFetcher` da rota: nada sai na rede."""
+
+    class _Fetcher:
+        def __init__(self, settings: Settings) -> None:
+            self.settings = settings
+
+        async def fetch(self, url: str) -> FetchedPage:
+            return FetchedPage(url=url, content=page_content(url=url, text=text))
+
+        async def fetch_many(self, urls: list[str]) -> list[FetchedPage]:
+            return [await self.fetch(url) for url in urls]
+
+        async def aclose(self) -> None:
+            return None
+
+    return _Fetcher
+
+
+async def test_detalhe_mostra_plano_de_acao_priorizado(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-008.1 — recomendacoes ordenadas, com esforco e delta do paper."""
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/jobs/j1/pages/p1")).text
+
+    assert 'id="action-plan"' in corpo
+    assert "Plano de ação (critérios do estudo GEO)" in corpo
+    assert "peso do critério × (100 − score)" in corpo
+    assert "esforço" in corpo
+    assert "+42.6% em Position-Adjusted Word Count" in corpo
+
+
+async def test_detalhe_mostra_score_potencial_com_ressalva(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-008.3 — "score estimado" com a ressalva da secao 5.3."""
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/jobs/j1/pages/p1")).text
+
+    assert 'id="potential-score"' in corpo
+    assert "score estimado" in corpo
+    assert "estimativa" in corpo
+    assert "§5.3 do paper" in corpo
+
+
+async def test_detalhe_mostra_aviso_de_rank_desconhecido(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-008.4 — sem rank informado, a tabela completa por posicao."""
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/jobs/j1/pages/p1")).text
+
+    assert 'id="rank-advice"' in corpo
+    assert "Cite Sources" in corpo
+    assert "-30,3%" in corpo
+    assert "+115,1%" in corpo
+
+
+async def test_detalhe_com_rank_no_topo_avisa_perda(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages)
+    await pages.set_rank("p1", 1)
+
+    corpo = (await web.get("/jobs/j1/pages/p1")).text
+
+    assert "Seu conteúdo já está no topo" in corpo
+    # o aviso nunca oculta o plano (CA-008.4)
+    assert 'id="action-plan"' in corpo
+
+
+async def test_post_rank_grava_e_redireciona(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages)
+
+    response = await web.post("/jobs/j1/pages/p1/rank", data={"current_rank": "5"})
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/jobs/j1/pages/p1"
+    guardada = await pages.get("p1")
+    assert guardada is not None and guardada.current_rank == 5
+
+
+async def test_post_rank_invalido_vira_desconhecido(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages)
+    await pages.set_rank("p1", 3)
+
+    await web.post("/jobs/j1/pages/p1/rank", data={"current_rank": "99"})
+
+    guardada = await pages.get("p1")
+    assert guardada is not None and guardada.current_rank is None
+
+
+async def test_post_rank_de_pagina_de_outro_job_da_404(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages)
+    await jobs.add(Job(id="j2", url="https://outro.com/"))
+
+    resposta = await web.post("/jobs/j2/pages/p1/rank", data={"current_rank": "1"})
+
+    assert resposta.status_code == 404
+
+
+async def test_botao_de_reescrita_desabilitado_sem_chave(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-008.2 — sem OPENROUTER_API_KEY o botao vem desabilitado com tooltip."""
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/jobs/j1/pages/p1")).text
+
+    assert 'id="rewrite-button"' in corpo
+    assert "disabled" in corpo
+    assert "OPENROUTER_API_KEY" in corpo
+    assert "Sugestões nunca inventam dados" in corpo
+
+
+async def test_post_rewrite_gera_e_exibe_antes_depois(
+    web_app: FastAPI,
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    rewrites: InMemoryRewriteSuggestionRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CA-008.2 — sugestao persistida e exibida em modo antes/depois."""
+    await _seed(jobs, pages)
+    llm = _StubRewriteLlm()
+    web_app.dependency_overrides[get_llm_gateway] = lambda: llm
+    monkeypatch.setattr(routes, "HttpxHtmlFetcher", _stub_fetcher_factory())
+
+    response = await web.post("/jobs/j1/pages/p1/rewrite")
+
+    assert response.status_code == 200
+    assert llm.calls > 0
+    assert "Trecho da pagina." in response.text
+    assert "Reescrito com cuidado." in response.text
+    assert rewrites.by_page["p1"]
+
+
+async def test_post_rewrite_descarta_sugestao_fabricada(
+    web_app: FastAPI,
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    rewrites: InMemoryRewriteSuggestionRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CA-008.5 — dado inventado nao chega a ser gravado nem exibido."""
+    await _seed(jobs, pages)
+    llm = _StubRewriteLlm(after="Hoje 73% dos leitores concordam, diz o instituto.")
+    web_app.dependency_overrides[get_llm_gateway] = lambda: llm
+    monkeypatch.setattr(routes, "HttpxHtmlFetcher", _stub_fetcher_factory())
+
+    response = await web.post("/jobs/j1/pages/p1/rewrite")
+
+    assert response.status_code == 200
+    assert "descartada(s)" in response.text
+    assert "73%" not in response.text
+    assert rewrites.by_page["p1"] == []
+
+
+async def test_post_rewrite_sem_chave_avisa_sem_chamar_o_llm(
+    web_app: FastAPI,
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed(jobs, pages)
+    llm = _StubRewriteLlm(enabled=False)
+    web_app.dependency_overrides[get_llm_gateway] = lambda: llm
+    monkeypatch.setattr(routes, "HttpxHtmlFetcher", _stub_fetcher_factory())
+
+    response = await web.post("/jobs/j1/pages/p1/rewrite")
+
+    assert response.status_code == 200
+    assert "OPENROUTER_API_KEY" in response.text
+    assert llm.calls == 0
+
+
+async def test_post_rewrite_sem_chave_nao_apaga_as_sugestoes_gravadas(
+    web_app: FastAPI,
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    rewrites: InMemoryRewriteSuggestionRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Geracao que nem chegou a rodar nao substituiu nada: a tela mantem o que ha."""
+    await _seed(jobs, pages)
+    await rewrites.add(
+        RewriteSuggestion(
+            id="s1",
+            page_id="p1",
+            target=CriterionName.CITE_SOURCES,
+            before="Trecho antigo.",
+            after="Trecho melhorado.",
+        )
+    )
+    web_app.dependency_overrides[get_llm_gateway] = lambda: _StubRewriteLlm(enabled=False)
+    monkeypatch.setattr(routes, "HttpxHtmlFetcher", _stub_fetcher_factory())
+
+    corpo = (await web.post("/jobs/j1/pages/p1/rewrite")).text
+
+    assert "OPENROUTER_API_KEY" in corpo
+    assert "Trecho melhorado." in corpo
+    assert rewrites.by_page["p1"]
+
+
+async def test_detalhe_de_pagina_com_erro_nao_mostra_plano_de_acao(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """Sem análise não há critério: o plano dessa página seria inventado."""
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/jobs/j1/pages/p2")).text
+
+    assert "Falha no download" in corpo
+    assert 'id="action-plan"' not in corpo
+    assert 'id="potential-score"' not in corpo
+    assert 'id="rank-advice"' not in corpo
+    assert 'id="rewrite"' not in corpo
+
+
+async def test_post_rewrite_em_pagina_com_erro_nao_chama_o_llm(
+    web_app: FastAPI,
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed(jobs, pages)
+    llm = _StubRewriteLlm()
+    web_app.dependency_overrides[get_llm_gateway] = lambda: llm
+    monkeypatch.setattr(routes, "HttpxHtmlFetcher", _stub_fetcher_factory())
+
+    resposta = await web.post("/jobs/j1/pages/p2/rewrite")
+
+    assert resposta.status_code == 200
+    assert llm.calls == 0
+
+
+async def test_post_rewrite_com_criterio_gera_so_aquele(
+    web_app: FastAPI,
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    rewrites: InMemoryRewriteSuggestionRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CA-008.2 — cada critério GEO é alcançável, um por vez."""
+    await _seed(jobs, pages)
+    llm = _StubRewriteLlm()
+    web_app.dependency_overrides[get_llm_gateway] = lambda: llm
+    monkeypatch.setattr(routes, "HttpxHtmlFetcher", _stub_fetcher_factory())
+
+    resposta = await web.post(
+        "/jobs/j1/pages/p1/rewrite", data={"target": CriterionName.UNIQUE_WORDS.value}
+    )
+
+    assert resposta.status_code == 200
+    assert [item.target for item in rewrites.by_page["p1"]] == [CriterionName.UNIQUE_WORDS]
+    assert llm.calls == 1
+
+
+async def test_post_rewrite_com_criterio_desconhecido_da_400(
+    web_app: FastAPI,
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed(jobs, pages)
+    web_app.dependency_overrides[get_llm_gateway] = lambda: _StubRewriteLlm()
+    monkeypatch.setattr(routes, "HttpxHtmlFetcher", _stub_fetcher_factory())
+
+    resposta = await web.post("/jobs/j1/pages/p1/rewrite", data={"target": "nao-existe"})
+
+    assert resposta.status_code == 400
+
+
+async def test_post_rewrite_revalida_a_politica_de_url(
+    web_app: FastAPI,
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    rewrites: InMemoryRewriteSuggestionRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CA-001.2 no fetch da reescrita: o DNS do host pode ter mudado desde a análise."""
+    await _seed(jobs, pages)
+    llm = _StubRewriteLlm()
+    web_app.dependency_overrides[get_llm_gateway] = lambda: llm
+    web_app.dependency_overrides[get_host_resolver] = lambda: StubResolver(default=("127.0.0.1",))
+    monkeypatch.setattr(routes, "HttpxHtmlFetcher", _stub_fetcher_factory())
+
+    resposta = await web.post("/jobs/j1/pages/p1/rewrite")
+
+    assert resposta.status_code == 200
+    assert "não passa mais na política de URL" in resposta.text
+    assert llm.calls == 0
+    assert rewrites.by_page.get("p1") in (None, [])

@@ -93,6 +93,12 @@ class PageRow(Base):
     fetch_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     llm_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     """Resumo de 3-5 frases gerado pelo LLM (CA-004.1). NULL sem IA."""
+    current_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    """Posicao informada da pagina no ranking de busca, 1-5 (CA-008.4).
+
+    NULL = desconhecido, que e o default: o aviso por faixa de rank so existe
+    porque o usuario informou a posicao, e inventa-la seria pior que nao ter.
+    """
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -135,6 +141,28 @@ class JobDiscoveredUrlRow(Base):
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     """Ordem de descoberta: `discovered_at` empata dentro de um mesmo INSERT."""
     discovered_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class RewriteSuggestionRow(Base):
+    """Sugestao de reescrita de um trecho da pagina (CA-008.2)."""
+
+    __tablename__ = "rewrite_suggestions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    page_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("pages.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    target: Mapped[str] = mapped_column(String(64), nullable=False)
+    """Criterio que a reescrita pretende elevar."""
+    before: Mapped[str] = mapped_column(Text, nullable=False)
+    after: Mapped[str] = mapped_column(Text, nullable=False)
+    has_placeholder: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    """A sugestao contem lacuna marcada a preencher com fonte real (CA-008.5)."""
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 

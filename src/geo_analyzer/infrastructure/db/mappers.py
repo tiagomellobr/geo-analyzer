@@ -14,6 +14,7 @@ from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResul
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
 from geo_analyzer.domain.entities.regression import RegressionNote
+from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.infrastructure.db.models import (
@@ -21,6 +22,7 @@ from geo_analyzer.infrastructure.db.models import (
     JobRow,
     JobSkippedUrlRow,
     PageRow,
+    RewriteSuggestionRow,
     ScheduledAnalysisRow,
 )
 
@@ -84,6 +86,7 @@ def page_to_entity(row: PageRow) -> Page:
         badge=Badge(row.badge) if row.badge else None,
         fetch_error=row.fetch_error,
         llm_summary=row.llm_summary,
+        current_rank=row.current_rank,
     )
 
 
@@ -98,6 +101,30 @@ def page_to_row(page: Page) -> PageRow:
         badge=page.badge.value if page.badge else None,
         fetch_error=page.fetch_error,
         llm_summary=page.llm_summary,
+        current_rank=page.current_rank,
+    )
+
+
+def rewrite_to_entity(row: RewriteSuggestionRow) -> RewriteSuggestion:
+    return RewriteSuggestion(
+        id=row.id,
+        page_id=row.page_id,
+        target=CriterionName(row.target),
+        before=row.before,
+        after=row.after,
+        has_placeholder=row.has_placeholder,
+        created_at=row.created_at,
+    )
+
+
+def rewrite_to_row(suggestion: RewriteSuggestion) -> RewriteSuggestionRow:
+    return RewriteSuggestionRow(
+        id=suggestion.id,
+        page_id=suggestion.page_id,
+        target=suggestion.target.value,
+        before=suggestion.before,
+        after=suggestion.after,
+        has_placeholder=suggestion.has_placeholder,
     )
 
 

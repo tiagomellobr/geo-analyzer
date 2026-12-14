@@ -367,6 +367,71 @@ Excluir um agendamento não mexe nas análises que ele já criou.
 
 ---
 
+## Plano de ação
+
+O detalhe de uma página (clique nela no resultado) traz, além dos scores por critério, o **plano de
+ação**: o que mudar, em que ordem e quanto cada mudança devolve.
+
+A ordem é o impacto estimado no GEO Score — `peso do critério × (100 − score)` —, medido em
+**pontos de score**, não em rótulos de prioridade. Cada recomendação mostra o esforço estimado
+(baixo, médio ou alto), o Δ PAWC que o estudo mediu para aquele método e, quando existe, a ressalva
+da própria fonte: `authoritative_tone` carrega a contradição do paper (+11,8%, mas "no significant
+improvement" na §4) e `unique_words` vem marcado como de baixo retorno.
+
+O *keyword stuffing* aparece na mesma lista como recomendação de **remoção**, nunca de adição — é a
+única técnica medida que reduziu a visibilidade. O impacto dele é o que a penalidade devolve ao
+score quando a repetição sai.
+
+Acima da lista fica o **score estimado**: o GEO Score recalculado com os critérios recomendados no
+alvo. É recálculo, não soma de ganhos — e é estimativa, não previsão de visibilidade: a §5.3 do
+estudo mostra que combinar métodos não é aditivo. Os critérios de SEO clássico ficam em bloco
+separado e rotulado, fora do score e fora do plano.
+
+**Facilidade de leitura e densidade técnica não são recomendadas juntas.** Quando as duas estão
+baixas, o plano escolhe a de maior peso no perfil ativo e apresenta a outra como alternativa, com o
+trade-off explicado: simplificar ao máximo e tecnificar ao máximo são exigências opostas sobre o
+mesmo parágrafo.
+
+### Posição no ranking
+
+O seletor **Posição desta página no ranking** calibra um aviso vindo da §5.2 do estudo, onde o
+efeito das otimizações muda de sinal conforme a posição da fonte:
+
+- **1º ou 2º lugar:** aviso de perda potencial — nessa faixa as mesmas técnicas reduziram a
+  visibilidade em até 30,3% (Cite Sources), 22,9% (Quotation Addition) e 20,6% (Statistics Addition);
+- **4º ou 5º lugar:** ganho esperado — +115,1%, +99,7% e +97,9% para fontes em 5º;
+- **desconhecido** (default): a tabela completa, sem recomendação de faixa.
+
+O aviso é informativo: ele nunca oculta nem desativa recomendação alguma.
+
+### Sugestões de reescrita
+
+O botão **Gerar sugestões dos críticos** reescreve os trechos dos 3 critérios de maior impacto da
+página, em modo antes/depois. Cada recomendação do plano tem também o seu próprio botão **Gerar
+sugestão deste critério**, para pedir um critério por vez — inclusive os que não entram no lote —
+sem gastar tokens com o resto. Gerar um critério preserva as sugestões dos outros; o lote substitui
+a rodada inteira.
+
+A geração é sob demanda — nunca junto da análise — para não gastar tokens de quem não pediu; sem
+`OPENROUTER_API_KEY` o botão aparece desabilitado com o motivo. Página que falhou no download não
+tem plano de ação nem reescrita: sem análise não há critério, e um plano ali seria chute.
+
+**As sugestões nunca inventam dados.** O prompt proíbe criar estatística, número, ano, citação,
+autor, instituição ou URL que não esteja na página, e manda deixar um placeholder marcado no lugar
+— `[INSERIR ESTATÍSTICA COM FONTE]` — dizendo que dado buscar. Depois da geração, uma validação
+automática recusa qualquer sugestão com percentual, ano, texto entre aspas ou URL que não exista no
+conteúdo original e não esteja marcado. Na recusa o app pede **uma** reescrita nova com o aviso
+reforçado; se ela voltar inventando de novo, a sugestão é descartada e você é avisado. Nada
+fabricado chega a ser gravado.
+
+Isso é uma divergência deliberada do estudo: os prompts do repositório oficial pedem fabricação
+explícita ("even though fake and artificial", "even if hypothetical"). O GEO Analyzer implementa os
+**critérios** do paper, não os prompts dele.
+
+Gerar de novo substitui as sugestões anteriores da página: a tela mostra sempre a rodada vigente.
+
+---
+
 ## Usando pela linha de comando (curl)
 
 A API REST `/api/v1` chega na Fase 13. Até lá, as mesmas rotas da interface servem para scripts:
@@ -419,6 +484,26 @@ curl -o relatorio.pdf  "$APP/jobs/$JOB/export?format=pdf&detail=true"
 
 # apaga a análise (páginas e resultados vão junto)
 curl -X POST "$APP/jobs/$JOB/delete"
+```
+
+Plano de ação, posição no ranking e reescrita, na página de detalhe:
+
+```bash
+# id da primeira página do resultado
+PAGE=$(curl -s "$APP/jobs/$JOB" | grep -o "/jobs/$JOB/pages/[0-9a-f-]*" | head -1 | cut -d/ -f5)
+
+# a tela de detalhe traz o plano priorizado, o score estimado e o aviso de rank
+curl -s "$APP/jobs/$JOB/pages/$PAGE" | grep -o 'id="action-plan"\|id="potential-score"'
+
+# informa a posicao no ranking (1 a 5; vazio ou fora da faixa = desconhecido)
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+     -d "current_rank=5" "$APP/jobs/$JOB/pages/$PAGE/rank"
+
+# gera as sugestoes dos criterios criticos (exige OPENROUTER_API_KEY)
+curl -s -X POST "$APP/jobs/$JOB/pages/$PAGE/rewrite" | grep -o 'id="rewrite-warning"'
+
+# gera um criterio so, preservando as sugestoes dos outros
+curl -s -X POST -d "target=cite_sources" "$APP/jobs/$JOB/pages/$PAGE/rewrite" > /dev/null
 ```
 
 Histórico, comparação e agendamentos pelas mesmas rotas:

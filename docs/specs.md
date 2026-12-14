@@ -489,7 +489,7 @@ make worker       # python -m geo_analyzer.worker
 
 ### SPEC-006 — Seleção de Páginas para Análise
 
-**Status:** ready
+**Status:** done
 **Fase:** 6 — Seleção de Páginas
 
 #### Contexto
@@ -547,7 +547,7 @@ pending → discovering → selecting → crawling → analyzing → completed |
 
 ### SPEC-007 — Histórico por Domínio, Comparação e Agendamentos
 
-**Status:** ready
+**Status:** done
 **Fase:** 7 — Histórico, Comparação e Agendamentos
 
 #### Contexto
@@ -623,7 +623,7 @@ Uma análise isolada diz como o site está; o valor do produto aparece na **segu
 
 ### SPEC-008 — Recomendações Acionáveis e Reescrita Assistida
 
-**Status:** ready
+**Status:** done
 **Fase:** 8 — Plano de Ação
 
 #### Critérios de Aceitação
@@ -669,8 +669,24 @@ Uma análise isolada diz como o site está; o valor do produto aparece na **segu
 - Quando ambos estão baixos, o sistema recomenda o que tem maior peso no perfil ativo (CA-001.5c) e apresenta o outro como alternativa, explicando o trade-off
 
 #### Restrições Técnicas
-- Migração `0006_action_plan` — tabela `rewrite_suggestions(id, page_id, target, before, after, has_placeholder, created_at)` + coluna `pages.current_rank INT NULL`
-- A validação anti-fabricação é função pura de domínio (compara tokens da sugestão com o conteúdo original), testável sem LLM
+- Migração `0006_action_plan` — tabela `rewrite_suggestions(id, page_id, target, before, after, has_placeholder, created_at)` + coluna `pages.current_rank INT NULL`. Leva o número `0006` (reservado para esta fase) e encadeia depois do head da vez, `0005_history_schedules`; `rewrite_suggestions` cai por CASCADE com a página, como `criterion_results`
+- `pages.current_rank` é NULL por default, e NULL significa "desconhecido": não existe valor neutro aqui, porque o aviso muda de sinal entre o topo e o fim da primeira página
+- A validação anti-fabricação é função pura de domínio (compara tokens da sugestão com o conteúdo original), testável sem LLM. Ela verifica **quatro** coisas: percentual, ano, trecho entre aspas e **URL** — a URL vai além da lista da CA-008.5 porque o teste de aceitação dela exige "zero URLs inventados", e fonte inventada é a fabricação mais cara em GEO
+- O que está dentro de `[colchetes]` não é avaliado: placeholder marcado é espaço a preencher, não afirmação do sistema. Dado **fora** da marcação continua recusado, ainda que a sugestão tenha outros placeholders
+- O campo `before` da sugestão é validado como **cópia literal** da página (caixa e espaços ignorados). Inventar o ponto de partida é pior que inventar o resto: a tela mostraria lado a lado um texto que a página não tem e uma reescrita dele
+- O impacto de cada recomendação é medido em **pontos de GEO Score** (`peso × gap`), o que põe o anti-padrão na mesma lista com unidade comparável: a penalidade de stuffing custa `STUFFING_PENALTY_FACTOR × severidade × somatório` pontos
+- O score **atual** exibido ao lado do potencial também vem do recálculo, não de `pages.geo_score`: comparar um número recalculado com outro gravado faria o ganho estimado carregar divergência entre as duas origens
+- A reescrita **rebaixa a página da rede** no momento da geração: `pages` guarda score, badge e resumo, não o texto, e sem o original não há como validar a sugestão contra ele
+- A geração tem dois alcances: **sem alvo** reescreve os critérios críticos de maior impacto (até 3, para não gastar tokens de quem não pediu) e substitui a rodada anterior inteira; **com alvo** (`target=<critério>`) reescreve um critério e preserva as sugestões dos outros. É o segundo que torna alcançável "trechos críticos de cada critério GEO" — só o lote deixaria os critérios fora do topo inalcançáveis
+- Critério informativo de SEO não tem reescrita e é recusado com mensagem; nome de critério inexistente é 400, porque só chega por POST montado à mão
+- Página que falhou no download **não tem plano de ação**: sem critério avaliado, as funções puras tratariam tudo como zero e a tela anunciaria "score atual 0,0 → estimado 92,0" com recomendações sobre um texto que o app nunca leu. Mesma regra do botão "Comparar" (CA-007.2), que só aparece em job com retrato completo
+- O fetch da reescrita passa pela política de URL da CA-001.2 **no momento do clique**: o endereço veio de uma descoberta validada, mas isso pode ter sido há meses, e o DNS do host pode ter passado a apontar para endereço privado desde então
+- A guarda reconhece como citação apenas aspas duplas (retas ou curvas) e guillemets. Apóstrofo e aspas simples ficam de fora: em português o apóstrofo é letra interna (`d'água`) e aspas simples marcam ênfase, e incluí-los fazia a guarda recusar sugestão legítima dizendo ao usuário que o modelo inventou dado
+- Os textos que a CA cita verbatim (CA-008.4, CA-008.5) vão acentuados no código, como o `PROXY_LABEL` da CA-001.5b: são contrato com quem lê a tela, não mensagem interna
+- A reescrita **não passa pelo cache de LLM** (CA-002.5): servir a sugestão anterior faria "gerar de novo" não gerar nada, ainda por cima na re-solicitação da CA-008.5, que existe para obter resposta diferente da recusada
+- Gerar substitui a rodada anterior da página em uma transação; geração em que tudo foi recusado também limpa. Duas rodadas empilhadas não dizem qual é a vigente
+- O POST de reescrita responde com a própria tela de detalhe, não com 303: sem sessão não há onde guardar o aviso de descarte entre dois requests. A tela lê as sugestões sempre do repositório, para que uma geração que nem chegou a rodar não esconda o que está gravado
+- Rank fora de 1–5 e rank vazio são o mesmo "não informado": o campo é conveniência para calibrar o aviso, e recusar o POST por causa dele seria desproporcional. Rank 3 tem texto próprio — cair no texto de "desconhecido" para quem informou a posição ignoraria o que a pessoa acabou de dizer
 
 #### Dependências
 - SPEC-002

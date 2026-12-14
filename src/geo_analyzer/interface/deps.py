@@ -12,9 +12,11 @@ from typing import Annotated, Protocol
 from fastapi import Depends, Request
 
 from geo_analyzer.domain.ports.fetcher import HostResolver
+from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.domain.ports.repositories import (
     JobRepository,
     PageRepository,
+    RewriteSuggestionRepository,
     ScheduleRepository,
     WorkerHeartbeats,
 )
@@ -41,6 +43,18 @@ def get_schedule_repository(request: Request) -> ScheduleRepository:
     """Agendamentos de reanalise (CA-007.4)."""
     repository: ScheduleRepository = request.app.state.schedule_repository
     return repository
+
+
+def get_rewrite_repository(request: Request) -> RewriteSuggestionRepository:
+    """Sugestoes de reescrita (CA-008.2)."""
+    repository: RewriteSuggestionRepository = request.app.state.rewrite_repository
+    return repository
+
+
+def get_llm_gateway(request: Request) -> LlmGateway | None:
+    """Gateway de LLM montado no lifespan. None antes dele (ou sem IA)."""
+    gateway: LlmGateway | None = request.app.state.llm_gateway
+    return gateway
 
 
 def get_host_resolver(request: Request) -> HostResolver:
@@ -79,3 +93,5 @@ QueueNotifierDep = Annotated[QueueNotifier | None, Depends(get_queue_notifier)]
 WorkerHeartbeatsDep = Annotated[WorkerHeartbeats | None, Depends(get_worker_heartbeats)]
 HostResolverDep = Annotated[HostResolver, Depends(get_host_resolver)]
 PdfCacheDep = Annotated[PdfCache, Depends(get_pdf_cache)]
+RewriteRepositoryDep = Annotated[RewriteSuggestionRepository, Depends(get_rewrite_repository)]
+LlmGatewayDep = Annotated[LlmGateway | None, Depends(get_llm_gateway)]

@@ -21,6 +21,7 @@ from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResul
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Badge, Page
 from geo_analyzer.domain.entities.regression import RegressionNote
+from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.domain.errors import ScheduleAlreadyExists
@@ -31,11 +32,13 @@ from geo_analyzer.infrastructure.db.models import (
     JobRow,
     JobSkippedUrlRow,
     PageRow,
+    RewriteSuggestionRow,
     ScheduledAnalysisRow,
 )
 from geo_analyzer.infrastructure.db.repositories import (
     SqlJobRepository,
     SqlPageRepository,
+    SqlRewriteSuggestionRepository,
     SqlScheduleRepository,
 )
 
@@ -58,6 +61,7 @@ async def session_factory(
             JobSkippedUrlRow.__table__,
             JobDiscoveredUrlRow.__table__,
             ScheduledAnalysisRow.__table__,
+            RewriteSuggestionRow.__table__,
         ):
             await conn.run_sync(table.create, checkfirst=True)
 
@@ -836,3 +840,123 @@ async def test_erro_de_integridade_que_nao_e_duplicidade_nao_vira_site_ja_agenda
 
     with pytest.raises(IntegrityError):
         await repo.add(invalido)
+
+
+# ------------------------------------------- plano de acao (SPEC-008)
+
+
+def _suggestion(
+    suggestion_id: str,
+    page_id: str,
+    *,
+    target: CriterionName = CriterionName.CITE_SOURCES,
+    has_placeholder: bool = False,
+) -> RewriteSuggestion:
+    return RewriteSuggestion(
+        id=suggestion_id,
+        page_id=page_id,
+        target=target,
+        before="Trecho original da pagina.",
+        after="Trecho reescrito [INSERIR FONTE].",
+        has_placeholder=has_placeholder,
+    )
+
+
+async def test_set_rank_grava_e_apaga(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-008.4 — `pages.current_rank` guarda 1-5 e volta a NULL."""
+    await SqlJobRepository(session_factory).add(_job("rank-1"))
+    pages = SqlPageRepository(session_factory)
+    await pages.add(_page("rank-p1", "rank-1", score=50.0))
+
+    gravado = await pages.set_rank("rank-p1", 2)
+    assert gravado is not None
+    assert gravado.current_rank == 2
+
+    lido = await pages.get("rank-p1")
+    assert lido is not None and lido.current_rank == 2
+
+    apagado = await pages.set_rank("rank-p1", None)
+    assert apagado is not None and apagado.current_rank is None
+
+
+async def test_set_rank_de_pagina_inexistente_devolve_none(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    assert await SqlPageRepository(session_factory).set_rank("nao-existe", 1) is None
+
+
+async def test_rewrite_round_trip_e_ordem(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-008.2 — da mais recente para a mais antiga, como a tela mostra."""
+    await SqlJobRepository(session_factory).add(_job("rw-1"))
+    await SqlPageRepository(session_factory).add(_page("rw-p1", "rw-1", score=40.0))
+    repo = SqlRewriteSuggestionRepository(session_factory)
+
+    await repo.add(_suggestion("rw-s1", "rw-p1", has_placeholder=True))
+    await repo.add(_suggestion("rw-s2", "rw-p1", target=CriterionName.STATISTICS_ADDITION))
+
+    guardadas = await repo.list_for_page("rw-p1")
+    assert {item.id for item in guardadas} == {"rw-s1", "rw-s2"}
+    por_id = {item.id: item for item in guardadas}
+    assert por_id["rw-s1"].target is CriterionName.CITE_SOURCES
+    assert por_id["rw-s1"].has_placeholder
+    assert por_id["rw-s2"].has_placeholder is False
+
+
+async def test_replace_for_page_troca_a_rodada_inteira(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await SqlJobRepository(session_factory).add(_job("rw-2"))
+    await SqlPageRepository(session_factory).add(_page("rw-p2", "rw-2", score=40.0))
+    repo = SqlRewriteSuggestionRepository(session_factory)
+    await repo.add(_suggestion("rw-velha", "rw-p2"))
+
+    novas = await repo.replace_for_page(
+        "rw-p2", [_suggestion("rw-nova", "rw-p2", target=CriterionName.QUOTATION_ADDITION)]
+    )
+
+    assert [item.id for item in novas] == ["rw-nova"]
+    guardadas = await repo.list_for_page("rw-p2")
+    assert [item.id for item in guardadas] == ["rw-nova"]
+
+
+async def test_replace_for_page_vazio_limpa(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Geracao em que tudo foi recusado nao deixa a rodada anterior na tela."""
+    await SqlJobRepository(session_factory).add(_job("rw-3"))
+    await SqlPageRepository(session_factory).add(_page("rw-p3", "rw-3", score=40.0))
+    repo = SqlRewriteSuggestionRepository(session_factory)
+    await repo.add(_suggestion("rw-s3", "rw-p3"))
+
+    await repo.replace_for_page("rw-p3", [])
+
+    assert await repo.list_for_page("rw-p3") == []
+
+
+async def test_excluir_job_leva_as_sugestoes(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CASCADE: sugestao sem a pagina que a originou nao tem leitura possivel."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("rw-4"))
+    await SqlPageRepository(session_factory).add(_page("rw-p4", "rw-4", score=40.0))
+    repo = SqlRewriteSuggestionRepository(session_factory)
+    await repo.add(_suggestion("rw-s4", "rw-p4"))
+
+    assert await jobs.delete("rw-4")
+
+    async with session_factory() as session:
+        restantes = (
+            (
+                await session.execute(
+                    select(RewriteSuggestionRow).where(RewriteSuggestionRow.page_id == "rw-p4")
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert restantes == []

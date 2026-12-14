@@ -187,3 +187,25 @@ async def test_resumo_nao_passa_pelo_cache() -> None:
 
     assert route.call_count == 2
     assert json.loads(route.calls[0].request.content)["model"]
+
+
+@respx.mock
+async def test_reescrita_nao_passa_pelo_cache() -> None:
+    """CA-008.2 — gerar de novo tem de gerar de novo, nao servir a anterior."""
+    route = respx.post(CHAT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"before": "a b", "after": "c d"}'}}]},
+        )
+    )
+    http_gateway, cached = build_llm_gateway(make_settings())
+
+    for _ in range(2):
+        await cached.suggest_rewrite(
+            criterion=CriterionName.CITE_SOURCES,
+            page_url=URL,
+            content_excerpt="a b",
+        )
+    await http_gateway.aclose()
+
+    assert route.call_count == 2

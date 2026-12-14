@@ -5,7 +5,11 @@ from __future__ import annotations
 import pytest
 
 from geo_analyzer.domain.ports.llm import LlmUnavailable
-from geo_analyzer.infrastructure.llm.parsing import parse_evaluation, parse_summary
+from geo_analyzer.infrastructure.llm.parsing import (
+    parse_evaluation,
+    parse_rewrite,
+    parse_summary,
+)
 
 
 def test_json_puro() -> None:
@@ -80,3 +84,51 @@ def test_resumo_longo_e_cortado() -> None:
 
     assert len(resumo) <= MAX_SUMMARY_CHARS + 1
     assert resumo.endswith("…")
+
+
+# ------------------------------------------------- T-008.4: antes/depois
+
+
+def test_reescrita() -> None:
+    draft = parse_rewrite('{"before": "Frase antiga.", "after": "Frase nova."}')
+
+    assert draft.before == "Frase antiga."
+    assert draft.after == "Frase nova."
+
+
+def test_reescrita_embutida_em_prosa() -> None:
+    """Modelo sem `response_format` devolve o JSON no meio do texto."""
+    draft = parse_rewrite('Claro! {"before": "a b", "after": "c d"} Espero ter ajudado.')
+
+    assert (draft.before, draft.after) == ("a b", "c d")
+
+
+def test_reescrita_vira_um_paragrafo_so() -> None:
+    draft = parse_rewrite('{"before": "a\\n\\n b", "after": "c   d"}')
+
+    assert draft.before == "a b"
+    assert draft.after == "c d"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"after": "so o depois"}',
+        '{"before": "so o antes"}',
+        '{"before": "", "after": "x"}',
+        '{"before": "x", "after": "   "}',
+        '{"before": 7, "after": "x"}',
+        "sem json nenhum",
+    ],
+)
+def test_reescrita_incompleta_e_indisponibilidade(raw: str) -> None:
+    with pytest.raises(LlmUnavailable):
+        parse_rewrite(raw)
+
+
+def test_reescrita_longa_e_cortada() -> None:
+    from geo_analyzer.infrastructure.llm.parsing import MAX_REWRITE_CHARS
+
+    draft = parse_rewrite('{"before": "' + "a" * 5000 + '", "after": "b"}')
+
+    assert len(draft.before) == MAX_REWRITE_CHARS

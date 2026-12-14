@@ -18,7 +18,12 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from geo_analyzer.domain.entities.criterion import CriterionName
-from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmGateway, LlmUnavailable
+from geo_analyzer.domain.ports.llm import (
+    LlmEvaluation,
+    LlmGateway,
+    LlmUnavailable,
+    RewriteDraft,
+)
 from geo_analyzer.infrastructure.llm import prompts
 
 logger = logging.getLogger(__name__)
@@ -123,6 +128,28 @@ class CachedLlmGateway:
     ) -> str:
         """Sem cache: o resumo depende dos scores da execucao (SPEC-004)."""
         return await self._inner.summarize_page(page_url=page_url, title=title, scores=scores)
+
+    async def suggest_rewrite(
+        self,
+        *,
+        criterion: CriterionName,
+        page_url: str,
+        content_excerpt: str,
+        retry: bool = False,
+    ) -> RewriteDraft:
+        """Sem cache, de proposito (CA-008.2).
+
+        A reescrita e pedida sob demanda, por clique, e servir a sugestao
+        anterior do cache faria o botao "gerar de novo" nao gerar nada — ainda
+        por cima na re-solicitacao da CA-008.5, que existe justamente para
+        obter uma resposta **diferente** da recusada.
+        """
+        return await self._inner.suggest_rewrite(
+            criterion=criterion,
+            page_url=page_url,
+            content_excerpt=content_excerpt,
+            retry=retry,
+        )
 
     # ------------------------------------------------------------- internals
 

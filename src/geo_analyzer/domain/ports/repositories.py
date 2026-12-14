@@ -14,6 +14,7 @@ from typing import Protocol
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 
@@ -145,6 +146,14 @@ class PageRepository(Protocol):
         """Evita reanalisar pagina ja processada quando um job e reassumido (CA-014.3)."""
         ...
 
+    async def set_rank(self, page_id: str, rank: int | None) -> Page | None:
+        """Grava a posicao informada da pagina no ranking (CA-008.4).
+
+        `None` apaga a informacao e devolve a pagina ao estado "desconhecido".
+        Devolve None se a pagina nao existe.
+        """
+        ...
+
     async def average_scores(self, job_ids: Sequence[str]) -> dict[str, float]:
         """GEO Score medio de cada job, so das paginas analisadas (CA-007.1).
 
@@ -153,6 +162,27 @@ class PageRepository(Protocol):
         analisada fica **fora** do resultado, em vez de aparecer com zero —
         um job que falhou no download nao tem score medio igual a zero, nao
         tem score medio nenhum.
+        """
+        ...
+
+
+class RewriteSuggestionRepository(Protocol):
+    """Sugestoes de reescrita geradas sob demanda (CA-008.2)."""
+
+    async def add(self, suggestion: RewriteSuggestion) -> RewriteSuggestion: ...
+
+    async def list_for_page(self, page_id: str) -> Sequence[RewriteSuggestion]:
+        """Sugestoes da pagina, da mais recente para a mais antiga."""
+        ...
+
+    async def replace_for_page(
+        self, page_id: str, suggestions: Sequence[RewriteSuggestion]
+    ) -> Sequence[RewriteSuggestion]:
+        """Troca as sugestoes da pagina pelas novas, em uma transacao.
+
+        Gerar de novo substitui: duas rodadas do mesmo criterio empilhadas na
+        tela nao dizem ao usuario qual e a vigente, e a segunda e sempre a que
+        ele acabou de pedir.
         """
         ...
 

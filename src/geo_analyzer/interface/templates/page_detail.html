@@ -41,6 +41,167 @@
 </section>
 {% endif %}
 
+{# ------------------------------------------------- SPEC-008: plano de acao #}
+{% if view.available %}
+<section id="rank-advice" class="mt-8 rounded-lg border p-5 {{ RANK_ADVICE_CLASSES[view.rank_advice.kind.value] }}">
+  <h2 class="text-sm font-semibold uppercase tracking-wide">{{ view.rank_advice.headline }}</h2>
+  <p class="mt-2 text-sm leading-relaxed">{{ view.rank_advice.message }}</p>
+  {% if view.rank_advice.table %}
+  <table class="mt-3 w-full text-left text-xs">
+    <thead class="text-slate-500">
+      <tr><th class="py-1 pr-4">Método</th><th class="py-1 pr-4">Fonte em 1º lugar</th><th class="py-1">Fonte em 5º lugar</th></tr>
+    </thead>
+    <tbody>
+      {% for effect in view.rank_advice.table %}
+      <tr class="border-t border-slate-200">
+        <td class="py-1 pr-4">{{ effect.label }}</td>
+        <td class="py-1 pr-4 text-rose-700">{{ format_percent(effect.rank_1) }}</td>
+        <td class="py-1 text-emerald-700">{{ format_percent(effect.rank_5) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <p class="mt-2 text-xs opacity-80">{{ view.rank_advice.disclaimer }}</p>
+  <form method="post" action="/jobs/{{ job.id }}/pages/{{ page.id }}/rank" class="mt-3 flex items-center gap-2 text-xs">
+    <label for="current_rank">Posição desta página no ranking:</label>
+    <select id="current_rank" name="current_rank" class="rounded border border-slate-300 bg-white px-2 py-1">
+      {% for value, label in rank_options %}
+      <option value="{{ value }}" {% if (view.page.current_rank|string) == value or (value == "" and not view.page.current_rank) %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" class="rounded bg-slate-900 px-3 py-1 font-medium text-white">Salvar</button>
+  </form>
+</section>
+
+<section id="action-plan" class="mt-8">
+  <div class="flex flex-wrap items-baseline justify-between gap-2">
+    <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">Plano de ação (critérios do estudo GEO)</h2>
+    <p class="text-xs text-slate-500">ordenado por impacto estimado: peso do critério × (100 − score)</p>
+  </div>
+
+  <div id="potential-score" class="mt-3 rounded-lg border border-slate-200 bg-white p-5">
+    <div class="flex flex-wrap items-center gap-3">
+      <span class="text-xs uppercase tracking-wide text-slate-500">score atual</span>
+      <span class="text-2xl font-semibold">{{ "%.1f"|format(view.current.value) }}</span>
+      <span aria-hidden="true" class="text-slate-400">→</span>
+      <span class="text-xs uppercase tracking-wide text-slate-500">score estimado</span>
+      <span id="potential-value" class="text-2xl font-semibold">{{ "%.1f"|format(view.potential.value) }}</span>
+      <span class="rounded-full px-2 py-0.5 text-xs ring-1 {{ BADGE_CLASSES[view.potential.badge.value] }}">{{ BADGE_LABELS[view.potential.badge.value] }}</span>
+      <span class="text-xs text-slate-500">(estimativa, +{{ format_points(view.gain) }} pontos)</span>
+    </div>
+    <p class="mt-2 text-xs leading-relaxed text-slate-600">{{ view.notice }}</p>
+  </div>
+
+  {% if view.has_plan %}
+  <ol class="mt-3 space-y-3">
+    {% for item in view.recommendations %}
+    <li class="rounded-lg border {{ 'border-rose-300 bg-rose-50' if item.removal else 'border-slate-200 bg-white' }} p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h3 class="text-sm font-medium">
+          {{ loop.index }}. {% if item.removal %}Remover:{% endif %} {{ item.label }}
+        </h3>
+        <div class="flex items-center gap-2 text-xs">
+          <span class="rounded-full px-2 py-0.5 ring-1 {{ EFFORT_CLASSES[item.effort] }}">{{ EFFORT_LABELS[item.effort] }}</span>
+          <span class="text-slate-500">score {{ "%.1f"|format(item.score) }}</span>
+          <span class="font-semibold">+{{ format_points(item.impact) }} pts</span>
+        </div>
+      </div>
+      <p class="mt-1 text-sm text-slate-600">{{ item.details }}</p>
+      <p class="mt-2 text-xs text-slate-500">{{ item.paper_note }}</p>
+      {% if item.has_caveat %}
+      <p class="mt-1 text-xs font-medium text-amber-700">⚠ Ressalva do próprio estudo: leia a procedência acima antes de priorizar este critério.</p>
+      {% endif %}
+      {% if item.low_return %}
+      <p class="mt-1 text-xs font-medium text-amber-700">Baixo retorno: +6,2%, classificado como não-performante no estudo.</p>
+      {% endif %}
+      {% if item.evidence %}
+      <ul class="mt-2 space-y-1 text-xs text-slate-500">
+        {% for evidencia in item.evidence %}
+        <li class="rounded bg-slate-50 px-2 py-1">{{ evidencia }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% if view.llm_enabled %}
+      <form method="post" action="/jobs/{{ job.id }}/pages/{{ page.id }}/rewrite" class="mt-2">
+        <input type="hidden" name="target" value="{{ item.name.value }}">
+        <button type="submit" class="rounded border border-violet-300 px-2 py-1 text-xs font-medium text-violet-800">
+          Gerar sugestão deste critério
+        </button>
+      </form>
+      {% endif %}
+      {% if item.alternative %}
+      <p class="mt-2 rounded bg-slate-50 px-3 py-2 text-xs text-slate-600">
+        <strong>{{ item.alternative.label }}</strong> (score {{ "%.1f"|format(item.alternative.score) }}):
+        {{ item.alternative.trade_off }}
+      </p>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+    Nenhuma recomendação: todos os critérios do estudo já estão no alvo nesta página.
+  </p>
+  {% endif %}
+</section>
+
+<section id="rewrite" class="mt-8 rounded-lg border border-slate-200 bg-white p-5">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">Sugestões de reescrita</h2>
+    <form method="post" action="/jobs/{{ job.id }}/pages/{{ page.id }}/rewrite">
+      <button type="submit"
+              id="rewrite-button"
+              {% if not view.llm_enabled %}disabled title="{{ view.rewrite_tooltip }}"{% endif %}
+              class="rounded px-3 py-1 text-sm font-medium text-white {{ 'bg-slate-300 cursor-not-allowed' if not view.llm_enabled else 'bg-violet-700' }}">
+        Gerar sugestões dos críticos
+      </button>
+    </form>
+  </div>
+  <p class="mt-2 text-xs text-slate-600">{{ FABRICATION_NOTICE }}</p>
+  <p class="mt-1 text-xs text-slate-500">
+    O botão acima reescreve os critérios críticos de maior impacto; cada recomendação do plano tem o
+    seu próprio botão, para gerar um critério por vez sem gastar tokens com o resto.
+  </p>
+  {% if not view.llm_enabled %}
+  <p id="rewrite-disabled" class="mt-2 text-xs text-slate-500">{{ view.rewrite_tooltip }}</p>
+  {% endif %}
+
+  {% if outcome and outcome.warning %}
+  <p id="rewrite-warning" role="alert" class="mt-3 rounded bg-amber-50 px-3 py-2 text-sm text-amber-900">{{ outcome.warning }}</p>
+  {% endif %}
+  {% if outcome and outcome.message %}
+  <p id="rewrite-message" class="mt-3 rounded bg-slate-50 px-3 py-2 text-sm text-slate-700">{{ outcome.message }}</p>
+  {% endif %}
+
+  {% if view.suggestions %}
+  <div class="mt-4 space-y-4">
+    {% for grupo in view.suggestions %}
+    <article class="rounded border border-slate-200">
+      <h3 class="border-b border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium">{{ grupo.label }}</h3>
+      {% for sugestao in grupo.items %}
+      <div class="grid gap-3 p-3 md:grid-cols-2">
+        <div>
+          <p class="text-xs uppercase tracking-wide text-slate-500">antes</p>
+          <p class="mt-1 rounded bg-rose-50 px-3 py-2 text-sm text-slate-700">{{ sugestao.before }}</p>
+        </div>
+        <div>
+          <p class="text-xs uppercase tracking-wide text-slate-500">depois</p>
+          <p class="mt-1 rounded bg-emerald-50 px-3 py-2 text-sm text-slate-700">{{ sugestao.after }}</p>
+          {% if sugestao.has_placeholder %}
+          <p class="mt-1 text-xs font-medium text-amber-700">Contém placeholder marcado: preencha com dado e fonte reais antes de publicar.</p>
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </article>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+
+{% endif %}
+
 {% for titulo, grupo in groups %}
 {% if grupo %}
 <section class="mt-8">
@@ -68,4 +229,30 @@
 </section>
 {% endif %}
 {% endfor %}
+{% if view.informative %}
+<section id="informative" class="mt-8 rounded-lg border border-dashed border-slate-300 bg-white p-5">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">{{ INFORMATIVE_TITLE }}</h2>
+  <p class="mt-1 text-xs text-slate-500">{{ INFORMATIVE_NOTE }}</p>
+  <ul class="mt-3 space-y-3">
+    {% for result in view.informative %}
+    <li class="rounded border border-slate-200 p-3">
+      <div class="flex items-center justify-between gap-4">
+        <h3 class="text-sm font-medium">{{ criterion_label(result.name.value) }}</h3>
+        <span class="text-sm font-semibold">{{ "%.1f"|format(result.score) }}</span>
+      </div>
+      {% if result.details %}
+      <p class="mt-1 text-sm text-slate-600">{{ result.details }}</p>
+      {% endif %}
+      {% if result.evidence %}
+      <ul class="mt-2 space-y-1 text-xs text-slate-500">
+        {% for item in result.evidence %}
+        <li class="rounded bg-slate-50 px-2 py-1">{{ item }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% endblock %}

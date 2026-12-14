@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
+from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.domain.errors import ScheduleAlreadyExists
@@ -30,6 +31,7 @@ from geo_analyzer.infrastructure.db.models import (
     JobRow,
     JobSkippedUrlRow,
     PageRow,
+    RewriteSuggestionRow,
     ScheduledAnalysisRow,
     WorkerHeartbeatRow,
 )
@@ -279,6 +281,16 @@ class SqlPageRepository:
             stmt = select(PageRow.id).where(PageRow.job_id == job_id, PageRow.url == url).limit(1)
             return (await session.execute(stmt)).scalar_one_or_none() is not None
 
+    async def set_rank(self, page_id: str, rank: int | None) -> Page | None:
+        """Grava `pages.current_rank` (CA-008.4). None apaga a informacao."""
+        async with self._session_factory() as session, session.begin():
+            row = await session.get(PageRow, page_id)
+            if row is None:
+                return None
+            row.current_rank = rank
+            await session.flush()
+            return mappers.page_to_entity(row)
+
     async def average_scores(self, job_ids: Sequence[str]) -> dict[str, float]:
         """Um `GROUP BY` para todos os jobs do historico (CA-007.1).
 
@@ -300,6 +312,48 @@ class SqlPageRepository:
         async with self._session_factory() as session:
             rows = (await session.execute(stmt)).all()
             return {job_id: float(average) for job_id, average in rows if average is not None}
+
+
+class SqlRewriteSuggestionRepository:
+    """Sugestoes de reescrita em PostgreSQL (CA-008.2)."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def add(self, suggestion: RewriteSuggestion) -> RewriteSuggestion:
+        async with self._session_factory() as session, session.begin():
+            row = mappers.rewrite_to_row(suggestion)
+            session.add(row)
+            await session.flush()
+            return mappers.rewrite_to_entity(row)
+
+    async def list_for_page(self, page_id: str) -> Sequence[RewriteSuggestion]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(RewriteSuggestionRow)
+                .where(RewriteSuggestionRow.page_id == page_id)
+                .order_by(RewriteSuggestionRow.created_at.desc(), RewriteSuggestionRow.target)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.rewrite_to_entity(row) for row in rows]
+
+    async def replace_for_page(
+        self, page_id: str, suggestions: Sequence[RewriteSuggestion]
+    ) -> Sequence[RewriteSuggestion]:
+        """Apaga e grava na mesma transacao: a tela nunca mostra as duas rodadas.
+
+        Uma geracao que nao produziu nada (tudo recusado pela guarda) tambem
+        limpa: as sugestoes antigas descreviam um texto que o usuario ja pode
+        ter mudado, e mante-las ao lado do aviso de recusa seria enganoso.
+        """
+        async with self._session_factory() as session, session.begin():
+            await session.execute(
+                delete(RewriteSuggestionRow).where(RewriteSuggestionRow.page_id == page_id)
+            )
+            rows = [mappers.rewrite_to_row(item) for item in suggestions]
+            session.add_all(rows)
+            await session.flush()
+            return [mappers.rewrite_to_entity(row) for row in rows]
 
 
 class SqlWorkerHeartbeats:
