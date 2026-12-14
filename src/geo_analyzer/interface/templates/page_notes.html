@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Anotações — {{ page.title or page.url }}{% endblock %}
+{% block content %}
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <p class="text-xs text-slate-500">
+    <a class="underline" href="/jobs/{{ job.id }}/pages/{{ page.id }}">← voltar ao detalhe da página</a>
+  </p>
+  <h1 class="mt-2 text-xl font-semibold">{{ page.title or page.url }}</h1>
+  <p class="text-xs text-slate-500">
+    <a class="underline" href="{{ page.url }}" rel="nofollow noopener" target="_blank">{{ page.url }}</a>
+  </p>
+</section>
+
+<section id="notes" class="mt-8 rounded-lg border border-slate-200 bg-white p-6">
+  {% include "_page_notes.html" %}
+</section>
+{% endblock %}

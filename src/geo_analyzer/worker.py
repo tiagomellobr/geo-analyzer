@@ -257,6 +257,7 @@ async def serve(settings: Settings, *, install_signals: Callable[[Worker], None]
                 schedules=runtime.schedules,
                 jobs=runtime.jobs,
                 weight_profile=settings.WEIGHT_PROFILE,
+                activity=runtime.activity,
             ),
         )
         install_signals(worker)

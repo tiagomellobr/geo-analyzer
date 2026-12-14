@@ -7,9 +7,13 @@ teste verifique a orquestracao e nao so o resultado final.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import uuid
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
+from typing import Any
 
+from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity, ActivityEntry
+from geo_analyzer.domain.entities.annotation import PageNote, RecommendationStatus, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobStatus
@@ -237,6 +241,16 @@ class InMemoryPageRepository:
 
     async def results_for_page(self, page_id: str) -> dict[CriterionName, CriterionResult]:
         return dict(self.results.get(page_id, {}))
+
+    async def results_for_job(
+        self, job_id: str
+    ) -> Mapping[str, Mapping[CriterionName, CriterionResult]]:
+        """Pagina sem resultado fica fora do mapa, como o JOIN do SQL."""
+        return {
+            page.id: dict(self.results[page.id])
+            for page in self.pages.values()
+            if page.job_id == job_id and self.results.get(page.id)
+        }
 
     async def exists(self, job_id: str, url: str) -> bool:
         return any(page.job_id == job_id and page.url == url for page in self.pages.values())
@@ -466,3 +480,135 @@ class InMemoryBenchmarkRepository:
             if item.benchmark_id in wanted:
                 counts[item.benchmark_id] = counts.get(item.benchmark_id, 0) + 1
         return counts
+
+
+class InMemoryPageNoteRepository:
+    """`PageNoteRepository` em memoria (CA-010.1).
+
+    Guarda a ordem de insercao, que e a ordem cronologica que o SQL devolve
+    (`created_at, id`): um duble que ordenasse de outro jeito esconderia a
+    regra que a CA-010.1 pede.
+    """
+
+    def __init__(self, pages: InMemoryPageRepository | None = None) -> None:
+        self.by_page: dict[str, list[PageNote]] = {}
+        self._pages = pages
+        """Usado so pelo `list_for_job`, que no SQL e um JOIN com `pages`."""
+
+    async def add(self, note: PageNote) -> PageNote:
+        stored = note if note.created_at else dataclasses_replace(note)
+        self.by_page.setdefault(note.page_id, []).append(stored)
+        return stored
+
+    async def list_for_page(self, page_id: str) -> Sequence[PageNote]:
+        return list(self.by_page.get(page_id, []))
+
+    async def list_for_job(self, job_id: str) -> Mapping[str, Sequence[PageNote]]:
+        """Pagina sem nota fica fora do mapa, como o SQL."""
+        paginas = {
+            page_id
+            for page_id in self.by_page
+            if self._pages is None or _is_of_job(self._pages, page_id, job_id)
+        }
+        return {
+            page_id: list(self.by_page[page_id]) for page_id in paginas if self.by_page[page_id]
+        }
+
+    async def delete(self, page_id: str, note_id: str) -> bool:
+        current = self.by_page.get(page_id, [])
+        remaining = [item for item in current if item.id != note_id]
+        if len(remaining) == len(current):
+            return False
+        self.by_page[page_id] = remaining
+        return True
+
+
+class InMemoryRecommendationStatusRepository:
+    """`RecommendationStatusRepository` em dicionario (CA-010.2)."""
+
+    def __init__(self, pages: InMemoryPageRepository | None = None) -> None:
+        self.by_page: dict[str, dict[CriterionName, RecommendationStatus]] = {}
+        self._pages = pages
+
+    async def set_status(
+        self, page_id: str, criterion: CriterionName, status: RecStatus
+    ) -> RecommendationStatus:
+        """Upsert, como o `ON CONFLICT DO UPDATE`: nunca duplica o par."""
+        entry = RecommendationStatus(
+            page_id=page_id,
+            criterion=criterion,
+            status=status,
+            updated_at=datetime.now(UTC),
+        )
+        self.by_page.setdefault(page_id, {})[criterion] = entry
+        return entry
+
+    async def for_page(self, page_id: str) -> Mapping[CriterionName, RecommendationStatus]:
+        return dict(self.by_page.get(page_id, {}))
+
+    async def for_job(
+        self, job_id: str
+    ) -> Mapping[str, Mapping[CriterionName, RecommendationStatus]]:
+        return {
+            page_id: dict(statuses)
+            for page_id, statuses in self.by_page.items()
+            if statuses and (self._pages is None or _is_of_job(self._pages, page_id, job_id))
+        }
+
+    async def counts_for_job(self, job_id: str) -> Mapping[RecStatus, int]:
+        """Status sem nenhuma marca fica fora do mapa, como o `GROUP BY`."""
+        counts: dict[RecStatus, int] = {}
+        for statuses in (await self.for_job(job_id)).values():
+            for entry in statuses.values():
+                counts[entry.status] = counts.get(entry.status, 0) + 1
+        return counts
+
+
+class InMemoryActivityLog:
+    """`ActivityLog` em lista (CA-010.4).
+
+    `list_recent` devolve do mais recente para o mais antigo, como o SQL: a
+    tela mostra nessa ordem, e um duble em ordem de insercao esconderia isso.
+    """
+
+    def __init__(self) -> None:
+        self.entries: list[ActivityEntry] = []
+
+    async def record(
+        self,
+        action: ActivityAction,
+        entity: ActivityEntity,
+        entity_id: str,
+        *,
+        details: Mapping[str, Any] | None = None,
+    ) -> ActivityEntry:
+        entry = ActivityEntry(
+            id=str(uuid.uuid4()),
+            action=action,
+            entity=entity,
+            entity_id=entity_id,
+            details=dict(details or {}),
+            created_at=datetime.now(UTC),
+        )
+        self.entries.append(entry)
+        return entry
+
+    async def list_recent(self, *, limit: int = 200) -> Sequence[ActivityEntry]:
+        return list(reversed(self.entries))[:limit]
+
+    def actions(self) -> list[ActivityAction]:
+        """Atalho dos testes: so as acoes, na ordem em que aconteceram."""
+        return [entry.action for entry in self.entries]
+
+
+def _is_of_job(pages: InMemoryPageRepository, page_id: str, job_id: str) -> bool:
+    """O JOIN com `pages` que o SQL faz em `list_for_job`/`for_job`."""
+    page = pages.pages.get(page_id)
+    return page is not None and page.job_id == job_id
+
+
+def dataclasses_replace(note: PageNote) -> PageNote:
+    """Carimba `created_at` como o `server_default=now()` do banco faria."""
+    from dataclasses import replace
+
+    return replace(note, created_at=datetime.now(UTC))

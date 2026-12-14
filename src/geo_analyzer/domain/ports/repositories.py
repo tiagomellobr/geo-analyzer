@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
+from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity, ActivityEntry
+from geo_analyzer.domain.entities.annotation import PageNote, RecommendationStatus, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobStatus
@@ -155,6 +157,22 @@ class PageRepository(Protocol):
     async def list_for_job(self, job_id: str) -> Sequence[Page]: ...
 
     async def results_for_page(self, page_id: str) -> dict[CriterionName, CriterionResult]: ...
+
+    async def results_for_job(
+        self, job_id: str
+    ) -> Mapping[str, Mapping[CriterionName, CriterionResult]]:
+        """Os resultados de todas as paginas do job, por `page_id`, em uma consulta.
+
+        Existe para os documentos que cobrem o job inteiro — o relatorio
+        estatico (CA-010.3) e o PDF detalhado (CA-004.2). Com
+        `results_for_page` por pagina, um site de 200 paginas custava 200
+        consultas sequenciais para montar um documento so.
+
+        Pagina sem nenhum resultado fica **fora** do mapa, em vez de vir com um
+        dicionario vazio; quem monta o documento ja trata ausencia como
+        "pagina sem analise".
+        """
+        ...
 
     async def exists(self, job_id: str, url: str) -> bool:
         """Evita reanalisar pagina ja processada quando um job e reassumido (CA-014.3)."""
@@ -301,4 +319,101 @@ class BenchmarkRepository(Protocol):
         benchmark multiplicaria idas ao banco pelo tamanho da lista. Benchmark
         sem concorrente fica fora do mapa.
         """
+        ...
+
+
+class PageNoteRepository(Protocol):
+    """Anotacoes livres por pagina (CA-010.1)."""
+
+    async def add(self, note: PageNote) -> PageNote: ...
+
+    async def list_for_page(self, page_id: str) -> Sequence[PageNote]:
+        """Notas da pagina em ordem cronologica, da mais antiga para a mais nova.
+
+        E a ordem que a CA-010.1 pede, e ela e a leitura certa: as notas contam
+        o historico do trabalho sobre a pagina, e historico se le do comeco.
+        """
+        ...
+
+    async def list_for_job(self, job_id: str) -> Mapping[str, Sequence[PageNote]]:
+        """As notas de todas as paginas do job, por `page_id`, em uma consulta.
+
+        O relatorio estatico (CA-010.3) traz as anotacoes de cada pagina; uma
+        consulta por pagina multiplicaria idas ao banco pelo tamanho do site.
+        Pagina sem nota fica **fora** do mapa, em vez de vir com lista vazia.
+        """
+        ...
+
+    async def delete(self, page_id: str, note_id: str) -> bool:
+        """Remove a nota **daquela** pagina. True se existia.
+
+        O `page_id` nao e decorativo, pela mesma razao do `delete_competitor`:
+        sem ele a rota aninhada apagaria a nota de outra pagina se recebesse o
+        id errado.
+        """
+        ...
+
+
+class RecommendationStatusRepository(Protocol):
+    """Status operacional das recomendacoes (CA-010.2)."""
+
+    async def set_status(
+        self, page_id: str, criterion: CriterionName, status: RecStatus
+    ) -> RecommendationStatus:
+        """Grava o status de `(page_id, criterion)`, criando ou substituindo.
+
+        Upsert, nao insert: a chave primaria e o par, e marcar "concluida" duas
+        vezes nao pode virar duas linhas nem um erro de integridade.
+        """
+        ...
+
+    async def for_page(self, page_id: str) -> Mapping[CriterionName, RecommendationStatus]:
+        """Status gravados da pagina. Criterio sem registro fica fora do mapa.
+
+        Ausencia significa `pendente` (`DEFAULT_STATUS`), e quem monta a tela
+        resolve isso: gravar uma linha `pendente` por criterio de cada pagina
+        encheria a tabela de registros que nao dizem nada.
+        """
+        ...
+
+    async def for_job(
+        self, job_id: str
+    ) -> Mapping[str, Mapping[CriterionName, RecommendationStatus]]:
+        """Os status de todas as paginas do job, por `page_id`, em uma consulta.
+
+        Mesma razao de `PageNoteRepository.list_for_job`: o relatorio estatico
+        cobre o job inteiro.
+        """
+        ...
+
+    async def counts_for_job(self, job_id: str) -> Mapping[RecStatus, int]:
+        """Quantas recomendacoes do job estao em cada status (CA-010.2).
+
+        Contagem agregada no banco (`GROUP BY status`), nao em memoria: o
+        dashboard a mostra em toda carga, e um site de 100 paginas tem mais de
+        mil pares `(pagina, criterio)` possiveis. Status sem nenhuma marca fica
+        **fora** do mapa.
+        """
+        ...
+
+
+class ActivityLog(Protocol):
+    """Log local de atividades do operador (CA-010.4).
+
+    Sem identidade de autor: ha um unico operador (premissa global 2).
+    """
+
+    async def record(
+        self,
+        action: ActivityAction,
+        entity: ActivityEntity,
+        entity_id: str,
+        *,
+        details: Mapping[str, Any] | None = None,
+    ) -> ActivityEntry:
+        """Registra **uma** linha para a acao que acabou de acontecer."""
+        ...
+
+    async def list_recent(self, *, limit: int = 200) -> Sequence[ActivityEntry]:
+        """As ultimas acoes, da mais recente para a mais antiga (CA-010.4)."""
         ...

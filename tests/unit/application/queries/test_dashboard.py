@@ -158,3 +158,28 @@ def test_ignoradas_chegam_a_view_e_nao_contam_como_pagina() -> None:
 def test_rotulo_de_motivo_e_legivel() -> None:
     assert SkipReason.ROBOTS_DISALLOW.label == "bloqueada pelo robots.txt"
     assert SkipReason.OFF_SITE.label == "fora do domínio analisado"
+
+
+# ------------------------------------------------- status das recomendacoes (CA-010.2)
+
+
+def test_contagem_de_status_entra_na_view() -> None:
+    """CA-010.2: o dashboard exibe a contagem agregada por status."""
+    from geo_analyzer.domain.entities.annotation import RecStatus
+
+    view = build_dashboard(
+        JOB,
+        [_page("p1", 80.0)],
+        rec_status_counts={RecStatus.DONE: 2, RecStatus.IN_PROGRESS: 1},
+    )
+
+    assert view.rec_status_counts[RecStatus.DONE] == 2
+    assert view.marked_recommendations == 3
+
+
+def test_sem_nenhuma_marca_a_contagem_fica_vazia() -> None:
+    """Job em que ninguem mexeu nao mostra o bloco — zero nao e informacao aqui."""
+    view = build_dashboard(JOB, [_page("p1", 80.0)])
+
+    assert view.rec_status_counts == {}
+    assert view.marked_recommendations == 0

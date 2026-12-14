@@ -46,6 +46,23 @@ EFFORT_LABELS = {
     "alto": "esforço alto",
 }
 
+REC_STATUS_CLASSES = {
+    "pendente": "geo-status-pendente",
+    "em andamento": "geo-status-andamento",
+    "concluída": "geo-status-concluida",
+}
+"""Classe CSS de cada status no relatorio estatico (CA-010.3).
+
+Chaveado pelo valor do enum, que e o rotulo literal da CA-010.2; o sufixo da
+classe e sem acento porque ele vai dentro de um seletor CSS."""
+
+REC_STATUS_BADGE_CLASSES = {
+    "pendente": "bg-slate-100 text-slate-700 ring-slate-400/30",
+    "em andamento": "bg-amber-100 text-amber-800 ring-amber-600/20",
+    "concluída": "bg-emerald-100 text-emerald-800 ring-emerald-600/20",
+}
+"""Mesma escala de cor dos badges de score, para o status na UI (CA-010.2)."""
+
 RANK_ADVICE_CLASSES = {
     "loss": "border-rose-300 bg-rose-50 text-rose-900",
     "gain": "border-emerald-300 bg-emerald-50 text-emerald-900",
@@ -136,6 +153,8 @@ def build_templates() -> Jinja2Templates:
         EFFORT_CLASSES=EFFORT_CLASSES,
         EFFORT_LABELS=EFFORT_LABELS,
         RANK_ADVICE_CLASSES=RANK_ADVICE_CLASSES,
+        REC_STATUS_CLASSES=REC_STATUS_CLASSES,
+        REC_STATUS_BADGE_CLASSES=REC_STATUS_BADGE_CLASSES,
         FABRICATION_NOTICE=FABRICATION_NOTICE,
         INFORMATIVE_TITLE=INFORMATIVE_BLOCK_TITLE,
         INFORMATIVE_NOTE=INFORMATIVE_BLOCK_NOTE,

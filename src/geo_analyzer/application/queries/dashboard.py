@@ -8,9 +8,10 @@ calculados antes de filtrar.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
+from geo_analyzer.domain.entities.annotation import RecStatus
 from geo_analyzer.domain.entities.job import Job
 from geo_analyzer.domain.entities.page import Badge, Page
 from geo_analyzer.domain.entities.regression import RegressionNote
@@ -49,10 +50,24 @@ class DashboardView:
     previous_job_id: str | None = None
     """Execucao anterior do mesmo site, quando ha uma: o botao "Comparar" da
     CA-007.2 so aparece com ela."""
+    rec_status_counts: Mapping[RecStatus, int] = field(default_factory=dict)
+    """Quantas recomendacoes **marcadas** estao em cada status (CA-010.2).
+
+    So o que tem registro: recomendacao sem marca nenhuma esta pendente, mas
+    contar as pendentes exigiria recalcular o plano de cada pagina do job, e o
+    dashboard nao carrega os resultados por criterio. O bloco da tela diz
+    exatamente isso, em vez de mostrar um total que pareceria o universo
+    inteiro de recomendacoes.
+    """
 
     @property
     def is_filtered(self) -> bool:
         return self.badge_filter != DEFAULT_FILTER
+
+    @property
+    def marked_recommendations(self) -> int:
+        """Quantas recomendacoes do job tem status registrado."""
+        return sum(self.rec_status_counts.values())
 
     @property
     def regression(self) -> RegressionNote | None:
@@ -69,6 +84,7 @@ def build_dashboard(
     page: int = 1,
     skipped: Sequence[SkippedUrl] = (),
     previous_job_id: str | None = None,
+    rec_status_counts: Mapping[RecStatus, int] | None = None,
 ) -> DashboardView:
     """Monta a view. Filtro e ordenacao desconhecidos caem no default."""
     badge_filter = badge_filter if badge_filter in BADGE_FILTERS else DEFAULT_FILTER
@@ -98,6 +114,7 @@ def build_dashboard(
         filtered_count=len(selected),
         skipped=tuple(skipped),
         previous_job_id=previous_job_id,
+        rec_status_counts=dict(rec_status_counts or {}),
     )
 
 

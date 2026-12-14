@@ -160,3 +160,82 @@ class TestResiliencia:
         criados = await _runner(schedules, jobs).execute(now=BASE)
 
         assert [job.url for job in criados] == [OUTRO]
+
+
+# ------------------------------------------------- log de atividades (CA-010.4)
+
+
+async def test_job_do_agendamento_entra_no_log(
+    schedules: InMemoryScheduleRepository, jobs: InMemoryJobRepository
+) -> None:
+    """CA-010.4: e a unica analise que nasce sem ninguem olhando.
+
+    Sem esta linha, a lista mostraria uma execucao de madrugada que o operador
+    nao pediu e nao teria como saber de onde veio — dai o `origin`.
+    """
+    from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity
+    from tests.doubles import InMemoryActivityLog
+
+    activity = InMemoryActivityLog()
+    schedule = await _agendar(schedules, site=SITE, next_run_at=BASE)
+    use_case = RunDueSchedulesUseCase(
+        schedules=schedules, jobs=jobs, weight_profile="factual", activity=activity
+    )
+
+    (job,) = await use_case.execute(now=BASE + timedelta(minutes=1))
+
+    (registro,) = activity.entries
+    assert registro.action is ActivityAction.JOB_CREATED
+    assert registro.entity is ActivityEntity.JOB
+    assert registro.entity_id == job.id
+    assert registro.details["origin"] == "schedule"
+    assert registro.details["schedule_id"] == schedule.id
+    assert registro.details["url"] == SITE
+
+
+async def test_agendamento_que_nao_venceu_nao_registra_nada(
+    schedules: InMemoryScheduleRepository, jobs: InMemoryJobRepository
+) -> None:
+    """Nenhum job criado, nenhuma linha: o log conta o que aconteceu."""
+    from tests.doubles import InMemoryActivityLog
+
+    activity = InMemoryActivityLog()
+    await _agendar(schedules, site=SITE, next_run_at=BASE + timedelta(hours=2))
+    use_case = RunDueSchedulesUseCase(
+        schedules=schedules, jobs=jobs, weight_profile="factual", activity=activity
+    )
+
+    assert await use_case.execute(now=BASE) == []
+    assert activity.entries == []
+
+
+async def test_dois_agendamentos_vencidos_geram_duas_linhas(
+    schedules: InMemoryScheduleRepository, jobs: InMemoryJobRepository
+) -> None:
+    """Uma linha por job criado — o criterio da T-010.5 vale aqui tambem."""
+    from tests.doubles import InMemoryActivityLog
+
+    activity = InMemoryActivityLog()
+    await _agendar(schedules, site=SITE, next_run_at=BASE)
+    await _agendar(schedules, site=OUTRO, next_run_at=BASE)
+    use_case = RunDueSchedulesUseCase(
+        schedules=schedules, jobs=jobs, weight_profile="factual", activity=activity
+    )
+
+    criados = await use_case.execute(now=BASE + timedelta(minutes=1))
+
+    assert len(criados) == 2
+    assert len(activity.entries) == 2
+    assert {entry.entity_id for entry in activity.entries} == {job.id for job in criados}
+
+
+async def test_sem_log_o_agendador_continua_funcionando(
+    schedules: InMemoryScheduleRepository, jobs: InMemoryJobRepository
+) -> None:
+    """`activity` e opcional: o laco do worker nao depende do log para enfileirar."""
+    await _agendar(schedules, site=SITE, next_run_at=BASE)
+
+    criados = await _runner(schedules, jobs).execute(now=BASE + timedelta(minutes=1))
+
+    assert len(criados) == 1
+    assert criados[0].status is JobStatus.PENDING

@@ -754,42 +754,48 @@ Uma análise isolada diz como o site está; o valor do produto aparece na **segu
 
 ### SPEC-010 — Anotações, Status de Recomendações e Relatório Estático
 
-**Status:** ready
+**Status:** done
 **Fase:** 10 — Anotações e Acompanhamento
-
-#### Contexto
-Substitui a antiga fase de colaboração multiusuário. Em um sistema single-user, o valor está em **registrar o próprio trabalho**: anotar páginas, marcar o que já foi corrigido e gerar um relatório estático para enviar a um cliente ou colega.
-
-#### Histórias de Usuário
-- Como usuário, quero anotar observações em uma página para lembrar do contexto na próxima análise.
-- Como usuário, quero marcar cada recomendação como pendente, em andamento ou concluída.
-- Como consultor, quero gerar um arquivo de relatório para enviar ao cliente, sem dar acesso ao meu sistema.
 
 #### Critérios de Aceitação
 
 **CA-010.1 — Anotações por página**
-- `GET /jobs/{job_id}/pages/{page_id}/notes` e `POST .../notes`: notas em texto livre, com timestamp, em ordem cronológica
-- `POST .../notes/{note_id}/delete` remove a nota
+- `GET /jobs/{job_id}/pages/{page_id}/notes` (tela própria) e `POST .../notes`: notas em texto livre, com timestamp, em ordem cronológica — da mais antiga para a mais nova, que é como se lê o histórico do trabalho sobre a página
+- `POST .../notes/{note_id}/delete` remove a nota. O `page_id` é exigido na exclusão, como no `delete_competitor`: sem ele a rota aninhada apagaria a nota de outra página se recebesse o id errado
+- O mesmo bloco aparece no detalhe da página (`#notes`), pelo parcial `_page_notes.html`; o campo `back` do formulário escolhe o destino do POST **em um mapa fechado** (`notes` → a tela de anotações, qualquer outra coisa → o detalhe), nunca montando o caminho com o valor recebido — seria um redirecionamento aberto na única borda do app que não tem autenticação
+- Nota vazia (ou só espaço) é 400 com **a tela de onde o formulário veio** reexibida — pelo mesmo mapa fechado do redirecionamento —, não um registro em branco. Nota acima de `NOTE_MAX_CHARS` (4000) também é 400, e **não** um corte silencioso no limite: truncar devolveria a tela dizendo que deu certo, com metade do texto jogada fora sem avisar
 - Notas sobrevivem à exclusão do job? **Não** — são removidas em CASCADE junto com a página
+- Anotação e título de página saem **escapados** na tela e no arquivo: o arquivo é aberto fora do app, por quem não tem acesso a ele, e o texto livre da nota e o título vindo do site analisado são as duas entradas que o app não controla
+- A anotação aparece no relatório mesmo em página que falhou no download: ela é do operador, não da análise, e "o servidor deles bloqueia nosso IP" é justamente o contexto que esta CA existe para guardar
 
 **CA-010.2 — Status de recomendações**
-- `POST /jobs/{job_id}/pages/{page_id}/rec-status`: atualiza o status operacional de cada recomendação — `pendente`, `em andamento`, `concluída`
-- O dashboard exibe contagem agregada de recomendações por status
-- O status é por `(page_id, criterion)` e persiste entre recarregamentos
+- `POST /jobs/{job_id}/pages/{page_id}/rec-status`: atualiza o status operacional de cada recomendação — `pendente`, `em andamento`, `concluída` (os valores do enum são os rótulos literais da CA, acento incluído: são o que a tela e o relatório mostram)
+- O status é por `(page_id, criterion)` — chave primária composta, não `id` com unique por cima — e persiste entre recarregamentos. Gravação por `INSERT ... ON CONFLICT DO UPDATE`: dois cliques seguidos no mesmo `select` atualizam a mesma linha em vez de violar a chave
+- **Ausência de linha significa `pendente`** (`DEFAULT_STATUS`), não status desconhecido: gravar uma linha `pendente` por critério de cada página na hora da análise encheria a tabela de registros que não dizem nada
+- Só **alteração** gera linha no log (CA-010.4): o status atual é lido antes da gravação, e um `POST` que reenvia o valor que já estava lá (duplo clique, F5) não registra nada. Os detalhes guardam o valor anterior, sem o qual "status alterado" não diz o que mudou
+- Critério ou status desconhecido é 400, nunca um default silencioso — os dois campos vêm de `select` fechados, então só chegam errados por formulário montado à mão, e cair no default apagaria uma marca de "concluída" sem avisar quem a pôs
+- O dashboard exibe contagem agregada por status (`counts_for_job`, um `GROUP BY` no banco). Ela conta **só o que tem marca**, e o bloco diz isso: contar as pendentes exigiria recalcular o plano de cada página, e o dashboard não carrega os resultados por critério. No relatório, onde o plano inteiro já está em mãos, as pendentes sem marca entram na contagem
 
 **CA-010.3 — Relatório estático exportável**
 - `GET /jobs/{job_id}/report` renderiza um relatório completo em uma única página HTML
-- `GET /jobs/{job_id}/report?download=1` devolve um **HTML autocontido** (CSS inline, sem CDN, sem JS) para arquivar ou enviar por e-mail
-- O relatório inclui: resumo do job, tabela de páginas, recomendações priorizadas, status e anotações
-- **Não existe link público nem token de compartilhamento** — o compartilhamento é por arquivo, não por URL do servidor
+- `GET /jobs/{job_id}/report?download=1` devolve um **HTML autocontido** (CSS inline, sem CDN, sem JS) para arquivar ou enviar por e-mail — tem de abrir idêntico em uma máquina sem rede, anos depois, quando este servidor não existir mais. O arquivo também não aponta de volta para o app: quem o lê não tem acesso a ele
+- O relatório inclui: resumo do job, tabela de páginas, recomendações priorizadas, status e anotações. As duas saídas compartilham markup (`_report_body.html`) e CSS (`_report_style.html`), porque o documento que o usuário envia ao cliente tem de ser o que ele viu na tela
+- Páginas por score decrescente, falhas de download no fim: a mesma ordem do PDF da CA-004.2
+- Os critérios de todas as páginas vêm de `PageRepository.results_for_job`, uma consulta por job: montar um documento do job inteiro com uma consulta por página custava centenas de idas ao banco em sequência em um site grande (o PDF da CA-004.2 passou a usar a mesma consulta)
+- **Página que não foi analisada não tem plano**, mesma regra da CA-008.1: critério ausente contaria como zero e o documento recomendaria citações para um texto que o app nunca leu
+- **Não existe link público nem token de compartilhamento** — o compartilhamento é por arquivo, não por URL do servidor, que não tem autenticação (premissa global 2)
 
 **CA-010.4 — Log de atividades local**
 - Tabela `activity_log(id, action, entity, entity_id, details JSONB, created_at)` registra: criação e exclusão de job, exportação, alteração de status, criação/exclusão de agendamento
-- `GET /activity` lista as últimas 200 ações com timestamp
+- `GET /activity` lista as últimas 200 ações com timestamp, da mais recente para a mais antiga
+- Exatamente **uma** linha por ação: o `POST /schedules` recusado pela chave única não registra nada (não criou nada), job reaproveitado por benchmark não registra criação (nenhum job nasceu), e abrir o relatório na tela não registra exportação — só baixá-lo. Um registro por carga de página afogaria a lista
+- O job criado pelo agendador também entra, pelo `RunDueSchedulesUseCase` (uma linha por job criado; nenhuma quando nada venceu): é justamente a análise que ninguém viu nascer. `details.origin` distingue `manual`, `benchmark` e `schedule`
+- A URL do job é lida **antes** da exclusão: depois não há de onde tirá-la, e "análise excluída" sem dizer de qual site não ajuda ninguém
 - O log não registra identidade (há um único operador)
 
 #### Restrições Técnicas
-- Migração `0008_notes_status_activity` — tabelas `page_notes`, `recommendation_status`, `activity_log`
+- Migração `0008_notes_status_activity` — tabelas `page_notes`, `recommendation_status`, `activity_log`. Leva o número `0008` (reservado para esta fase) e encadeia depois do head da vez, `0007_benchmarks`
+- `page_notes` e `recommendation_status` são CASCADE a partir de `pages`; `activity_log` **não tem FK nenhuma**, de propósito — a linha tem de sobreviver à exclusão da entidade que ela descreve
 - O HTML autocontido é gerado por um template Jinja2 próprio (`report_standalone.html`), com CSS embutido
 
 #### Dependências

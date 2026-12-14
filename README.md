@@ -482,6 +482,40 @@ fica sem os números daquele lado até o site ser analisado de novo.
 
 ---
 
+## Anotações, status e relatório
+
+O que esta parte guarda é **o seu trabalho sobre a análise**, não a análise.
+
+No detalhe de qualquer página há um bloco **Anotações**: texto livre, com data e hora, em ordem
+cronológica — serve para lembrar do contexto na próxima vez ("o cliente não quer mudar este título",
+"o servidor deles bloqueia nosso IP"). O link no fim do bloco abre a tela só das anotações daquela
+página. As anotações **somem junto com a análise**: elas comentam aquelas páginas, e sem elas não têm
+a que se referir. Cada anotação vai até 4000 caracteres — acima disso o app recusa e avisa, em vez
+de cortar o texto em silêncio.
+
+Cada recomendação do plano de ação tem um status — **pendente**, **em andamento** ou **concluída** —
+que fica gravado por página e critério e sobrevive a recarregamentos. Recomendação em que ninguém
+mexeu está pendente: não é preciso marcar nada para começar. O resultado da análise mostra a
+contagem das recomendações **marcadas**, e diz isso com todas as letras: contar as pendentes exigiria
+recalcular o plano de todas as páginas, e quem faz essa conta completa é o relatório.
+
+**📄 Relatório**, no resultado de qualquer análise, abre o relatório completo em uma página só:
+resumo, tabela de páginas, recomendações priorizadas com o status de cada uma, e as anotações.
+**Baixar HTML autocontido** devolve esse mesmo documento como arquivo: CSS embutido, sem CDN e sem
+JavaScript, para arquivar ou mandar por e-mail. Ele abre sem internet e não aponta de volta para este
+servidor — quem o lê não tem acesso a ele.
+
+> Não existe link público nem token de compartilhamento. O compartilhamento é por arquivo, não por
+> endereço deste app, que não tem autenticação nenhuma.
+
+**Atividades**, no topo de qualquer página, lista as últimas 200 ações: análise criada e excluída,
+exportação, mudança de status e agendamento criado ou excluído — cada uma uma linha só. Reenviar o
+mesmo status que já estava lá não entra: a lista guarda o que mudou, não cada clique. O registro de
+exclusão sobrevive ao job que ele descreve (é justamente o que ele existe para guardar) e guarda a
+URL do site, lida antes de apagar. Não há coluna de autor: a instalação é de uso próprio.
+
+---
+
 ## Usando pela linha de comando (curl)
 
 A API REST `/api/v1` chega na Fase 13. Até lá, as mesmas rotas da interface servem para scripts:
@@ -610,6 +644,27 @@ curl -s -o benchmark.pdf "$APP/benchmarks/$BM/export"
 # remove um concorrente (o job dele continua na lista de analises) e o benchmark
 curl -X POST "$APP/benchmarks/$BM/competitors/<id do concorrente>/delete"
 curl -X POST "$APP/benchmarks/$BM/delete"
+```
+
+Anotações, status e relatório:
+
+```bash
+PAGE="<id da pagina>"
+
+# anota e lista as anotacoes da pagina
+curl -X POST "$APP/jobs/$JOB/pages/$PAGE/notes" --data-urlencode "body=revisar o titulo"
+curl -s "$APP/jobs/$JOB/pages/$PAGE/notes" | grep -o 'id="page-notes"'
+
+# marca uma recomendacao como concluida
+curl -X POST "$APP/jobs/$JOB/pages/$PAGE/rec-status" \
+     --data-urlencode "criterion=cite_sources" --data-urlencode "status=concluída"
+
+# relatorio na tela e o arquivo autocontido
+curl -s "$APP/jobs/$JOB/report" > /dev/null
+curl -s -o relatorio.html "$APP/jobs/$JOB/report?download=1"
+
+# ultimas acoes registradas
+curl -s "$APP/activity" | grep -o 'data-action="[^"]*"'
 ```
 
 ---

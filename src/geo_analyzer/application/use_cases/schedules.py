@@ -24,9 +24,14 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
+from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
-from geo_analyzer.domain.ports.repositories import JobRepository, ScheduleRepository
+from geo_analyzer.domain.ports.repositories import (
+    ActivityLog,
+    JobRepository,
+    ScheduleRepository,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,10 +73,20 @@ class RunDueSchedulesUseCase:
         schedules: ScheduleRepository,
         jobs: JobRepository,
         weight_profile: str,
+        activity: ActivityLog | None = None,
     ) -> None:
         self._schedules = schedules
         self._jobs = jobs
         self._weight_profile = weight_profile
+        self._activity = activity
+        """Log de atividades (CA-010.4), opcional.
+
+        O agendamento cria job sem ninguem olhando, e e justamente esse que o
+        log precisa explicar: sem a linha, a lista de analises mostraria uma
+        execucao de madrugada que o operador nao pediu e nao saberia de onde
+        veio. Opcional porque o teste do laco do worker nao precisa de log para
+        verificar o enfileiramento.
+        """
 
     async def execute(self, *, now: datetime | None = None) -> Sequence[Job]:
         """Devolve os jobs criados. Lista vazia quando nada venceu.
@@ -106,6 +121,18 @@ class RunDueSchedulesUseCase:
                 created_at=now,
             )
         )
+        if self._activity is not None:
+            await self._activity.record(
+                ActivityAction.JOB_CREATED,
+                ActivityEntity.JOB,
+                job.id,
+                details={
+                    "url": job.url,
+                    "weight_profile": job.weight_profile,
+                    "origin": "schedule",
+                    "schedule_id": schedule.id,
+                },
+            )
         logger.info(
             "agendamento %s (%s, %s): job %s enfileirado",
             schedule.id,

@@ -14,9 +14,12 @@ from fastapi import Depends, Request
 from geo_analyzer.domain.ports.fetcher import HostResolver
 from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.domain.ports.repositories import (
+    ActivityLog,
     BenchmarkRepository,
     JobRepository,
+    PageNoteRepository,
     PageRepository,
+    RecommendationStatusRepository,
     RewriteSuggestionRepository,
     ScheduleRepository,
     WorkerHeartbeats,
@@ -50,6 +53,24 @@ def get_benchmark_repository(request: Request) -> BenchmarkRepository:
     """Benchmarks competitivos (CA-009.1)."""
     repository: BenchmarkRepository = request.app.state.benchmark_repository
     return repository
+
+
+def get_note_repository(request: Request) -> PageNoteRepository:
+    """Anotacoes por pagina (CA-010.1)."""
+    repository: PageNoteRepository = request.app.state.note_repository
+    return repository
+
+
+def get_rec_status_repository(request: Request) -> RecommendationStatusRepository:
+    """Status operacional das recomendacoes (CA-010.2)."""
+    repository: RecommendationStatusRepository = request.app.state.rec_status_repository
+    return repository
+
+
+def get_activity_log(request: Request) -> ActivityLog:
+    """Log local de atividades (CA-010.4)."""
+    log: ActivityLog = request.app.state.activity_log
+    return log
 
 
 def get_rewrite_repository(request: Request) -> RewriteSuggestionRepository:
@@ -102,4 +123,9 @@ HostResolverDep = Annotated[HostResolver, Depends(get_host_resolver)]
 PdfCacheDep = Annotated[PdfCache, Depends(get_pdf_cache)]
 RewriteRepositoryDep = Annotated[RewriteSuggestionRepository, Depends(get_rewrite_repository)]
 BenchmarkRepositoryDep = Annotated[BenchmarkRepository, Depends(get_benchmark_repository)]
+NoteRepositoryDep = Annotated[PageNoteRepository, Depends(get_note_repository)]
+RecStatusRepositoryDep = Annotated[
+    RecommendationStatusRepository, Depends(get_rec_status_repository)
+]
+ActivityLogDep = Annotated[ActivityLog, Depends(get_activity_log)]
 LlmGatewayDep = Annotated[LlmGateway | None, Depends(get_llm_gateway)]

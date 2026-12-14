@@ -1,0 +1,139 @@
+{# CA-010.3: o corpo do relatorio, identico nas duas saidas (tela e arquivo).
+   Markup unico de proposito: duas copias divergiriam na primeira correcao, e o
+   relatorio que o usuario envia ao cliente deixaria de ser o que ele viu. #}
+<article class="geo-report">
+  <h1>Relatório de análise GEO</h1>
+  <p class="geo-muted">
+    {{ view.job.url }} &middot; análise de {{ format_moment(view.analyzed_at) }}
+    &middot; perfil de peso <strong>{{ view.job.weight_profile }}</strong>
+    &middot; status <strong>{{ view.job.status.value }}</strong>
+  </p>
+  <p class="geo-muted">Relatório gerado em {{ format_moment(view.generated_at) }}.</p>
+
+  <h2>Resumo</h2>
+  <ul class="geo-summary">
+    <li><span class="geo-muted">Páginas</span><strong id="report-total-pages">{{ view.total_pages }}</strong></li>
+    <li><span class="geo-muted">Analisadas</span><strong>{{ view.analyzed_count }}</strong></li>
+    <li>
+      <span class="geo-muted">Score médio</span>
+      <strong id="report-average">
+        {% if view.average_score is not none %}{{ "%.1f"|format(view.average_score) }}{% else %}—{% endif %}
+      </strong>
+      {% if view.average_badge %}
+      <span class="geo-badge geo-badge-{{ view.average_badge.value }}">{{ BADGE_LABELS[view.average_badge.value] }}</span>
+      {% endif %}
+    </li>
+    <li><span class="geo-muted">Falhas de download</span><strong>{{ view.error_count }}</strong></li>
+    <li><span class="geo-muted">URLs ignoradas</span><strong>{{ view.skipped | length }}</strong></li>
+  </ul>
+
+  <ul class="geo-summary" id="report-status-counts">
+    {% for status in status_order %}
+    <li>
+      <span class="geo-muted">{{ status.value }}</span>
+      <strong>{{ view.status_counts.get(status, 0) }}</strong>
+    </li>
+    {% endfor %}
+    <li><span class="geo-muted">anotações</span><strong>{{ view.note_count }}</strong></li>
+  </ul>
+  <p class="geo-muted">
+    {{ view.recommendation_count }} recomendação(ões) no total. Recomendação sem marca nenhuma
+    conta como <strong>pendente</strong>: é o que ela é enquanto ninguém mexeu nela.
+  </p>
+
+  {% if view.job.warning_message %}
+  <p class="geo-muted"><strong>Aviso da análise:</strong> {{ view.job.warning_message }}</p>
+  {% endif %}
+  {% if view.job.error_message %}
+  <p class="geo-muted"><strong>Falha da análise:</strong> {{ view.job.error_message }}</p>
+  {% endif %}
+
+  <h2>Páginas</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Página</th>
+        <th>Palavras</th>
+        <th>Score</th>
+        <th>Badge</th>
+        <th>Recomendações</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for section in view.pages %}
+      <tr>
+        <td>{{ section.heading }}<br><span class="geo-muted">{{ section.page.url }}</span>
+          {% if section.page.fetch_error %}<br><span class="geo-muted">falha: {{ section.page.fetch_error }}</span>{% endif %}
+        </td>
+        <td>{{ section.page.word_count }}</td>
+        <td>{% if section.page.geo_score is not none %}{{ "%.1f"|format(section.page.geo_score) }}{% else %}—{% endif %}</td>
+        <td>
+          {% if section.page.badge %}
+          <span class="geo-badge geo-badge-{{ section.page.badge.value }}">{{ BADGE_LABELS[section.page.badge.value] }}</span>
+          {% else %}—{% endif %}
+        </td>
+        <td>{{ section.done_count }}/{{ section.recommendations | length }} concluídas</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5">Nenhuma página nesta análise.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if view.skipped %}
+  <h2>URLs ignoradas na descoberta</h2>
+  <table>
+    <thead><tr><th>URL</th><th>Motivo</th></tr></thead>
+    <tbody>
+      {% for item in view.skipped %}
+      <tr><td>{{ item.url }}</td><td>{{ item.reason.label }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h2>Recomendações e anotações por página</h2>
+  {% for section in view.sections_with_content %}
+  <section class="geo-page">
+    <h3>{{ section.heading }}</h3>
+    <p class="geo-muted">{{ section.page.url }}</p>
+
+    {% if section.recommendations %}
+    <p class="geo-muted">Priorizadas por impacto estimado: peso do critério × (100 − score).</p>
+    {% for item in section.recommendations %}
+    <div class="geo-rec">
+      <div class="geo-rec-head">
+        <strong>{{ loop.index }}. {% if item.removal %}Remover:{% endif %} {{ item.label }}</strong>
+        <span>
+          <span class="geo-muted">score {{ "%.1f"|format(item.score) }} &middot; +{{ format_points(item.impact) }} pts</span>
+          <span class="geo-status {{ REC_STATUS_CLASSES[item.status.value] }}">{{ item.status.value }}</span>
+        </span>
+      </div>
+      <p class="geo-muted">{{ item.details }}</p>
+    </div>
+    {% endfor %}
+    {% elif not section.page.analyzed %}
+    <p class="geo-muted">
+      Página sem análise: o download falhou, então ela não tem critério avaliado nem plano de ação.
+    </p>
+    {% else %}
+    <p class="geo-muted">Nenhuma recomendação: todos os critérios do estudo já estão no alvo.</p>
+    {% endif %}
+
+    {% if section.notes %}
+    <h3 style="margin-top:1rem">Anotações</h3>
+    {% for note in section.notes %}
+    <p class="geo-note">{{ note.body }}<br><span class="geo-muted">{{ format_moment(note.created_at) }}</span></p>
+    {% endfor %}
+    {% endif %}
+  </section>
+  {% else %}
+  <p class="geo-muted">Nenhuma recomendação e nenhuma anotação nesta análise.</p>
+  {% endfor %}
+
+  <p class="geo-footer">
+    <strong>GEO Score:</strong> {{ PROXY_LABEL }}.
+    Os números deste relatório vêm da análise de {{ format_moment(view.analyzed_at) }};
+    reanalisar o site muda os scores, não este arquivo.
+  </p>
+</article>

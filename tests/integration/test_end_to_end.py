@@ -30,10 +30,13 @@ from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
 from geo_analyzer.domain.entities.job import JobStatus
 from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
 from geo_analyzer.interface.deps import (
+    get_activity_log,
     get_host_resolver,
     get_job_repository,
+    get_note_repository,
     get_page_repository,
     get_queue_notifier,
+    get_rec_status_repository,
     get_rewrite_repository,
     get_schedule_repository,
 )
@@ -42,8 +45,11 @@ from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
 from geo_analyzer.worker import Worker
 from tests.doubles import (
+    InMemoryActivityLog,
     InMemoryJobRepository,
+    InMemoryPageNoteRepository,
     InMemoryPageRepository,
+    InMemoryRecommendationStatusRepository,
     InMemoryRewriteSuggestionRepository,
     InMemoryScheduleRepository,
     InMemoryWorkerHeartbeats,
@@ -96,6 +102,12 @@ def schedules() -> InMemoryScheduleRepository:
 
 
 @pytest.fixture
+def activity() -> InMemoryActivityLog:
+    """Log de atividades (CA-010.4): o fluxo completo tambem o alimenta."""
+    return InMemoryActivityLog()
+
+
+@pytest.fixture
 def settings() -> Settings:
     return Settings(
         DATABASE_URL="postgresql+asyncpg://geo:geo@127.0.0.1:5433/geo_test",
@@ -109,6 +121,7 @@ def worker(
     jobs: InMemoryJobRepository,
     pages: InMemoryPageRepository,
     schedules: InMemoryScheduleRepository,
+    activity: InMemoryActivityLog,
     settings: Settings,
 ) -> Worker:
     """Worker real sobre os repositorios em memoria; o teste o aciona.
@@ -123,7 +136,10 @@ def worker(
         heartbeats=InMemoryWorkerHeartbeats(),
         concurrency=1,
         scheduler=RunDueSchedulesUseCase(
-            schedules=schedules, jobs=jobs, weight_profile=settings.WEIGHT_PROFILE
+            schedules=schedules,
+            jobs=jobs,
+            weight_profile=settings.WEIGHT_PROFILE,
+            activity=activity,
         ),
     )
 
@@ -133,6 +149,7 @@ def e2e_app(
     jobs: InMemoryJobRepository,
     pages: InMemoryPageRepository,
     schedules: InMemoryScheduleRepository,
+    activity: InMemoryActivityLog,
     settings: Settings,
     worker: Worker,
 ) -> FastAPI:
@@ -142,6 +159,11 @@ def e2e_app(
     app.dependency_overrides[get_page_repository] = lambda: pages
     app.dependency_overrides[get_schedule_repository] = lambda: schedules
     app.dependency_overrides[get_rewrite_repository] = InMemoryRewriteSuggestionRepository
+    app.dependency_overrides[get_note_repository] = lambda: InMemoryPageNoteRepository(pages)
+    app.dependency_overrides[get_rec_status_repository] = lambda: (
+        InMemoryRecommendationStatusRepository(pages)
+    )
+    app.dependency_overrides[get_activity_log] = lambda: activity
     app.dependency_overrides[get_queue_notifier] = lambda: worker
     # sem lifespan, o state nao tem resolver: usa a classe real, cujo `resolve` o
     # teste monkeypatcha para nao fazer DNS

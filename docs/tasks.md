@@ -27,13 +27,13 @@
 | Fase 7 | Histórico, Comparação e Agendamentos | **6/6** | `concluída` ✔ |
 | Fase 8 | Plano de Ação | **8/8** | `concluída` ✔ |
 | Fase 9 | Benchmark Competitivo | **7/7** | `concluída` ✔ |
-| Fase 10 | Anotações e Acompanhamento | 0/5 | `não iniciada` |
+| Fase 10 | Anotações e Acompanhamento | **5/5** | `concluída` ✔ |
 | Fase 11 | Fila de Jobs e Workers | 3/7 | `em andamento` (T-011.2, T-011.4, T-011.7 adiantadas na Fase 5; a fila ganhou o segundo estado pronto na Fase 6) |
 | Fase 12 | Controle de Crawling e Cancelamento | 0/11 | `não iniciada` |
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
 | Fase 14 | Observabilidade e Manutenção | 2/20 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **77/145** | — |
+| **Total** | — | **82/145** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -1005,28 +1005,34 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-010 — Anotações, Status de Recomendações e Relatório Estático
 
-- [ ] **T-010.1** Criar migração `0008_notes_status_activity`
+- [x] **T-010.1** Criar migração `0008_notes_status_activity`
   - `page_notes(id, page_id FK CASCADE, body, created_at)`
   - `recommendation_status(page_id FK CASCADE, criterion, status, updated_at, PRIMARY KEY(page_id, criterion))`
-  - `activity_log(id, action, entity, entity_id, details JSONB, created_at)`
-  - _Critério:_ migração sem erro
+  - `activity_log(id, action, entity, entity_id, details JSONB, created_at)` — **sem FK**, para que o registro sobreviva à exclusão da entidade
+  - _Critério:_ migração sem erro — `upgrade`, `downgrade` e `upgrade` de novo rodados contra o banco, com `alembic check` sem drift
 
-- [ ] **T-010.2** Implementar anotações por página
+- [x] **T-010.2** Implementar anotações por página
   - `GET/POST /jobs/{id}/pages/{page_id}/notes`, `POST .../notes/{note_id}/delete`; ordem cronológica
-  - _Critério:_ CA-010.1 — notas removidas em CASCADE ao excluir o job
+  - Tela própria (`page_notes.html`) e bloco no detalhe da página, pelo mesmo parcial `_page_notes.html`; `back` escolhe o destino do POST em mapa fechado
+  - Nota vazia é 400 reexibindo **a tela de onde o formulário veio**; nota acima de `NOTE_MAX_CHARS` é 400 em vez de cortada; exclusão exige o `page_id` da própria página
+  - _Critério:_ CA-010.1 — notas removidas em CASCADE ao excluir o job (verificado contra o PostgreSQL)
 
-- [ ] **T-010.3** Implementar status de recomendações
+- [x] **T-010.3** Implementar status de recomendações
   - `POST /jobs/{id}/pages/{page_id}/rec-status` com `pendente`/`em andamento`/`concluída`; contagem agregada no dashboard
+  - Upsert por `ON CONFLICT DO UPDATE`; status ou critério desconhecido é 400, nunca default silencioso; só alteração real entra no log
   - _Critério:_ CA-010.2 — status persiste por `(page_id, criterion)` após recarregar
 
-- [ ] **T-010.4** Implementar relatório estático
+- [x] **T-010.4** Implementar relatório estático
   - `GET /jobs/{id}/report` (HTML na app) e `?download=1` (HTML autocontido com CSS inline, sem CDN e sem JS)
   - Inclui resumo, tabela de páginas, recomendações priorizadas, status e anotações
-  - _Critério:_ CA-010.3 — arquivo baixado abre corretamente sem rede
+  - View model puro (`build_static_report`) compartilhado pelas duas saídas, como markup e CSS
+  - Critérios de todas as páginas em uma consulta (`results_for_job`), usada também pelo PDF da CA-004.2
+  - _Critério:_ CA-010.3 — arquivo baixado abre corretamente sem rede (nenhum `script`, `href` ou `src` externo no arquivo gerado pelo app real)
 
-- [ ] **T-010.5** Implementar log de atividades
+- [x] **T-010.5** Implementar log de atividades
   - Registra criação/exclusão de job, exportação, mudança de status, criação/exclusão de agendamento; `GET /activity` lista as últimas 200
-  - _Critério:_ CA-010.4 — cada ação listada gera exatamente uma linha
+  - Job criado pelo agendador registra no `RunDueSchedulesUseCase`; `details.origin` distingue `manual`, `benchmark` e `schedule`
+  - _Critério:_ CA-010.4 — cada ação listada gera exatamente uma linha (e as recusadas, nenhuma)
 
 ---
 

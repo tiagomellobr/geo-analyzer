@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from geo_analyzer.domain.criteria.score import PROXY_LABEL
+from geo_analyzer.domain.entities.activity import ActivityAction
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
@@ -34,13 +35,16 @@ from geo_analyzer.domain.ports.llm import RewriteDraft
 from geo_analyzer.infrastructure.pdf import report as pdf_report
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.deps import (
+    get_activity_log,
     get_benchmark_repository,
     get_host_resolver,
     get_job_repository,
     get_llm_gateway,
+    get_note_repository,
     get_page_repository,
     get_pdf_cache,
     get_queue_notifier,
+    get_rec_status_repository,
     get_rewrite_repository,
     get_schedule_repository,
     get_settings,
@@ -50,9 +54,12 @@ from geo_analyzer.main import create_app
 from geo_analyzer.settings import Settings
 from tests.builders import page_content, settings_with
 from tests.doubles import (
+    InMemoryActivityLog,
     InMemoryBenchmarkRepository,
     InMemoryJobRepository,
+    InMemoryPageNoteRepository,
     InMemoryPageRepository,
+    InMemoryRecommendationStatusRepository,
     InMemoryRewriteSuggestionRepository,
     InMemoryScheduleRepository,
     StubResolver,
@@ -124,6 +131,22 @@ def benchmarks() -> InMemoryBenchmarkRepository:
 
 
 @pytest.fixture
+def notes(pages: InMemoryPageRepository) -> InMemoryPageNoteRepository:
+    """Anotacoes por pagina (CA-010.1); conhece `pages` por causa do JOIN do SQL."""
+    return InMemoryPageNoteRepository(pages)
+
+
+@pytest.fixture
+def rec_status(pages: InMemoryPageRepository) -> InMemoryRecommendationStatusRepository:
+    return InMemoryRecommendationStatusRepository(pages)
+
+
+@pytest.fixture
+def activity() -> InMemoryActivityLog:
+    return InMemoryActivityLog()
+
+
+@pytest.fixture
 def pdf_cache(tmp_path: Path) -> PdfCache:
     """Cache de PDF isolado por teste: nada vai para o temporario do sistema."""
     return PdfCache(tmp_path / "pdf-cache")
@@ -136,6 +159,9 @@ def web_app(
     schedules: InMemoryScheduleRepository,
     rewrites: InMemoryRewriteSuggestionRepository,
     benchmarks: InMemoryBenchmarkRepository,
+    notes: InMemoryPageNoteRepository,
+    rec_status: InMemoryRecommendationStatusRepository,
+    activity: InMemoryActivityLog,
     queue: SpyQueue,
     pdf_cache: PdfCache,
 ) -> FastAPI:
@@ -151,6 +177,9 @@ def web_app(
     app.dependency_overrides[get_schedule_repository] = lambda: schedules
     app.dependency_overrides[get_rewrite_repository] = lambda: rewrites
     app.dependency_overrides[get_benchmark_repository] = lambda: benchmarks
+    app.dependency_overrides[get_note_repository] = lambda: notes
+    app.dependency_overrides[get_rec_status_repository] = lambda: rec_status
+    app.dependency_overrides[get_activity_log] = lambda: activity
     app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     # resolver dublado por padrao: nenhum teste faz DNS de verdade
@@ -1065,7 +1094,10 @@ async def test_analyze_de_host_que_nao_resolve_da_400(
 
 
 async def test_allow_private_hosts_libera_a_intranet_no_analyze(
-    jobs: InMemoryJobRepository, pages: InMemoryPageRepository, queue: SpyQueue
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    activity: InMemoryActivityLog,
+    queue: SpyQueue,
 ) -> None:
     """ALLOW_PRIVATE_HOSTS=true e a unica valvula de escape (CA-001.2)."""
     from geo_analyzer.interface.deps import get_host_resolver
@@ -1083,6 +1115,7 @@ async def test_allow_private_hosts_libera_a_intranet_no_analyze(
     app.dependency_overrides[get_rewrite_repository] = lambda: rewrites
     app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
+    app.dependency_overrides[get_activity_log] = lambda: activity
     app.dependency_overrides[get_host_resolver] = lambda: StubResolver(
         {"interno.exemplo": ("10.0.0.5",)}
     )
@@ -2733,3 +2766,632 @@ async def test_adicionar_a_propria_referencia_como_concorrente_devolve_400(
     assert 'id="benchmark-error"' in response.text
     assert len(await benchmarks.list_competitors("b1")) == 1
     assert len(jobs.jobs) == antes
+
+
+# ------------------------------------------- Fase 10: anotacoes e acompanhamento
+
+
+async def test_notas_aparecem_em_ordem_cronologica(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-010.1: `POST .../notes` grava e a lista sai da mais antiga para a mais nova."""
+    await _seed(jobs, pages)
+
+    primeira = await web.post(
+        "/jobs/j1/pages/p1/notes", data={"body": "primeira observacao", "back": "notes"}
+    )
+    await web.post("/jobs/j1/pages/p1/notes", data={"body": "segunda observacao", "back": "notes"})
+    corpo = (await web.get("/jobs/j1/pages/p1/notes")).text
+
+    assert primeira.status_code == 303
+    assert primeira.headers["location"] == "/jobs/j1/pages/p1/notes"
+    assert corpo.index("primeira observacao") < corpo.index("segunda observacao")
+
+
+async def test_nota_vazia_devolve_400_e_nao_grava(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    notes: InMemoryPageNoteRepository,
+) -> None:
+    """Linha em branco na lista cronologica nao informa nada."""
+    await _seed(jobs, pages)
+
+    response = await web.post("/jobs/j1/pages/p1/notes", data={"body": "   "})
+
+    assert response.status_code == 400
+    assert "não pode ficar vazia" in response.text
+    assert notes.by_page.get("p1", []) == []
+
+
+async def test_post_de_nota_volta_para_o_detalhe_por_padrao(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """O destino vem de um mapa fechado, nunca do campo recebido."""
+    await _seed(jobs, pages)
+
+    response = await web.post("/jobs/j1/pages/p1/notes", data={"body": "nota", "back": "detail"})
+
+    assert response.headers["location"] == "/jobs/j1/pages/p1#notes"
+
+
+async def test_back_forjado_nao_vira_redirecionamento_aberto(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """A unica borda sem autenticacao do app nao pode mandar para fora dele."""
+    await _seed(jobs, pages)
+
+    response = await web.post(
+        "/jobs/j1/pages/p1/notes", data={"body": "nota", "back": "https://malicioso.exemplo/"}
+    )
+
+    assert response.headers["location"] == "/jobs/j1/pages/p1#notes"
+
+
+async def test_excluir_nota(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    notes: InMemoryPageNoteRepository,
+) -> None:
+    await _seed(jobs, pages)
+    await web.post("/jobs/j1/pages/p1/notes", data={"body": "some"})
+    (nota,) = notes.by_page["p1"]
+
+    response = await web.post(f"/jobs/j1/pages/p1/notes/{nota.id}/delete")
+
+    assert response.status_code == 303
+    assert notes.by_page["p1"] == []
+
+
+async def test_excluir_nota_inexistente_e_404(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _seed(jobs, pages)
+
+    assert (await web.post("/jobs/j1/pages/p1/notes/nao-existe/delete")).status_code == 404
+
+
+async def test_notas_de_pagina_de_outro_job_sao_404(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """A pagina precisa ser **daquele** job, como no resto das rotas aninhadas."""
+    await _seed(jobs, pages)
+    await jobs.add(Job(id="j2", url=SITE, status=JobStatus.COMPLETED))
+
+    assert (await web.get("/jobs/j2/pages/p1/notes")).status_code == 404
+
+
+async def test_detalhe_mostra_as_anotacoes_da_pagina(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """A CA-010.1 pede lembrar do contexto na proxima analise: o bloco fica no detalhe."""
+    await _seed(jobs, pages)
+    await web.post("/jobs/j1/pages/p1/notes", data={"body": "cliente nao quer mudar o titulo"})
+
+    corpo = (await web.get("/jobs/j1/pages/p1")).text
+
+    assert 'id="notes"' in corpo
+    assert "cliente nao quer mudar o titulo" in corpo
+
+
+async def test_status_de_recomendacao_persiste_ao_recarregar(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    rec_status: InMemoryRecommendationStatusRepository,
+) -> None:
+    """CA-010.2: o status e por `(page_id, criterion)` e sobrevive ao reload."""
+    await _seed(jobs, pages)
+
+    response = await web.post(
+        "/jobs/j1/pages/p1/rec-status",
+        data={"criterion": "cite_sources", "status": "em andamento"},
+    )
+    recarregada = await web.get("/jobs/j1/pages/p1")
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/jobs/j1/pages/p1#action-plan"
+    gravado = rec_status.by_page["p1"][CriterionName.CITE_SOURCES]
+    assert gravado.status.value == "em andamento"
+    assert 'value="em andamento" selected' in recarregada.text
+
+
+async def test_status_desconhecido_devolve_400(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    rec_status: InMemoryRecommendationStatusRepository,
+) -> None:
+    """Cair no default apagaria uma marca de "concluída" sem avisar quem a pos."""
+    await _seed(jobs, pages)
+
+    response = await web.post(
+        "/jobs/j1/pages/p1/rec-status", data={"criterion": "cite_sources", "status": "feito"}
+    )
+
+    assert response.status_code == 400
+    assert rec_status.by_page == {}
+
+
+async def test_criterio_desconhecido_devolve_400(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _seed(jobs, pages)
+
+    response = await web.post(
+        "/jobs/j1/pages/p1/rec-status", data={"criterion": "nao_existe", "status": "pendente"}
+    )
+
+    assert response.status_code == 400
+
+
+async def test_dashboard_mostra_contagem_agregada_por_status(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-010.2: contagem agregada das recomendacoes marcadas no job."""
+    await _seed(jobs, pages)
+    await web.post(
+        "/jobs/j1/pages/p1/rec-status", data={"criterion": "cite_sources", "status": "concluída"}
+    )
+
+    corpo = (await web.get("/jobs/j1")).text
+
+    assert 'id="rec-status-counts"' in corpo
+    assert 'data-status="concluída" class="text-lg font-semibold">1' in corpo
+
+
+async def test_dashboard_sem_marcas_nao_mostra_o_bloco(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _seed(jobs, pages)
+
+    assert 'id="rec-status-counts"' not in (await web.get("/jobs/j1")).text
+
+
+async def test_relatorio_estatico_traz_resumo_plano_status_e_anotacoes(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-010.3: tudo em uma pagina so."""
+    await _seed(jobs, pages)
+    await web.post("/jobs/j1/pages/p1/notes", data={"body": "anotacao do relatorio"})
+    await web.post(
+        "/jobs/j1/pages/p1/rec-status", data={"criterion": "cite_sources", "status": "concluída"}
+    )
+
+    response = await web.get("/jobs/j1/report")
+    corpo = response.text
+
+    assert response.status_code == 200
+    assert "Relatório de análise GEO" in corpo
+    assert f"{SITE}a" in corpo
+    assert "anotacao do relatorio" in corpo
+    assert "concluída" in corpo
+    assert PROXY_LABEL in corpo
+
+
+async def test_relatorio_para_download_e_autocontido(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-010.3: CSS embutido, sem CDN e sem JS — tem de abrir sem rede."""
+    await _seed(jobs, pages)
+
+    response = await web.get("/jobs/j1/report?download=1")
+    corpo = response.text
+
+    assert response.status_code == 200
+    assert "attachment" in response.headers["content-disposition"]
+    assert "geo-analyzer-relatorio-j1.html" in response.headers["content-disposition"]
+    assert corpo.lstrip().startswith("<!doctype html>")
+    assert "<style>" in corpo
+    assert "<script" not in corpo
+    assert "cdn." not in corpo
+    assert "unpkg" not in corpo
+    assert 'src="http' not in corpo
+    assert 'href="http' not in corpo
+
+
+async def test_nao_existe_rota_de_compartilhamento(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-010.3: nenhum link publico, nenhum token — o arquivo e o compartilhamento.
+
+    O relatorio baixado tambem nao aponta de volta para este servidor: ele e
+    aberto por quem nao tem acesso a ele, e um link quebrado em cada secao so
+    atrapalharia a leitura.
+    """
+    await _seed(jobs, pages)
+
+    for rota in ("/jobs/j1/share", "/jobs/j1/report/share", "/share/j1"):
+        assert (await web.get(rota)).status_code == 404
+
+    arquivo = (await web.get("/jobs/j1/report?download=1")).text
+    assert "token" not in arquivo.lower()
+    assert "/jobs/j1/report" not in arquivo
+
+
+async def test_relatorio_de_job_inexistente_e_404(web: AsyncClient) -> None:
+    assert (await web.get("/jobs/nao-existe/report")).status_code == 404
+
+
+async def test_activity_lista_as_acoes_mais_recentes_primeiro(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    activity: InMemoryActivityLog,
+) -> None:
+    """CA-010.4: a lista das ultimas acoes, com data e hora."""
+    await _seed(jobs, pages)
+    await web.post(
+        "/jobs/j1/pages/p1/rec-status", data={"criterion": "cite_sources", "status": "concluída"}
+    )
+    await web.get("/jobs/j1/export?format=csv")
+
+    corpo = (await web.get("/activity")).text
+
+    assert corpo.index("exportação") < corpo.index("status de recomendação alterado")
+    assert [entry.action for entry in activity.entries] == [
+        ActivityAction.REC_STATUS_CHANGED,
+        ActivityAction.EXPORTED,
+    ]
+
+
+async def test_activity_vazio_explica(web: AsyncClient) -> None:
+    assert 'id="activity-empty"' in (await web.get("/activity")).text
+
+
+async def test_cada_acao_registrada_gera_exatamente_uma_linha(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    activity: InMemoryActivityLog,
+) -> None:
+    """Criterio da T-010.5: uma acao, uma linha — nunca duas, nunca nenhuma."""
+    await _seed(jobs, pages)
+
+    await web.post("/analyze", data={"url": "https://exemplo.com"})
+    await web.post("/schedules", data={"url": "https://exemplo.com", "frequency": "weekly"})
+    # `em andamento`, e nao `pendente`: recomendacao sem marca ja esta pendente,
+    # entao enviar esse valor nao altera status nenhum e nao gera linha.
+    await web.post(
+        "/jobs/j1/pages/p1/rec-status",
+        data={"criterion": "cite_sources", "status": "em andamento"},
+    )
+    await web.get("/jobs/j1/export?format=json")
+    await web.get("/jobs/j1/report?download=1")
+    await web.post("/jobs/j1/delete")
+
+    assert activity.actions() == [
+        ActivityAction.JOB_CREATED,
+        ActivityAction.SCHEDULE_CREATED,
+        ActivityAction.REC_STATUS_CHANGED,
+        ActivityAction.EXPORTED,
+        ActivityAction.EXPORTED,
+        ActivityAction.JOB_DELETED,
+    ]
+
+
+async def test_abrir_o_relatorio_na_tela_nao_entra_no_log(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    activity: InMemoryActivityLog,
+) -> None:
+    """Ler a propria analise no app nao e uma acao sobre ela.
+
+    Um registro por carga de pagina afogaria a lista das ultimas 200.
+    """
+    await _seed(jobs, pages)
+
+    await web.get("/jobs/j1/report")
+
+    assert activity.entries == []
+
+
+async def test_agendamento_recusado_nao_entra_no_log(
+    web: AsyncClient,
+    schedules: InMemoryScheduleRepository,
+    activity: InMemoryActivityLog,
+) -> None:
+    """O `POST` barrado pela chave unica nao criou nada que valha registrar."""
+    await web.post("/schedules", data={"url": "https://exemplo.com", "frequency": "weekly"})
+    await web.post("/schedules", data={"url": "https://exemplo.com", "frequency": "weekly"})
+
+    assert activity.actions() == [ActivityAction.SCHEDULE_CREATED]
+
+
+async def test_excluir_job_registra_a_url_antes_de_apagar(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    activity: InMemoryActivityLog,
+) -> None:
+    """Depois da exclusao nao ha de onde tirar a URL, e o log precisa dela."""
+    await _seed(jobs, pages)
+
+    await web.post("/jobs/j1/delete")
+
+    (registro,) = activity.entries
+    assert registro.action is ActivityAction.JOB_DELETED
+    assert registro.details["url"] == SITE
+
+
+async def test_nota_vazia_do_detalhe_reexibe_o_detalhe(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-010.1: a tela reexibida e aquela de onde o formulario veio.
+
+    Quem escreveu no detalhe nao pode receber de volta a tela de anotacoes, com
+    o plano de acao sumido e o erro no lugar dele.
+    """
+    await _seed(jobs, pages)
+
+    response = await web.post("/jobs/j1/pages/p1/notes", data={"body": "", "back": "detail"})
+
+    assert response.status_code == 400
+    assert "não pode ficar vazia" in response.text
+    assert 'id="action-plan"' in response.text
+
+
+async def test_nota_vazia_da_tela_de_notas_reexibe_a_tela_de_notas(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    await _seed(jobs, pages)
+
+    response = await web.post("/jobs/j1/pages/p1/notes", data={"body": "", "back": "notes"})
+
+    assert response.status_code == 400
+    assert 'id="action-plan"' not in response.text
+
+
+async def test_status_reenviado_igual_nao_vira_linha_de_log(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    activity: InMemoryActivityLog,
+) -> None:
+    """CA-010.4 registra **alteracao** de status: reenviar o mesmo valor nao alterou nada.
+
+    Duplo clique ou F5 na tela nao pode empurrar para fora das ultimas 200 as
+    acoes que de fato mudaram alguma coisa.
+    """
+    await _seed(jobs, pages)
+    dados = {"criterion": "cite_sources", "status": "em andamento"}
+
+    await web.post("/jobs/j1/pages/p1/rec-status", data=dados)
+    await web.post("/jobs/j1/pages/p1/rec-status", data=dados)
+
+    assert activity.actions() == [ActivityAction.REC_STATUS_CHANGED]
+
+
+async def test_log_de_status_guarda_o_valor_anterior(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    activity: InMemoryActivityLog,
+) -> None:
+    """Sem o anterior, "status alterado" nao diz o que mudou."""
+    await _seed(jobs, pages)
+
+    await web.post(
+        "/jobs/j1/pages/p1/rec-status",
+        data={"criterion": "cite_sources", "status": "em andamento"},
+    )
+    await web.post(
+        "/jobs/j1/pages/p1/rec-status",
+        data={"criterion": "cite_sources", "status": "concluída"},
+    )
+
+    primeiro, segundo = activity.entries
+    assert primeiro.details["previous"] == "pendente"
+    assert segundo.details["previous"] == "em andamento"
+    assert segundo.details["status"] == "concluída"
+
+
+async def test_relatorio_le_os_criterios_em_uma_consulta_por_job(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """CA-010.3: um documento do job inteiro nao faz uma consulta por pagina.
+
+    Um site de 200 paginas custava 200 idas ao banco em sequencia para montar
+    um relatorio so.
+    """
+    await _seed(jobs, pages)
+    chamadas: list[str] = []
+    original = pages.results_for_page
+
+    async def espiao(page_id: str) -> dict[CriterionName, CriterionResult]:
+        chamadas.append(page_id)
+        return await original(page_id)
+
+    pages.results_for_page = espiao  # type: ignore[method-assign]
+
+    corpo = (await web.get("/jobs/j1/report")).text
+
+    assert chamadas == []
+    assert "3 fontes externas" in corpo
+
+
+async def test_nota_longa_demais_e_recusada_sem_truncar(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    notes: InMemoryPageNoteRepository,
+) -> None:
+    """Cortar no limite devolveria a tela dizendo que deu certo, com metade do texto fora."""
+    from geo_analyzer.interface.web.routes import NOTE_MAX_CHARS
+
+    await _seed(jobs, pages)
+
+    response = await web.post(
+        "/jobs/j1/pages/p1/notes", data={"body": "a" * (NOTE_MAX_CHARS + 1), "back": "notes"}
+    )
+
+    assert response.status_code == 400
+    assert str(NOTE_MAX_CHARS) in response.text
+    assert notes.by_page.get("p1", []) == []
+
+
+async def test_nota_no_limite_exato_e_aceita(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    notes: InMemoryPageNoteRepository,
+) -> None:
+    from geo_analyzer.interface.web.routes import NOTE_MAX_CHARS
+
+    await _seed(jobs, pages)
+
+    response = await web.post(
+        "/jobs/j1/pages/p1/notes", data={"body": "a" * NOTE_MAX_CHARS, "back": "notes"}
+    )
+
+    assert response.status_code == 303
+    (nota,) = notes.by_page["p1"]
+    assert len(nota.body) == NOTE_MAX_CHARS
+
+
+async def test_anotacao_com_html_sai_escapada_no_app_e_no_arquivo(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """O arquivo autocontido vai por e-mail para um cliente: nada do que foi digitado vira marcação.
+
+    O relatório é aberto fora do app, em qualquer navegador, e a anotação é o
+    único campo de texto livre que entra nele.
+    """
+    await _seed(jobs, pages)
+    await web.post(
+        "/jobs/j1/pages/p1/notes",
+        data={"body": "<script>alert('x')</script> & <b>negrito</b>"},
+    )
+
+    detalhe = (await web.get("/jobs/j1/pages/p1")).text
+    arquivo = (await web.get("/jobs/j1/report?download=1")).text
+
+    for corpo in (detalhe, arquivo):
+        assert "<script>alert" not in corpo
+        assert "&lt;script&gt;alert" in corpo
+        assert "<b>negrito</b>" not in corpo
+
+
+async def test_titulo_de_pagina_com_html_sai_escapado_no_arquivo(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """O título vem do site analisado, que o app não controla."""
+    await jobs.add(Job(id="j9", url=SITE, status=JobStatus.COMPLETED))
+    await pages.add(
+        Page(
+            id="p9",
+            job_id="j9",
+            url=f"{SITE}x",
+            title="<script>alert('t')</script>",
+            word_count=10,
+            geo_score=50.0,
+            badge=Badge.YELLOW,
+        ),
+        [],
+    )
+
+    arquivo = (await web.get("/jobs/j9/report?download=1")).text
+
+    assert "<script>alert" not in arquivo
+    assert "&lt;script&gt;alert" in arquivo
+
+
+async def test_status_tambem_existe_na_recomendacao_de_remocao(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    rec_status: InMemoryRecommendationStatusRepository,
+) -> None:
+    """O anti-padrão entra no plano como "Remover" e também é trabalho a acompanhar.
+
+    Ele é o único critério fora dos oito pontuáveis que vira recomendação, e
+    passa pelo mesmo `select` de status — se faltasse rótulo ou classe de cor
+    para ele, a tela quebraria em vez de ficar sem o campo.
+    """
+    await jobs.add(Job(id="j8", url=SITE, status=JobStatus.COMPLETED))
+    await pages.add(
+        Page(
+            id="p8",
+            job_id="j8",
+            url=f"{SITE}stuffing",
+            title="Página com stuffing",
+            word_count=300,
+            geo_score=40.0,
+            badge=Badge.RED,
+        ),
+        [
+            # score baixo = severidade alta: a leitura do anti-padrão é
+            # invertida, e só acima de SEVERITY_FAIL_THRESHOLD ele vira
+            # recomendação de remoção.
+            CriterionResult(
+                name=CriterionName.KEYWORD_STUFFING,
+                score=20.0,
+                passed=False,
+                details="repetição excessiva de 'oferta'",
+            )
+        ],
+    )
+
+    detalhe = (await web.get("/jobs/j8/pages/p8")).text
+    response = await web.post(
+        "/jobs/j8/pages/p8/rec-status",
+        data={"criterion": "keyword_stuffing", "status": "concluída"},
+    )
+
+    assert 'id="status-keyword_stuffing"' in detalhe
+    assert response.status_code == 303
+    assert rec_status.by_page["p8"][CriterionName.KEYWORD_STUFFING].status.value == "concluída"
+
+
+async def test_relatorio_de_job_em_andamento_mostra_o_que_ja_existe(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+) -> None:
+    """O relatório não é privilégio de job concluído, como o PDF da CA-004.2.
+
+    Ele diz o status do job no cabeçalho, então o leitor sabe que o retrato é
+    parcial — recusar seria esconder o que já foi analisado.
+    """
+    await _seed(jobs, pages, status=JobStatus.ANALYZING)
+
+    response = await web.get("/jobs/j1/report")
+
+    assert response.status_code == 200
+    assert "analyzing" in response.text

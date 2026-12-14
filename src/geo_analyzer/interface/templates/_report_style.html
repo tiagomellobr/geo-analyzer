@@ -1,0 +1,30 @@
+{# CA-010.3: o CSS do relatorio, embutido. Incluido pelas DUAS saidas — a tela e
+   o arquivo autocontido — para que o documento que o usuario envia ao cliente
+   seja o mesmo que ele viu no app. Nenhuma referencia a CDN e nenhum JS: o
+   arquivo baixado tem de abrir sem rede. #}
+<style>
+  .geo-report { color: #0f172a; font-family: ui-sans-serif, system-ui, "Segoe UI", Arial, sans-serif; line-height: 1.5; }
+  .geo-report h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+  .geo-report h2 { font-size: 1rem; text-transform: uppercase; letter-spacing: .05em; color: #64748b; margin: 2rem 0 .5rem; }
+  .geo-report h3 { font-size: 1rem; margin: 0 0 .25rem; }
+  .geo-report .geo-muted { color: #64748b; font-size: .8rem; }
+  .geo-report table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+  .geo-report th { text-align: left; border-bottom: 2px solid #cbd5e1; padding: .35rem .5rem; color: #475569; font-size: .75rem; text-transform: uppercase; }
+  .geo-report td { border-bottom: 1px solid #e2e8f0; padding: .35rem .5rem; vertical-align: top; }
+  .geo-report .geo-summary { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; padding: 0; list-style: none; }
+  .geo-report .geo-summary li { background: #f1f5f9; border-radius: .375rem; padding: .5rem .75rem; min-width: 7rem; }
+  .geo-report .geo-summary strong { display: block; font-size: 1.125rem; }
+  .geo-report .geo-badge { border-radius: 999px; padding: .1rem .5rem; font-size: .75rem; border: 1px solid; }
+  .geo-report .geo-badge-green { background: #d1fae5; color: #065f46; border-color: #6ee7b7; }
+  .geo-report .geo-badge-yellow { background: #fef3c7; color: #92400e; border-color: #fcd34d; }
+  .geo-report .geo-badge-red { background: #ffe4e6; color: #9f1239; border-color: #fda4af; }
+  .geo-report .geo-status { border-radius: 999px; padding: .1rem .5rem; font-size: .7rem; border: 1px solid; white-space: nowrap; }
+  .geo-report .geo-status-pendente { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
+  .geo-report .geo-status-andamento { background: #fef3c7; color: #92400e; border-color: #fcd34d; }
+  .geo-report .geo-status-concluida { background: #d1fae5; color: #065f46; border-color: #6ee7b7; }
+  .geo-report .geo-page { border: 1px solid #e2e8f0; border-radius: .5rem; padding: 1rem; margin-top: 1rem; }
+  .geo-report .geo-rec { border-top: 1px solid #e2e8f0; padding: .5rem 0; }
+  .geo-report .geo-rec-head { display: flex; flex-wrap: wrap; gap: .5rem; align-items: baseline; justify-content: space-between; }
+  .geo-report .geo-note { background: #f8fafc; border-left: 3px solid #cbd5e1; padding: .4rem .6rem; margin: .4rem 0; white-space: pre-line; font-size: .85rem; }
+  .geo-report .geo-footer { margin-top: 2rem; border-top: 1px solid #e2e8f0; padding-top: .75rem; font-size: .75rem; color: #64748b; }
+</style>

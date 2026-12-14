@@ -14,9 +14,15 @@ from sse_starlette.sse import EventSourceResponse
 
 from geo_analyzer.application.queries.export import build_csv, build_json
 from geo_analyzer.application.queries.report import build_report
+from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity
 from geo_analyzer.domain.entities.job import Job
 from geo_analyzer.infrastructure.pdf import report as pdf_report
-from geo_analyzer.interface.deps import JobRepositoryDep, PageRepositoryDep, PdfCacheDep
+from geo_analyzer.interface.deps import (
+    ActivityLogDep,
+    JobRepositoryDep,
+    PageRepositoryDep,
+    PdfCacheDep,
+)
 
 router = APIRouter(include_in_schema=False)
 
@@ -82,6 +88,7 @@ async def export_job(
     job_id: str,
     jobs: JobRepositoryDep,
     pages: PageRepositoryDep,
+    activity: ActivityLogDep,
     pdf_cache: PdfCacheDep,
     format: Annotated[str, Query(pattern="^(csv|json|pdf)$")] = "csv",
     detail: Annotated[bool, Query()] = False,
@@ -89,16 +96,28 @@ async def export_job(
     """CA-001.9 e CA-004.2: CSV, JSON ou PDF, sempre como download.
 
     `detail` so vale para o PDF: acrescenta uma secao por pagina.
+
+    Cada download gera **uma** linha no log de atividades (CA-010.4), com o
+    formato pedido: o registro vem antes da geracao porque e o pedido do
+    usuario que a CA manda registrar, e um PDF que falhou ao ser desenhado
+    ainda foi uma exportacao tentada daquele job.
     """
     job = await jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="job nao encontrado")
 
+    await activity.record(
+        ActivityAction.EXPORTED,
+        ActivityEntity.JOB,
+        job_id,
+        details={"format": format, "detail": detail, "url": job.url},
+    )
+
     if format == "pdf":
         return await _export_pdf(job, pages, jobs, pdf_cache, detail=detail)
 
     found = list(await pages.list_for_job(job_id))
-    results = {page.id: await pages.results_for_page(page.id) for page in found}
+    results = await pages.results_for_job(job_id)
     skipped = await jobs.list_skipped(job_id)
 
     if format == "json":
@@ -137,7 +156,7 @@ async def _export_pdf(
 
     if body is None:
         found = list(await pages.list_for_job(job.id))
-        results = {page.id: await pages.results_for_page(page.id) for page in found}
+        results = await pages.results_for_job(job.id)
         report = build_report(
             job,
             found,

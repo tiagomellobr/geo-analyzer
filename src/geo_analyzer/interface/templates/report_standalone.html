@@ -1,0 +1,21 @@
+<!doctype html>
+{# CA-010.3: HTML autocontido para arquivar ou enviar por e-mail. Sem <script>,
+   sem link para CDN e sem imagem externa — ele tem de abrir identico em uma
+   maquina sem rede, anos depois, quando este servidor nao existir mais. #}
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relatório GEO — {{ view.job.url }}</title>
+  {% include "_report_style.html" %}
+  <style>
+    body { margin: 0; padding: 2rem 1.5rem; background: #ffffff; }
+    main { max-width: 56rem; margin: 0 auto; }
+  </style>
+</head>
+<body>
+  <main>
+    {% include "_report_body.html" %}
+  </main>
+</body>
+</html>

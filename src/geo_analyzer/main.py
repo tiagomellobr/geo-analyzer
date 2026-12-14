@@ -59,6 +59,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.schedule_repository = runtime.schedules
         app.state.rewrite_repository = runtime.rewrites
         app.state.benchmark_repository = runtime.benchmarks
+        app.state.note_repository = runtime.notes
+        app.state.rec_status_repository = runtime.rec_status
+        app.state.activity_log = runtime.activity
         app.state.worker_heartbeats = runtime.heartbeats
         app.state.analysis_runner = runtime.runner
         app.state.host_resolver = SystemHostResolver()
@@ -74,6 +77,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     schedules=runtime.schedules,
                     jobs=runtime.jobs,
                     weight_profile=settings.WEIGHT_PROFILE,
+                    activity=runtime.activity,
                 ),
             )
             app.state.worker = worker
@@ -111,6 +115,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.schedule_repository = None
     app.state.rewrite_repository = None
     app.state.benchmark_repository = None
+    app.state.note_repository = None
+    app.state.rec_status_repository = None
+    app.state.activity_log = None
     app.state.llm_gateway = None
 
     @app.get("/healthz", include_in_schema=False)

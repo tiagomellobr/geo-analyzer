@@ -17,6 +17,7 @@
       <a id="history-link" class="rounded-md border border-slate-300 px-3 py-2" href="/history?url={{ view.job.url | urlencode }}">📈 Histórico</a>
       {# CA-009.3: pré-popula a URL de referência na criação do benchmark. #}
       <a id="benchmark-link" class="rounded-md border border-slate-300 px-3 py-2" href="/benchmarks/new?url={{ view.job.url | urlencode }}">🏆 Benchmark</a>
+      <a id="report-link" class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/report" title="Relatório completo em uma página, com status e anotações">📄 Relatório</a>
       <a class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=csv">Exportar CSV</a>
       <a class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=json">Exportar JSON</a>
       <a id="export-pdf" class="rounded-md border border-slate-300 px-3 py-2" href="/jobs/{{ view.job.id }}/export?format=pdf">Exportar PDF</a>
@@ -61,6 +62,25 @@
       <dd class="text-lg font-semibold">{{ view.error_count }}</dd>
     </div>
   </dl>
+
+  {% if view.marked_recommendations %}
+  {# CA-010.2: contagem agregada das recomendacoes marcadas neste job. #}
+  <div id="rec-status-counts" class="mt-6">
+    <h2 class="text-xs font-semibold uppercase tracking-wide text-slate-500">Recomendações marcadas</h2>
+    <dl class="mt-2 grid grid-cols-3 gap-4">
+      {% for status in status_order %}
+      <div class="rounded-md px-3 py-2 ring-1 {{ REC_STATUS_BADGE_CLASSES[status.value] }}">
+        <dt class="text-xs">{{ status.value }}</dt>
+        <dd data-status="{{ status.value }}" class="text-lg font-semibold">{{ view.rec_status_counts.get(status, 0) }}</dd>
+      </div>
+      {% endfor %}
+    </dl>
+    <p class="mt-1 text-xs text-slate-500">
+      Só o que tem marca: recomendação em que ninguém mexeu está pendente e aparece assim no
+      detalhe de cada página e no <a class="underline" href="/jobs/{{ view.job.id }}/report">relatório</a>.
+    </p>
+  </div>
+  {% endif %}
 
   <div class="mt-4">{% include "_proxy_notice.html" %}</div>
 </section>

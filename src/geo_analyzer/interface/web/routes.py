@@ -29,6 +29,11 @@ from geo_analyzer.application.queries.benchmark import GapAnalysis, host_label
 from geo_analyzer.application.queries.dashboard import build_dashboard
 from geo_analyzer.application.queries.history import build_history
 from geo_analyzer.application.queries.select_pages import build_select_pages
+from geo_analyzer.application.queries.static_report import (
+    STATUS_ORDER,
+    build_static_report,
+    status_of,
+)
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
 from geo_analyzer.application.use_cases.benchmarks import (
     AddCompetitorUseCase,
@@ -49,6 +54,8 @@ from geo_analyzer.domain.criteria.catalog import (
     scored_names,
 )
 from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, available_profiles
+from geo_analyzer.domain.entities.activity import ACTION_LABELS, ActivityAction, ActivityEntity
+from geo_analyzer.domain.entities.annotation import PageNote, parse_status
 from geo_analyzer.domain.entities.benchmark import Benchmark
 from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.entities.job import Job, JobStatus
@@ -68,13 +75,16 @@ from geo_analyzer.infrastructure.pdf import benchmark as pdf_benchmark
 from geo_analyzer.infrastructure.svg.sparkline import render_sparkline
 from geo_analyzer.interface.deadline import within
 from geo_analyzer.interface.deps import (
+    ActivityLogDep,
     BenchmarkRepositoryDep,
     HostResolverDep,
     JobRepositoryDep,
     LlmGatewayDep,
+    NoteRepositoryDep,
     PageRepositoryDep,
     PdfCacheDep,
     QueueNotifierDep,
+    RecStatusRepositoryDep,
     RewriteRepositoryDep,
     ScheduleRepositoryDep,
     SettingsDep,
@@ -164,6 +174,22 @@ ANALYZED_SITES_LIMIT = 50
 """Sites ja analisados oferecidos nas telas de benchmark (CA-009.1). Alem disso a
 lista deixa de ser escolhivel e vira rolagem."""
 
+ACTIVITY_LIMIT = 200
+"""Acoes listadas em `GET /activity` (CA-010.4). O log nao e paginado: ele
+existe para lembrar o que foi feito nos ultimos dias, nao para auditoria."""
+
+NOTE_MAX_CHARS = 4000
+"""Tamanho maximo de uma anotacao (CA-010.1). O campo e texto livre, mas um
+`POST` de megabytes nao e anotacao — e um jeito de encher o banco pela borda
+que nao tem autenticacao (premissa global 2)."""
+
+EMPTY_NOTE_ERROR = "A anotação não pode ficar vazia."
+LONG_NOTE_ERROR = (
+    f"A anotação passou de {NOTE_MAX_CHARS} caracteres. Encurte o texto ou divida em duas notas."
+)
+"""Recusar e melhor que truncar: cortar no limite devolveria a tela dizendo que
+deu certo, com metade do que a pessoa escreveu jogada fora em silencio."""
+
 BENCHMARK_POLL_SECS = 5
 """Intervalo com que a tela do benchmark se atualiza enquanto ha job em andamento
 (CA-009.2). Mais curto que isso so consulta o banco mais vezes: o passo de um
@@ -196,6 +222,7 @@ async def about_score(request: Request) -> HTMLResponse:
 async def analyze(
     request: Request,
     jobs: JobRepositoryDep,
+    activity: ActivityLogDep,
     queue: QueueNotifierDep,
     settings: SettingsDep,
     resolver: HostResolverDep,
@@ -241,6 +268,10 @@ async def analyze(
             created_at=datetime.now(UTC),
         )
     )
+    # CA-010.4: uma linha por analise criada. Registrado depois do `add`, nao
+    # antes: um job que nao chegou a ser gravado nao aconteceu, e o log existe
+    # para contar o que aconteceu.
+    await _log_job_created(activity, job, origin="manual")
     if queue is not None:
         queue.notify()
     return RedirectResponse(f"/jobs/{job.id}/progress", status_code=303)
@@ -338,6 +369,7 @@ async def dashboard(
     job_id: str,
     jobs: JobRepositoryDep,
     pages: PageRepositoryDep,
+    rec_status: RecStatusRepositoryDep,
     filter: Annotated[str, Query()] = "all",
     sort: Annotated[str, Query()] = "score_desc",
     page: Annotated[int, Query(ge=1)] = 1,
@@ -360,11 +392,17 @@ async def dashboard(
         page=page,
         skipped=await jobs.list_skipped(job_id),
         previous_job_id=previous.id if previous else None,
+        rec_status_counts=await rec_status.counts_for_job(job_id),
     )
     return templates.TemplateResponse(
         request,
         "dashboard.html",
-        {"view": view, "filters": BADGE_FILTER_LABELS, "sorts": SORT_LABELS},
+        {
+            "view": view,
+            "filters": BADGE_FILTER_LABELS,
+            "sorts": SORT_LABELS,
+            "status_order": STATUS_ORDER,
+        },
     )
 
 
@@ -376,6 +414,8 @@ async def page_detail(
     jobs: JobRepositoryDep,
     pages: PageRepositoryDep,
     rewrites: RewriteRepositoryDep,
+    notes: NoteRepositoryDep,
+    rec_status: RecStatusRepositoryDep,
     llm: LlmGatewayDep,
 ) -> HTMLResponse:
     """CA-001.8: score por criterio, recomendacao e evidencias.
@@ -386,7 +426,14 @@ async def page_detail(
     """
     job, found = await _require_page(jobs, pages, job_id, page_id)
     return await _render_page_detail(
-        request, job=job, page=found, pages=pages, rewrites=rewrites, llm=llm
+        request,
+        job=job,
+        page=found,
+        pages=pages,
+        rewrites=rewrites,
+        notes=notes,
+        rec_status=rec_status,
+        llm=llm,
     )
 
 
@@ -416,6 +463,8 @@ async def rewrite_page(
     jobs: JobRepositoryDep,
     pages: PageRepositoryDep,
     rewrites: RewriteRepositoryDep,
+    notes: NoteRepositoryDep,
+    rec_status: RecStatusRepositoryDep,
     llm: LlmGatewayDep,
     settings: SettingsDep,
     resolver: HostResolverDep,
@@ -455,6 +504,8 @@ async def rewrite_page(
             page=found,
             pages=pages,
             rewrites=rewrites,
+            notes=notes,
+            rec_status=rec_status,
             llm=llm,
             outcome=RewriteOutcome(warning=BLOCKED_URL_WARNING.format(reason=exc)),
         )
@@ -472,7 +523,15 @@ async def rewrite_page(
         await fetcher.aclose()
 
     return await _render_page_detail(
-        request, job=job, page=found, pages=pages, rewrites=rewrites, llm=llm, outcome=outcome
+        request,
+        job=job,
+        page=found,
+        pages=pages,
+        rewrites=rewrites,
+        notes=notes,
+        rec_status=rec_status,
+        llm=llm,
+        outcome=outcome,
     )
 
 
@@ -553,6 +612,7 @@ async def schedules_page(
 async def create_schedule(
     request: Request,
     schedules: ScheduleRepositoryDep,
+    activity: ActivityLogDep,
     settings: SettingsDep,
     resolver: HostResolverDep,
     url: Annotated[str, Form()],
@@ -573,20 +633,39 @@ async def create_schedule(
         )
 
     try:
-        await CreateScheduleUseCase(schedules=schedules).execute(normalized, chosen)
+        schedule = await CreateScheduleUseCase(schedules=schedules).execute(normalized, chosen)
     except ScheduleAlreadyExists as exc:
         return await _schedules_with_error(
             request, schedules, settings, str(exc), url=url, frequency=chosen.value
         )
 
+    # CA-010.4: so o agendamento que de fato nasceu entra no log — o `POST`
+    # recusado pela chave unica nao criou nada.
+    await activity.record(
+        ActivityAction.SCHEDULE_CREATED,
+        ActivityEntity.SCHEDULE,
+        schedule.id,
+        details={"url": schedule.site_url, "frequency": schedule.frequency.value},
+    )
     return RedirectResponse("/schedules", status_code=303)
 
 
 @router.post("/schedules/{schedule_id}/delete")
-async def delete_schedule(schedule_id: str, schedules: ScheduleRepositoryDep) -> RedirectResponse:
+async def delete_schedule(
+    schedule_id: str,
+    schedules: ScheduleRepositoryDep,
+    activity: ActivityLogDep,
+) -> RedirectResponse:
     """CA-007.4. Excluir o agendamento nao toca nos jobs que ele criou."""
+    found = await schedules.get(schedule_id)
     if not await schedules.delete(schedule_id):
         raise HTTPException(status_code=404, detail="agendamento nao encontrado")
+    await activity.record(
+        ActivityAction.SCHEDULE_DELETED,
+        ActivityEntity.SCHEDULE,
+        schedule_id,
+        details={"url": found.site_url if found else ""},
+    )
     return RedirectResponse("/schedules", status_code=303)
 
 
@@ -637,6 +716,7 @@ async def create_benchmark(
     request: Request,
     benchmarks: BenchmarkRepositoryDep,
     jobs: JobRepositoryDep,
+    activity: ActivityLogDep,
     queue: QueueNotifierDep,
     settings: SettingsDep,
     resolver: HostResolverDep,
@@ -672,8 +752,10 @@ async def create_benchmark(
         benchmarks=benchmarks, jobs=jobs, weight_profile=settings.WEIGHT_PROFILE
     )
     benchmark, job = await use_case.execute(name.strip(), normalized, reanalyze=reanalyze)
-    if job is not None and queue is not None:
-        queue.notify()
+    if job is not None:
+        await _log_job_created(activity, job, origin="benchmark")
+        if queue is not None:
+            queue.notify()
     return RedirectResponse(f"/benchmarks/{benchmark.id}", status_code=303)
 
 
@@ -700,6 +782,7 @@ async def add_competitor(
     benchmarks: BenchmarkRepositoryDep,
     jobs: JobRepositoryDep,
     pages: PageRepositoryDep,
+    activity: ActivityLogDep,
     queue: QueueNotifierDep,
     settings: SettingsDep,
     resolver: HostResolverDep,
@@ -731,9 +814,11 @@ async def add_competitor(
         )
 
     # So acorda o worker quando ha o que processar: com a analise reaproveitada
-    # nenhum job entrou na fila.
-    if job is not None and queue is not None:
-        queue.notify()
+    # nenhum job entrou na fila — e tambem nao ha job novo a registrar.
+    if job is not None:
+        await _log_job_created(activity, job, origin="benchmark")
+        if queue is not None:
+            queue.notify()
     return RedirectResponse(f"/benchmarks/{benchmark_id}", status_code=303)
 
 
@@ -769,6 +854,7 @@ async def export_benchmark(
     benchmarks: BenchmarkRepositoryDep,
     jobs: JobRepositoryDep,
     pages: PageRepositoryDep,
+    activity: ActivityLogDep,
 ) -> Response:
     """CA-009.4: PDF com capa, tabela comparativa e analise de gaps.
 
@@ -781,6 +867,13 @@ async def export_benchmark(
     benchmark, analysis = await _report(benchmarks, jobs, pages, benchmark_id)
     body = await asyncio.to_thread(
         pdf_benchmark.render_benchmark_report, benchmark, analysis, datetime.now(UTC)
+    )
+    # CA-010.4: exportacao entra no log, aqui como no export de job.
+    await activity.record(
+        ActivityAction.EXPORTED,
+        ActivityEntity.BENCHMARK,
+        benchmark_id,
+        details={"format": "pdf", "name": benchmark.name},
     )
     return Response(
         content=body,
@@ -795,20 +888,305 @@ async def export_benchmark(
 
 @router.post("/jobs/{job_id}/delete")
 async def delete_job(
-    job_id: str, jobs: JobRepositoryDep, pdf_cache: PdfCacheDep
+    job_id: str,
+    jobs: JobRepositoryDep,
+    activity: ActivityLogDep,
+    pdf_cache: PdfCacheDep,
 ) -> RedirectResponse:
     """CA-001.10: exclusao em cascata; paginas e criterios caem com o job.
 
     Os PDFs do job em cache (CA-004.2) saem junto: dado de job excluido nao
     fica no disco esperando a poda.
     """
+    # A URL e lida **antes** da exclusao: depois nao existe mais de onde
+    # tira-la, e "análise excluída" sem dizer de qual site nao ajuda ninguem.
+    # A linha do log sobrevive ao job de proposito (`activity_log` nao tem FK).
+    found = await jobs.get(job_id)
     if not await jobs.delete(job_id):
         raise HTTPException(status_code=404, detail="job nao encontrado")
+    await activity.record(
+        ActivityAction.JOB_DELETED,
+        ActivityEntity.JOB,
+        job_id,
+        details={"url": found.url if found else ""},
+    )
     await asyncio.to_thread(pdf_cache.invalidate, job_id)
     return RedirectResponse("/", status_code=303)
 
 
+# ------------------------------------------------------- SPEC-010: Fase 10
+
+
+@router.get("/jobs/{job_id}/pages/{page_id}/notes")
+async def page_notes(
+    request: Request,
+    job_id: str,
+    page_id: str,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    notes: NoteRepositoryDep,
+) -> HTMLResponse:
+    """CA-010.1: as anotacoes da pagina em ordem cronologica, com o formulario.
+
+    Tela propria alem do bloco no detalhe da pagina: anotar e reler o historico
+    de uma pagina e um trabalho em si, e no detalhe o bloco divide espaco com o
+    plano de acao inteiro.
+    """
+    job, found = await _require_page(jobs, pages, job_id, page_id)
+    return templates.TemplateResponse(
+        request,
+        "page_notes.html",
+        {
+            "job": job,
+            "page": found,
+            "notes": await notes.list_for_page(page_id),
+            "back": "notes",
+        },
+    )
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/notes", response_model=None)
+async def add_page_note(
+    request: Request,
+    job_id: str,
+    page_id: str,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    notes: NoteRepositoryDep,
+    rewrites: RewriteRepositoryDep,
+    rec_status: RecStatusRepositoryDep,
+    llm: LlmGatewayDep,
+    body: Annotated[str, Form()] = "",
+    back: Annotated[str, Form()] = "detail",
+) -> HTMLResponse | RedirectResponse:
+    """CA-010.1: grava a anotacao e volta para a tela de onde ela veio.
+
+    Nota vazia (ou so espaco) e 400 com a tela reexibida, nao um registro em
+    branco: uma linha vazia na lista cronologica nao informa nada e ainda
+    empurra as outras para baixo.
+
+    **A tela reexibida e aquela de onde o formulario veio**, pelo mesmo mapa
+    fechado do redirecionamento: quem escreveu a nota no detalhe da pagina nao
+    pode receber de volta uma tela diferente da que enviou, com o plano de acao
+    sumido e o erro no lugar dele.
+
+    Nota acima de `NOTE_MAX_CHARS` tambem e 400, e nao um corte silencioso no
+    limite: truncar devolveria a tela dizendo que deu certo, com metade do
+    texto jogada fora sem avisar ninguem.
+    """
+    job, found = await _require_page(jobs, pages, job_id, page_id)
+    texto = body.strip()
+    erro = _note_problem(texto)
+    if erro is not None:
+        if back == "notes":
+            return templates.TemplateResponse(
+                request,
+                "page_notes.html",
+                {
+                    "job": job,
+                    "page": found,
+                    "notes": await notes.list_for_page(page_id),
+                    "back": back,
+                    "error": erro,
+                },
+                status_code=400,
+            )
+        return await _render_page_detail(
+            request,
+            job=job,
+            page=found,
+            pages=pages,
+            rewrites=rewrites,
+            notes=notes,
+            rec_status=rec_status,
+            llm=llm,
+            note_error=erro,
+            status_code=400,
+        )
+
+    await notes.add(PageNote(id=str(uuid.uuid4()), page_id=page_id, body=texto))
+    return _back_to_page(job_id, page_id, back)
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/notes/{note_id}/delete", response_model=None)
+async def delete_page_note(
+    job_id: str,
+    page_id: str,
+    note_id: str,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    notes: NoteRepositoryDep,
+    back: Annotated[str, Form()] = "detail",
+) -> RedirectResponse:
+    """CA-010.1: remove a anotacao **daquela** pagina."""
+    await _require_page(jobs, pages, job_id, page_id)
+    if not await notes.delete(page_id, note_id):
+        raise HTTPException(status_code=404, detail="anotacao nao encontrada")
+    return _back_to_page(job_id, page_id, back)
+
+
+@router.post("/jobs/{job_id}/pages/{page_id}/rec-status", response_model=None)
+async def set_rec_status(
+    job_id: str,
+    page_id: str,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    rec_status: RecStatusRepositoryDep,
+    activity: ActivityLogDep,
+    criterion: Annotated[str, Form()],
+    status: Annotated[str, Form()],
+    back: Annotated[str, Form()] = "detail",
+) -> RedirectResponse:
+    """CA-010.2: grava o status operacional de `(page_id, criterion)`.
+
+    Criterio ou status desconhecido e 400, nao um default silencioso: os dois
+    campos vem de `select` fechados, entao so chegam errados por formulario
+    montado a mao — e cair no default apagaria uma marca de "concluída" sem
+    dizer nada a quem a tinha posto.
+    """
+    _, found = await _require_page(jobs, pages, job_id, page_id)
+    try:
+        chosen = CriterionName(criterion.strip())
+        novo = parse_status(status)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="critério ou status desconhecido") from None
+
+    # O status atual e lido antes da gravacao porque a CA-010.4 registra
+    # **alteracao** de status: um `POST` que reenvia o valor que ja estava la
+    # (duplo clique, F5 na tela) nao mudou nada, e uma linha de log para ele
+    # empurraria para fora da lista das ultimas 200 as acoes que mudaram algo.
+    anterior = status_of(await rec_status.for_page(page_id), chosen)
+    await rec_status.set_status(page_id, chosen, novo)
+    if novo is not anterior:
+        # O criterio e o valor novo vao nos detalhes: sem eles a lista diria so
+        # "status alterado" e nao serviria para lembrar o que foi feito.
+        await activity.record(
+            ActivityAction.REC_STATUS_CHANGED,
+            ActivityEntity.PAGE,
+            page_id,
+            details={
+                "job_id": job_id,
+                "criterion": chosen.value,
+                "status": novo.value,
+                "previous": anterior.value,
+                "url": found.url,
+            },
+        )
+    return _back_to_page(job_id, page_id, back, anchor="#action-plan")
+
+
+@router.get("/jobs/{job_id}/report", response_model=None)
+async def static_report(
+    request: Request,
+    job_id: str,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    notes: NoteRepositoryDep,
+    rec_status: RecStatusRepositoryDep,
+    activity: ActivityLogDep,
+    download: Annotated[bool, Query()] = False,
+) -> HTMLResponse | Response:
+    """CA-010.3: o relatorio completo em uma pagina, ou como arquivo.
+
+    `?download=1` devolve **HTML autocontido** — CSS embutido, sem CDN e sem
+    JS —, para arquivar ou mandar por e-mail. Nao existe link publico nem token
+    de compartilhamento: o compartilhamento e por arquivo, nao por URL deste
+    servidor, que nao tem autenticacao nenhuma (premissa global 2).
+    """
+    job = await _require_job(jobs, job_id)
+    found = list(await pages.list_for_job(job_id))
+    view = build_static_report(
+        job,
+        found,
+        await pages.results_for_job(job_id),
+        generated_at=datetime.now(UTC),
+        notes=await notes.list_for_job(job_id),
+        statuses=await rec_status.for_job(job_id),
+        skipped=await jobs.list_skipped(job_id),
+    )
+    context = {"view": view, "status_order": STATUS_ORDER}
+
+    if not download:
+        return templates.TemplateResponse(request, "report.html", context)
+
+    # CA-010.4: baixar o arquivo e uma exportacao, e entra no log como as
+    # outras. Abrir o relatorio na tela nao entra: ler a propria analise no app
+    # nao e uma acao sobre ela, e um registro por carga de pagina afogaria a
+    # lista das ultimas 200.
+    await activity.record(
+        ActivityAction.EXPORTED,
+        ActivityEntity.JOB,
+        job_id,
+        details={"format": "html", "url": job.url},
+    )
+    body = templates.get_template("report_standalone.html").render({**context, "request": request})
+    return Response(
+        content=body,
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="geo-analyzer-relatorio-{job_id}.html"'
+        },
+    )
+
+
+@router.get("/activity")
+async def activity_page(request: Request, activity: ActivityLogDep) -> HTMLResponse:
+    """CA-010.4: as ultimas 200 acoes, com data e hora.
+
+    Sem coluna de autor: ha um unico operador (premissa global 2), e uma coluna
+    sempre igual so mentiria sobre o que o sistema sabe.
+    """
+    return templates.TemplateResponse(
+        request,
+        "activity.html",
+        {
+            "entries": await activity.list_recent(limit=ACTIVITY_LIMIT),
+            "limit": ACTIVITY_LIMIT,
+            "action_labels": ACTION_LABELS,
+        },
+    )
+
+
 # ----------------------------------------------------------------- internals
+
+
+async def _log_job_created(activity: ActivityLogDep, job: Job, *, origin: str) -> None:
+    """Uma linha de "análise criada" (CA-010.4), seja qual for a tela que a pediu.
+
+    `origin` distingue o clique em "Analisar" do job que o benchmark enfileirou
+    sozinho: na lista os dois sao analises criadas, mas so o segundo aparece
+    sem ninguem ter digitado aquela URL.
+    """
+    await activity.record(
+        ActivityAction.JOB_CREATED,
+        ActivityEntity.JOB,
+        job.id,
+        details={"url": job.url, "weight_profile": job.weight_profile, "origin": origin},
+    )
+
+
+def _note_problem(texto: str) -> str | None:
+    """Por que esta anotacao nao pode ser gravada, ou None quando pode (CA-010.1)."""
+    if not texto:
+        return EMPTY_NOTE_ERROR
+    if len(texto) > NOTE_MAX_CHARS:
+        return LONG_NOTE_ERROR
+    return None
+
+
+def _back_to_page(
+    job_id: str, page_id: str, back: str, *, anchor: str = "#notes"
+) -> RedirectResponse:
+    """Para onde voltar depois de um POST de anotacao ou de status.
+
+    O formulario diz de qual das duas telas veio (`notes` ou `detail`) e o
+    destino sai deste mapa fechado, nunca da string recebida: montar o caminho
+    com o valor do campo seria um redirecionamento aberto na unica borda do app
+    que nao tem autenticacao.
+    """
+    if back == "notes":
+        return RedirectResponse(f"/jobs/{job_id}/pages/{page_id}/notes", status_code=303)
+    return RedirectResponse(f"/jobs/{job_id}/pages/{page_id}{anchor}", status_code=303)
 
 
 async def _validate(raw: str, *, resolver: HostResolverDep, settings: SettingsDep) -> str:
@@ -930,8 +1308,12 @@ async def _render_page_detail(
     page: Page,
     pages: PageRepositoryDep,
     rewrites: RewriteRepositoryDep,
+    notes: NoteRepositoryDep,
+    rec_status: RecStatusRepositoryDep,
     llm: LlmGatewayDep,
     outcome: RewriteOutcome | None = None,
+    note_error: str | None = None,
+    status_code: int = 200,
 ) -> HTMLResponse:
     """Desenha o detalhe da pagina. Usada pelo GET e pelo POST de reescrita.
 
@@ -953,6 +1335,7 @@ async def _render_page_detail(
         suggestions=stored,
         llm_enabled=llm is not None and llm.enabled,
     )
+    statuses = await rec_status.for_page(page.id)
     return templates.TemplateResponse(
         request,
         "page_detail.html",
@@ -963,7 +1346,13 @@ async def _render_page_detail(
             "view": view,
             "outcome": outcome,
             "rank_options": rank_options(),
+            "notes": await notes.list_for_page(page.id),
+            "status_of": lambda name: status_of(statuses, name),
+            "status_order": STATUS_ORDER,
+            "back": "detail",
+            "error": note_error,
         },
+        status_code=status_code,
     )
 
 

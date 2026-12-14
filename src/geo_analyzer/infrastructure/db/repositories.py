@@ -17,6 +17,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity, ActivityEntry
+from geo_analyzer.domain.entities.annotation import PageNote, RecommendationStatus, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobStatus
@@ -27,13 +29,16 @@ from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
 from geo_analyzer.infrastructure.db import mappers
 from geo_analyzer.infrastructure.db.models import (
+    ActivityLogRow,
     BenchmarkCompetitorRow,
     BenchmarkRow,
     CriterionResultRow,
     JobDiscoveredUrlRow,
     JobRow,
     JobSkippedUrlRow,
+    PageNoteRow,
     PageRow,
+    RecommendationStatusRow,
     RewriteSuggestionRow,
     ScheduledAnalysisRow,
     WorkerHeartbeatRow,
@@ -299,6 +304,24 @@ class SqlPageRepository:
             stmt = select(CriterionResultRow).where(CriterionResultRow.page_id == page_id)
             rows = (await session.execute(stmt)).scalars().all()
             return {CriterionName(row.criterion): mappers.criterion_to_entity(row) for row in rows}
+
+    async def results_for_job(
+        self, job_id: str
+    ) -> Mapping[str, Mapping[CriterionName, CriterionResult]]:
+        """Um `JOIN` com `pages` para o job inteiro, em lugar de uma consulta por pagina."""
+        stmt = (
+            select(CriterionResultRow)
+            .join(PageRow, PageRow.id == CriterionResultRow.page_id)
+            .where(PageRow.job_id == job_id)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        por_pagina: dict[str, dict[CriterionName, CriterionResult]] = {}
+        for row in rows:
+            por_pagina.setdefault(row.page_id, {})[CriterionName(row.criterion)] = (
+                mappers.criterion_to_entity(row)
+            )
+        return por_pagina
 
     async def exists(self, job_id: str, url: str) -> bool:
         """Evita reanalisar pagina ja processada quando um job e reassumido (CA-014.3)."""
@@ -655,3 +678,186 @@ class SqlBenchmarkRepository:
         async with self._session_factory() as session:
             rows = (await session.execute(stmt)).all()
             return {benchmark_id: int(total) for benchmark_id, total in rows}
+
+
+class SqlPageNoteRepository:
+    """Anotacoes por pagina em PostgreSQL (CA-010.1)."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def add(self, note: PageNote) -> PageNote:
+        async with self._session_factory() as session, session.begin():
+            row = mappers.note_to_row(note)
+            session.add(row)
+            await session.flush()
+            return mappers.note_to_entity(row)
+
+    async def list_for_page(self, page_id: str) -> Sequence[PageNote]:
+        """Ordem cronologica (`created_at, id`), como pede a CA-010.1.
+
+        O `id` desempata: duas notas gravadas no mesmo instante sairiam em
+        ordem arbitraria, e a lista mudaria de ordem a cada recarregamento.
+        """
+        async with self._session_factory() as session:
+            stmt = (
+                select(PageNoteRow)
+                .where(PageNoteRow.page_id == page_id)
+                .order_by(PageNoteRow.created_at, PageNoteRow.id)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.note_to_entity(row) for row in rows]
+
+    async def list_for_job(self, job_id: str) -> Mapping[str, Sequence[PageNote]]:
+        """Um `JOIN` com `pages` para o job inteiro (CA-010.3).
+
+        Pagina sem nota nao aparece no mapa: quem monta o relatorio ja trata
+        ausencia como "sem anotacoes", e uma lista vazia por pagina nao
+        acrescentaria nada.
+        """
+        stmt = (
+            select(PageNoteRow)
+            .join(PageRow, PageRow.id == PageNoteRow.page_id)
+            .where(PageRow.job_id == job_id)
+            .order_by(PageNoteRow.created_at, PageNoteRow.id)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        por_pagina: dict[str, list[PageNote]] = {}
+        for row in rows:
+            por_pagina.setdefault(row.page_id, []).append(mappers.note_to_entity(row))
+        return por_pagina
+
+    async def delete(self, page_id: str, note_id: str) -> bool:
+        """Apaga a nota **daquela** pagina, como o `delete_competitor`."""
+        async with self._session_factory() as session, session.begin():
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(
+                    delete(PageNoteRow).where(
+                        PageNoteRow.id == note_id, PageNoteRow.page_id == page_id
+                    )
+                ),
+            )
+            return bool(result.rowcount)
+
+
+class SqlRecommendationStatusRepository:
+    """Status das recomendacoes em PostgreSQL (CA-010.2)."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def set_status(
+        self, page_id: str, criterion: CriterionName, status: RecStatus
+    ) -> RecommendationStatus:
+        """`INSERT ... ON CONFLICT DO UPDATE` sobre `(page_id, criterion)`.
+
+        Upsert no banco, nao `SELECT` e depois `INSERT`: dois cliques seguidos
+        no mesmo `select` violariam a chave primaria na janela entre as duas
+        operacoes, e o usuario veria um 500 por ter escolhido duas vezes.
+        """
+        stmt = (
+            insert(RecommendationStatusRow)
+            .values(
+                page_id=page_id,
+                criterion=criterion.value,
+                status=status.value,
+                updated_at=func.now(),
+            )
+            .on_conflict_do_update(
+                index_elements=[
+                    RecommendationStatusRow.page_id,
+                    RecommendationStatusRow.criterion,
+                ],
+                set_={"status": status.value, "updated_at": func.now()},
+            )
+            .returning(RecommendationStatusRow.updated_at)
+        )
+        async with self._session_factory() as session, session.begin():
+            updated_at = (await session.execute(stmt)).scalar_one()
+        return RecommendationStatus(
+            page_id=page_id,
+            criterion=criterion,
+            status=status,
+            updated_at=updated_at,
+        )
+
+    async def for_page(self, page_id: str) -> Mapping[CriterionName, RecommendationStatus]:
+        async with self._session_factory() as session:
+            stmt = select(RecommendationStatusRow).where(RecommendationStatusRow.page_id == page_id)
+            rows = (await session.execute(stmt)).scalars().all()
+        return {CriterionName(row.criterion): mappers.rec_status_to_entity(row) for row in rows}
+
+    async def for_job(
+        self, job_id: str
+    ) -> Mapping[str, Mapping[CriterionName, RecommendationStatus]]:
+        """Um `JOIN` com `pages` para o job inteiro (CA-010.3)."""
+        stmt = (
+            select(RecommendationStatusRow)
+            .join(PageRow, PageRow.id == RecommendationStatusRow.page_id)
+            .where(PageRow.job_id == job_id)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+        por_pagina: dict[str, dict[CriterionName, RecommendationStatus]] = {}
+        for row in rows:
+            entry = mappers.rec_status_to_entity(row)
+            por_pagina.setdefault(row.page_id, {})[entry.criterion] = entry
+        return por_pagina
+
+    async def counts_for_job(self, job_id: str) -> Mapping[RecStatus, int]:
+        """`GROUP BY status` no banco (CA-010.2).
+
+        Contar em memoria exigiria trazer um registro por par
+        `(pagina, criterio)` marcado so para somar tres numeros que o dashboard
+        mostra em toda carga.
+        """
+        stmt = (
+            select(RecommendationStatusRow.status, func.count())
+            .join(PageRow, PageRow.id == RecommendationStatusRow.page_id)
+            .where(PageRow.job_id == job_id)
+            .group_by(RecommendationStatusRow.status)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        return {RecStatus(status): int(total) for status, total in rows}
+
+
+class SqlActivityLog:
+    """Log de atividades em PostgreSQL (CA-010.4)."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def record(
+        self,
+        action: ActivityAction,
+        entity: ActivityEntity,
+        entity_id: str,
+        *,
+        details: Mapping[str, Any] | None = None,
+    ) -> ActivityEntry:
+        entry = ActivityEntry(
+            id=str(uuid.uuid4()),
+            action=action,
+            entity=entity,
+            entity_id=entity_id,
+            details=dict(details or {}),
+        )
+        async with self._session_factory() as session, session.begin():
+            row = mappers.activity_to_row(entry)
+            session.add(row)
+            await session.flush()
+            return mappers.activity_to_entity(row)
+
+    async def list_recent(self, *, limit: int = 200) -> Sequence[ActivityEntry]:
+        """`created_at DESC, id DESC`: o mais recente no topo (CA-010.4)."""
+        async with self._session_factory() as session:
+            stmt = (
+                select(ActivityLogRow)
+                .order_by(ActivityLogRow.created_at.desc(), ActivityLogRow.id.desc())
+                .limit(limit)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.activity_to_entity(row) for row in rows]

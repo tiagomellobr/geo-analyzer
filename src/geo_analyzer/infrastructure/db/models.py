@@ -312,3 +312,63 @@ class BenchmarkCompetitorRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class PageNoteRow(Base):
+    """Uma anotacao livre do operador sobre uma pagina (CA-010.1).
+
+    `page_id` e CASCADE: a CA-010.1 decide explicitamente que a nota morre com
+    a pagina, e portanto com o job. Ela e um comentario *sobre aquela analise* —
+    sem a pagina que a motivou, "o cliente nao quer mudar isto" nao tem a que
+    se referir.
+    """
+
+    __tablename__ = "page_notes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    page_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("pages.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+
+
+class RecommendationStatusRow(Base):
+    """Andamento de um criterio em uma pagina (CA-010.2).
+
+    Chave primaria composta `(page_id, criterion)`: o status e do par, e nao um
+    registro por clique. Marcar "concluida" duas vezes atualiza a mesma linha.
+    """
+
+    __tablename__ = "recommendation_status"
+
+    page_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("pages.id", ondelete="CASCADE"), primary_key=True
+    )
+    criterion: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ActivityLogRow(Base):
+    """Uma acao do operador (CA-010.4).
+
+    Sem FK para `jobs` ou `scheduled_analyses`, de proposito: a linha tem de
+    sobreviver a exclusao da entidade. Um "análise excluída" que desaparecesse
+    junto com o job seria o unico registro que o log existe para guardar.
+    """
+
+    __tablename__ = "activity_log"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    action: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    entity: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )

@@ -10,6 +10,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity, ActivityEntry
+from geo_analyzer.domain.entities.annotation import PageNote, RecommendationStatus, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
@@ -19,12 +21,15 @@ from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.infrastructure.db.models import (
+    ActivityLogRow,
     BenchmarkCompetitorRow,
     BenchmarkRow,
     CriterionResultRow,
     JobRow,
     JobSkippedUrlRow,
+    PageNoteRow,
     PageRow,
+    RecommendationStatusRow,
     RewriteSuggestionRow,
     ScheduledAnalysisRow,
 )
@@ -266,4 +271,48 @@ def competitor_to_row(competitor: BenchmarkCompetitor) -> BenchmarkCompetitorRow
     )
     if competitor.created_at is not None:
         row.created_at = competitor.created_at
+    return row
+
+
+def note_to_entity(row: PageNoteRow) -> PageNote:
+    return PageNote(id=row.id, page_id=row.page_id, body=row.body, created_at=row.created_at)
+
+
+def note_to_row(note: PageNote) -> PageNoteRow:
+    row = PageNoteRow(id=note.id, page_id=note.page_id, body=note.body)
+    if note.created_at is not None:
+        row.created_at = note.created_at
+    return row
+
+
+def rec_status_to_entity(row: RecommendationStatusRow) -> RecommendationStatus:
+    return RecommendationStatus(
+        page_id=row.page_id,
+        criterion=CriterionName(row.criterion),
+        status=RecStatus(row.status),
+        updated_at=row.updated_at,
+    )
+
+
+def activity_to_entity(row: ActivityLogRow) -> ActivityEntry:
+    return ActivityEntry(
+        id=row.id,
+        action=ActivityAction(row.action),
+        entity=ActivityEntity(row.entity),
+        entity_id=row.entity_id,
+        details=dict(row.details or {}),
+        created_at=row.created_at,
+    )
+
+
+def activity_to_row(entry: ActivityEntry) -> ActivityLogRow:
+    row = ActivityLogRow(
+        id=entry.id,
+        action=entry.action.value,
+        entity=entry.entity.value,
+        entity_id=entry.entity_id,
+        details=dict(entry.details),
+    )
+    if entry.created_at is not None:
+        row.created_at = entry.created_at
     return row

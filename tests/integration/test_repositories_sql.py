@@ -17,6 +17,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity
+from geo_analyzer.domain.entities.annotation import PageNote, RecStatus
 from geo_analyzer.domain.entities.benchmark import Benchmark, BenchmarkCompetitor
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.job import Job, JobStatus
@@ -28,20 +30,26 @@ from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
 from geo_analyzer.infrastructure.db.engine import create_session_factory
 from geo_analyzer.infrastructure.db.models import (
+    ActivityLogRow,
     BenchmarkCompetitorRow,
     BenchmarkRow,
     CriterionResultRow,
     JobDiscoveredUrlRow,
     JobRow,
     JobSkippedUrlRow,
+    PageNoteRow,
     PageRow,
+    RecommendationStatusRow,
     RewriteSuggestionRow,
     ScheduledAnalysisRow,
 )
 from geo_analyzer.infrastructure.db.repositories import (
+    SqlActivityLog,
     SqlBenchmarkRepository,
     SqlJobRepository,
+    SqlPageNoteRepository,
     SqlPageRepository,
+    SqlRecommendationStatusRepository,
     SqlRewriteSuggestionRepository,
     SqlScheduleRepository,
 )
@@ -68,6 +76,9 @@ async def session_factory(
             RewriteSuggestionRow.__table__,
             BenchmarkRow.__table__,
             BenchmarkCompetitorRow.__table__,
+            PageNoteRow.__table__,
+            RecommendationStatusRow.__table__,
+            ActivityLogRow.__table__,
         ):
             await conn.run_sync(table.create, checkfirst=True)
 
@@ -84,6 +95,9 @@ async def session_factory(
         await session.execute(
             delete(BenchmarkRow).where(BenchmarkRow.reference_url.like("https://repo-test%"))
         )
+        # `activity_log` nao tem FK de proposito (CA-010.4): nada o limpa em
+        # cascata, entao o teste apaga as proprias linhas pelo prefixo do id.
+        await session.execute(delete(ActivityLogRow).where(ActivityLogRow.entity_id.like("act-%")))
         await session.commit()
 
 
@@ -1229,3 +1243,234 @@ async def test_set_competitor_job_exige_o_benchmark_certo(
     assert atualizado is not None
     assert atualizado.job_id == "bench-j1"
     assert (await repo.list_competitors(benchmark.id))[0].job_id == "bench-j1"
+
+
+# ------------------------------------------------- anotacoes e status (SPEC-010)
+
+
+async def test_notas_em_ordem_cronologica(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-010.1: da mais antiga para a mais nova, com `created_at` crescente."""
+    await SqlJobRepository(session_factory).add(_job("nt-1"))
+    await SqlPageRepository(session_factory).add(_page("nt-p1", "nt-1", score=50.0))
+    repo = SqlPageNoteRepository(session_factory)
+
+    await repo.add(PageNote(id="n-1", page_id="nt-p1", body="primeira", created_at=AGORA))
+    await repo.add(
+        PageNote(
+            id="n-2",
+            page_id="nt-p1",
+            body="segunda",
+            created_at=AGORA + timedelta(minutes=5),
+        )
+    )
+
+    notas = list(await repo.list_for_page("nt-p1"))
+    assert [nota.body for nota in notas] == ["primeira", "segunda"]
+
+
+async def test_excluir_job_leva_as_notas(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-010.1: as notas sao removidas em CASCADE junto com a pagina.
+
+    E a resposta explicita da CA ("Notas sobrevivem a exclusao do job? Nao") e o
+    criterio da T-010.2.
+    """
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("nt-2"))
+    await SqlPageRepository(session_factory).add(_page("nt-p2", "nt-2", score=50.0))
+    repo = SqlPageNoteRepository(session_factory)
+    await repo.add(PageNote(id="n-3", page_id="nt-p2", body="some junto", created_at=AGORA))
+
+    assert await jobs.delete("nt-2")
+
+    async with session_factory() as session:
+        restantes = (
+            (await session.execute(select(PageNoteRow).where(PageNoteRow.page_id == "nt-p2")))
+            .scalars()
+            .all()
+        )
+    assert restantes == []
+
+
+async def test_delete_nota_exige_a_pagina_certa(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """O `page_id` protege a rota aninhada de apagar a nota de outra pagina."""
+    await SqlJobRepository(session_factory).add(_job("nt-3"))
+    pages = SqlPageRepository(session_factory)
+    await pages.add(_page("nt-p3", "nt-3", score=50.0))
+    await pages.add(_page("nt-p4", "nt-3", score=50.0))
+    repo = SqlPageNoteRepository(session_factory)
+    await repo.add(PageNote(id="n-4", page_id="nt-p3", body="da p3", created_at=AGORA))
+
+    assert await repo.delete("nt-p4", "n-4") is False
+    assert len(await repo.list_for_page("nt-p3")) == 1
+    assert await repo.delete("nt-p3", "n-4") is True
+    assert await repo.list_for_page("nt-p3") == []
+
+
+async def test_notas_do_job_em_uma_consulta(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-010.3: o relatorio pede as notas do job inteiro; pagina sem nota fica fora."""
+    await SqlJobRepository(session_factory).add(_job("nt-4"))
+    pages = SqlPageRepository(session_factory)
+    await pages.add(_page("nt-p5", "nt-4", score=50.0))
+    await pages.add(_page("nt-p6", "nt-4", score=60.0))
+    repo = SqlPageNoteRepository(session_factory)
+    await repo.add(PageNote(id="n-5", page_id="nt-p5", body="so a p5", created_at=AGORA))
+
+    por_pagina = await repo.list_for_job("nt-4")
+
+    assert set(por_pagina) == {"nt-p5"}
+    assert [nota.body for nota in por_pagina["nt-p5"]] == ["so a p5"]
+
+
+async def test_status_upsert_nao_duplica_o_par(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-010.2: o status e por `(page_id, criterion)` e persiste ao reler."""
+    await SqlJobRepository(session_factory).add(_job("st-1"))
+    await SqlPageRepository(session_factory).add(_page("st-p1", "st-1", score=50.0))
+    repo = SqlRecommendationStatusRepository(session_factory)
+
+    await repo.set_status("st-p1", CriterionName.CITE_SOURCES, RecStatus.IN_PROGRESS)
+    await repo.set_status("st-p1", CriterionName.CITE_SOURCES, RecStatus.DONE)
+
+    gravados = await repo.for_page("st-p1")
+    assert list(gravados) == [CriterionName.CITE_SOURCES]
+    assert gravados[CriterionName.CITE_SOURCES].status is RecStatus.DONE
+
+
+async def test_contagem_por_status_do_job(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-010.2: `GROUP BY status` sobre as paginas do job; status sem marca fica fora."""
+    await SqlJobRepository(session_factory).add(_job("st-2"))
+    pages = SqlPageRepository(session_factory)
+    await pages.add(_page("st-p2", "st-2", score=50.0))
+    await pages.add(_page("st-p3", "st-2", score=50.0))
+    repo = SqlRecommendationStatusRepository(session_factory)
+
+    await repo.set_status("st-p2", CriterionName.CITE_SOURCES, RecStatus.DONE)
+    await repo.set_status("st-p2", CriterionName.UNIQUE_WORDS, RecStatus.DONE)
+    await repo.set_status("st-p3", CriterionName.CITE_SOURCES, RecStatus.IN_PROGRESS)
+
+    assert await repo.counts_for_job("st-2") == {
+        RecStatus.DONE: 2,
+        RecStatus.IN_PROGRESS: 1,
+    }
+
+
+async def test_excluir_job_leva_os_status(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CASCADE: status de um criterio de uma pagina que nao existe mais nao se le."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("st-3"))
+    await SqlPageRepository(session_factory).add(_page("st-p4", "st-3", score=50.0))
+    repo = SqlRecommendationStatusRepository(session_factory)
+    await repo.set_status("st-p4", CriterionName.CITE_SOURCES, RecStatus.DONE)
+
+    assert await jobs.delete("st-3")
+
+    async with session_factory() as session:
+        restantes = (
+            (
+                await session.execute(
+                    select(RecommendationStatusRow).where(
+                        RecommendationStatusRow.page_id == "st-p4"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert restantes == []
+
+
+# ------------------------------------------------------- log de atividades (CA-010.4)
+
+
+async def test_log_lista_do_mais_recente_para_o_mais_antigo(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    repo = SqlActivityLog(session_factory)
+
+    await repo.record(
+        ActivityAction.JOB_CREATED, ActivityEntity.JOB, "act-1", details={"url": SITE}
+    )
+    await repo.record(ActivityAction.JOB_DELETED, ActivityEntity.JOB, "act-2")
+
+    registros = [
+        item for item in await repo.list_recent(limit=200) if item.entity_id.startswith("act-")
+    ]
+    assert [item.entity_id for item in registros] == ["act-2", "act-1"]
+    assert registros[1].details == {"url": SITE}
+
+
+async def test_log_sobrevive_a_exclusao_do_job(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-010.4: `activity_log` nao tem FK, e e isso que faz o registro valer.
+
+    Um "análise excluída" que caisse junto com o job seria justamente a linha
+    que o log existe para guardar.
+    """
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("act-job"))
+    repo = SqlActivityLog(session_factory)
+    await repo.record(ActivityAction.JOB_DELETED, ActivityEntity.JOB, "act-job")
+
+    assert await jobs.delete("act-job")
+
+    registros = [item for item in await repo.list_recent() if item.entity_id == "act-job"]
+    assert len(registros) == 1
+
+
+async def test_results_for_job_em_uma_consulta(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Base dos documentos do job inteiro (CA-004.2, CA-010.3).
+
+    Pagina sem resultado fica **fora** do mapa, como o JOIN: quem monta o
+    documento ja trata ausencia como "pagina sem analise".
+    """
+    await SqlJobRepository(session_factory).add(_job("rj-1"))
+    pages = SqlPageRepository(session_factory)
+    await pages.add(
+        _page("rj-p1", "rj-1", score=70.0),
+        [
+            CriterionResult(
+                name=CriterionName.CITE_SOURCES, score=70.0, passed=True, details="duas fontes"
+            )
+        ],
+    )
+    await pages.add(_page("rj-p2", "rj-1"), [])
+
+    por_pagina = await pages.results_for_job("rj-1")
+
+    assert set(por_pagina) == {"rj-p1"}
+    assert por_pagina["rj-p1"][CriterionName.CITE_SOURCES].details == "duas fontes"
+
+
+async def test_results_for_job_nao_mistura_jobs(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("rj-2"))
+    await jobs.add(_job("rj-3"))
+    pages = SqlPageRepository(session_factory)
+    await pages.add(
+        _page("rj-p3", "rj-2", score=50.0),
+        [CriterionResult(name=CriterionName.UNIQUE_WORDS, score=50.0, passed=True, details="ok")],
+    )
+    await pages.add(
+        _page("rj-p4", "rj-3", score=50.0),
+        [CriterionResult(name=CriterionName.UNIQUE_WORDS, score=90.0, passed=True, details="ok")],
+    )
+
+    assert set(await pages.results_for_job("rj-2")) == {"rj-p3"}
