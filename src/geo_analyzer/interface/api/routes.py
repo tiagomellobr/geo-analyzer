@@ -41,6 +41,11 @@ async def job_status(request: Request, job_id: str, jobs: JobRepositoryDep) -> E
     Encerra em estado terminal e tambem quando o job para para a selecao de
     paginas (CA-006.5): ali ele nao avanca mais sozinho, e manter o stream
     aberto so gastaria uma consulta a cada meio segundo.
+
+    A espera por slot de crawl (`queued_domain_limit`, CA-012.2) **nao** encerra
+    o stream: dali o job sai sozinho, assim que outro worker liberar o dominio, e
+    e justamente enquanto ele espera que a tela precisa dizer por que nada
+    acontece.
     """
     job = await jobs.get(job_id)
     if job is None:
@@ -180,10 +185,17 @@ async def _export_pdf(
 
 
 def _snapshot(job: Job) -> dict[str, Any]:
-    """Payload da CA-001.6."""
+    """Payload da CA-001.6, com a espera por slot de dominio da CA-012.2.
+
+    `domain_wait_message` vem preenchida so enquanto o job esta em
+    `queued_domain_limit`: e a frase "Aguardando slot de crawl para <dominio>..."
+    que a CA-012.2 pede **no stream**, e nao apenas na tela. Fora dessa espera
+    ela e `null`, e a tela apaga o aviso sozinha.
+    """
     return {
         "status": job.status.value,
         "awaiting_selection": job.awaiting_selection,
+        "domain_wait_message": job.domain_wait_message,
         "total_pages": job.total_pages,
         "processed_pages": job.processed_pages,
         "progress_percent": job.progress_percent,

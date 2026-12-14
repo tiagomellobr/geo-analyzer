@@ -11,6 +11,20 @@
     {% endfor %}
   </ol>
 
+  {# CA-014.1: o job nao e novo — e o que ja estava em andamento para este site. #}
+  {% if dedup_notice %}
+  <p id="dedup-notice" class="mt-4 rounded-md border border-sky-300 bg-sky-50 px-3 py-2 text-sm text-sky-900">
+    {{ dedup_notice }}
+  </p>
+  {% endif %}
+
+  {# CA-013.3: cancelado nao mostra progresso em andamento, mostra o que houve. #}
+  <p id="cancelled-notice" role="status"
+     class="mt-4 rounded-md border border-slate-300 bg-slate-100 px-3 py-2 text-sm text-slate-700"
+     {% if job.status.value != "cancelled" %}hidden{% endif %}>
+    ⏹️ {{ cancelled_notice }}
+  </p>
+
   <div class="mt-6">
     <div class="h-2 w-full overflow-hidden rounded-full bg-slate-200">
       <div id="bar" class="h-2 bg-slate-900" style="width: {{ job.progress_percent }}%"></div>
@@ -18,6 +32,12 @@
     <p class="mt-2 text-sm text-slate-600">
       <span id="status">{{ status_labels.get(job.status.value, job.status.value) }}</span> &middot;
       <span id="counts">{{ job.processed_pages }}/{{ job.total_pages }}</span> páginas
+    </p>
+    {# CA-012.2: a mesma frase que o SSE emite, para quem chega com a pagina pronta. #}
+    <p id="domain-wait" role="status"
+       class="mt-4 rounded-md border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-700"
+       {% if not job.domain_wait_message %}hidden{% endif %}>
+      ⏳ <span id="domain-wait-text">{{ job.domain_wait_message or "" }}</span>
     </p>
     {% include "_job_banners.html" %}
   </div>
@@ -30,9 +50,18 @@
   </p>
   {% endif %}
 
-  <p class="mt-6 text-sm">
+  <div class="mt-6 flex items-center gap-4 text-sm">
     <a id="dashboard-link" class="underline" href="/jobs/{{ job.id }}">Ir para o resultado</a>
-  </p>
+    {# CA-013.3: o botao existe enquanto o job esta ativo. Depois ele some, e um
+       POST fora de hora e recusado com 400 pela propria rota. #}
+    {% if job.status.is_active %}
+    <form id="cancel-form" method="post" action="/jobs/{{ job.id }}/cancel">
+      <button class="rounded-md border border-slate-300 px-3 py-1.5 text-slate-700" type="submit">
+        Cancelar
+      </button>
+    </form>
+    {% endif %}
+  </div>
 </section>
 
 <script>
@@ -55,6 +84,8 @@
     // CA-003.2: o banner aparece so quando ha mensagem, e a cor diz o que houve.
     mostrarBanner("warning", dados.warning_message);
     mostrarBanner("error", dados.error_message);
+    // CA-012.2: o aviso de espera some sozinho quando o slot aparece.
+    mostrarBanner("domain-wait", dados.domain_wait_message);
 
     const atual = ordem.indexOf(dados.status);
     document.querySelectorAll("#stepper li").forEach((li) => {
@@ -64,7 +95,14 @@
         : "rounded-full px-3 py-1 ring-1 ring-slate-300 text-slate-500";
     });
 
-    if (["completed", "failed", "cancelled"].includes(dados.status)) {
+    // CA-013.3: cancelado para de anunciar progresso e troca de mensagem.
+    const cancelado = dados.status === "cancelled";
+    document.getElementById("cancelled-notice").hidden = !cancelado;
+    const terminou = ["completed", "failed", "cancelled"].includes(dados.status);
+    const botao = document.getElementById("cancel-form");
+    if (botao && terminou) botao.hidden = true;
+
+    if (terminou) {
       source.close();
       if (dados.status === "completed") window.location.href = "/jobs/{{ job.id }}";
     }

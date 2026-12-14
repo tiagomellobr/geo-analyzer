@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -34,6 +34,8 @@ from geo_analyzer.infrastructure.db.models import (
     BenchmarkCompetitorRow,
     BenchmarkRow,
     CriterionResultRow,
+    DomainLockRow,
+    IdempotencyKeyRow,
     JobDiscoveredUrlRow,
     JobRow,
     JobSkippedUrlRow,
@@ -46,6 +48,8 @@ from geo_analyzer.infrastructure.db.models import (
 from geo_analyzer.infrastructure.db.repositories import (
     SqlActivityLog,
     SqlBenchmarkRepository,
+    SqlDomainLocks,
+    SqlIdempotencyKeys,
     SqlJobRepository,
     SqlPageNoteRepository,
     SqlPageRepository,
@@ -79,6 +83,8 @@ async def session_factory(
             PageNoteRow.__table__,
             RecommendationStatusRow.__table__,
             ActivityLogRow.__table__,
+            DomainLockRow.__table__,
+            IdempotencyKeyRow.__table__,
         ):
             await conn.run_sync(table.create, checkfirst=True)
 
@@ -98,6 +104,12 @@ async def session_factory(
         # `activity_log` nao tem FK de proposito (CA-010.4): nada o limpa em
         # cascata, entao o teste apaga as proprias linhas pelo prefixo do id.
         await session.execute(delete(ActivityLogRow).where(ActivityLogRow.entity_id.like("act-%")))
+        # Mesmo motivo do log: `domain_locks` e `idempotency_keys` nao tem FK
+        # para `jobs`, entao o teste limpa as proprias linhas.
+        await session.execute(delete(DomainLockRow).where(DomainLockRow.domain.like("repo-test%")))
+        await session.execute(
+            delete(IdempotencyKeyRow).where(IdempotencyKeyRow.key.like("repo-test%"))
+        )
         await session.commit()
 
 
@@ -1474,3 +1486,267 @@ async def test_results_for_job_nao_mistura_jobs(
     )
 
     assert set(await pages.results_for_job("rj-2")) == {"rj-p3"}
+
+
+# --------------------------------------------------- SPEC-012: domain_locks
+
+DOMINIO = "repo-test.exemplo"
+
+
+async def test_dois_workers_no_mesmo_dominio_so_um_adquire(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-012.1 — o `ON CONFLICT ... WHERE` e quem decide, nao o processo."""
+    locks = SqlDomainLocks(session_factory)
+
+    assert await locks.acquire(DOMINIO, job_id="a", slots=1, ttl_secs=300) is True
+    assert await locks.acquire(DOMINIO, job_id="b", slots=1, ttl_secs=300) is False
+    assert list(await locks.holders(DOMINIO)) == ["a"]
+
+
+async def test_slot_vencido_e_tomado_automaticamente(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-012.3 — lock expirado nao trava o dominio: o proximo job o toma."""
+    locks = SqlDomainLocks(session_factory)
+    assert await locks.acquire(DOMINIO, job_id="morto", slots=1, ttl_secs=-1) is True
+
+    assert list(await locks.holders(DOMINIO)) == []
+    assert await locks.acquire(DOMINIO, job_id="vivo", slots=1, ttl_secs=300) is True
+    assert list(await locks.holders(DOMINIO)) == ["vivo"]
+
+
+async def test_o_mesmo_job_retoma_o_proprio_slot(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-006.3 x CA-012.1: a segunda passada do job nao espera por si mesma."""
+    locks = SqlDomainLocks(session_factory)
+    await locks.acquire(DOMINIO, job_id="a", slots=1, ttl_secs=300)
+
+    assert await locks.acquire(DOMINIO, job_id="a", slots=1, ttl_secs=300) is True
+    assert list(await locks.holders(DOMINIO)) == ["a"]
+
+
+async def test_limite_de_dois_aceita_dois_jobs_e_recusa_o_terceiro(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-012.1 — `MAX_CONCURRENT_CRAWLS_PER_DOMAIN` acima de 1 e respeitado."""
+    locks = SqlDomainLocks(session_factory)
+
+    assert await locks.acquire(DOMINIO, job_id="a", slots=2, ttl_secs=300) is True
+    assert await locks.acquire(DOMINIO, job_id="b", slots=2, ttl_secs=300) is True
+    assert await locks.acquire(DOMINIO, job_id="c", slots=2, ttl_secs=300) is False
+    assert sorted(await locks.holders(DOMINIO)) == ["a", "b"]
+
+
+async def test_release_so_apaga_o_slot_do_proprio_job(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    locks = SqlDomainLocks(session_factory)
+    await locks.acquire(DOMINIO, job_id="a", slots=1, ttl_secs=300)
+
+    assert await locks.release(DOMINIO, job_id="b") is False
+    assert list(await locks.holders(DOMINIO)) == ["a"]
+    assert await locks.release(DOMINIO, job_id="a") is True
+    assert list(await locks.holders(DOMINIO)) == []
+
+
+async def test_renew_empurra_o_vencimento_do_slot(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-012.3 — crawl mais longo que o prazo continua dono do slot."""
+    locks = SqlDomainLocks(session_factory)
+    await locks.acquire(DOMINIO, job_id="a", slots=1, ttl_secs=-1)
+
+    assert await locks.renew(DOMINIO, job_id="a", ttl_secs=300) is True
+    assert list(await locks.holders(DOMINIO)) == ["a"]
+    assert await locks.renew(DOMINIO, job_id="fantasma", ttl_secs=300) is False
+
+
+async def test_dominios_diferentes_tem_slots_independentes(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    locks = SqlDomainLocks(session_factory)
+    await locks.acquire(DOMINIO, job_id="a", slots=1, ttl_secs=300)
+
+    assert await locks.acquire("repo-test-outro.exemplo", job_id="b", slots=1, ttl_secs=300)
+
+
+# --------------------------------------------- SPEC-012: espera na fila
+
+
+async def _expire_wait(session_factory: async_sessionmaker[AsyncSession], job_id: str) -> None:
+    """Vence agora a espera por slot, sem esperar os 30s reais do worker."""
+    async with session_factory() as session, session.begin():
+        await session.execute(
+            update(JobRow).where(JobRow.id == job_id).values(locked_until=func.now())
+        )
+
+
+async def test_job_sem_slot_espera_e_volta_para_a_fila_no_prazo(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-012.1 — `queued_domain_limit` e o terceiro estado pronto da fila."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("repo-dom-1"))
+    await jobs.claim_next_ready()
+
+    assert await jobs.wait_for_domain_slot("repo-dom-1", retry_after_secs=300) is True
+
+    esperando = await jobs.get("repo-dom-1")
+    assert esperando is not None
+    assert esperando.status is JobStatus.QUEUED_DOMAIN_LIMIT
+    assert esperando.lock_token is None
+    assert esperando.attempts == 0  # a espera nao gastou a tentativa do claim
+    # Enquanto o prazo nao vence, a fila nao o oferece a ninguem.
+    assert await jobs.claim_next_ready() is None
+
+    await _expire_wait(session_factory, "repo-dom-1")
+    retomado = await jobs.claim_next_ready()
+    assert retomado is not None
+    assert retomado.id == "repo-dom-1"
+    assert retomado.status is JobStatus.DISCOVERING
+
+
+async def test_job_com_selecao_volta_da_espera_para_a_analise(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-006.3 x CA-012.1: a escolha do usuario sobrevive a espera por slot."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(
+        _job(
+            "repo-dom-2",
+            status=JobStatus.SELECTING,
+            pages_list=(f"{SITE}a", f"{SITE}b"),
+            total_pages=2,
+        )
+    )
+    await jobs.claim_next_ready()
+    await jobs.wait_for_domain_slot("repo-dom-2", retry_after_secs=300)
+    await _expire_wait(session_factory, "repo-dom-2")
+
+    retomado = await jobs.claim_next_ready()
+
+    assert retomado is not None
+    assert retomado.status is JobStatus.CRAWLING
+    assert retomado.pages_list == (f"{SITE}a", f"{SITE}b")
+
+
+async def test_job_cancelado_nao_volta_para_a_espera(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-013.1 x CA-012.1: cancelado enquanto o worker buscava o slot."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("repo-dom-3", status=JobStatus.CANCELLED))
+
+    assert await jobs.wait_for_domain_slot("repo-dom-3", retry_after_secs=30) is False
+
+    parado = await jobs.get("repo-dom-3")
+    assert parado is not None
+    assert parado.status is JobStatus.CANCELLED
+
+
+# ------------------------------------- SPEC-014: deduplicacao e idempotencia
+
+
+def _recem_criado(job_id: str, **kwargs: object) -> Job:
+    """Job com `created_at` de agora: a janela da CA-014.1 e relativa ao relogio."""
+    return replace(_job(job_id, **kwargs), created_at=datetime.now(UTC))
+
+
+async def test_active_for_url_acha_o_job_ativo_da_janela(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-014.1 — o segundo POST encontra o job que ja esta rodando."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_recem_criado("repo-dedup-1", status=JobStatus.CRAWLING))
+
+    encontrado = await jobs.active_for_url(SITE, within_secs=300)
+
+    assert encontrado is not None
+    assert encontrado.id == "repo-dedup-1"
+
+
+@pytest.mark.parametrize("status", [JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED])
+async def test_active_for_url_ignora_job_terminado(
+    session_factory: async_sessionmaker[AsyncSession], status: JobStatus
+) -> None:
+    """CA-014.1 — reanalisar um site logo depois de terminar continua valendo."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_recem_criado(f"repo-dedup-{status.value}", status=status))
+
+    assert await jobs.active_for_url(SITE, within_secs=300) is None
+
+
+async def test_active_for_url_respeita_a_janela(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-014.1 — job ativo criado antes da janela nao deduplica nada."""
+    jobs = SqlJobRepository(session_factory)
+    await jobs.add(_job("repo-dedup-velho", status=JobStatus.CRAWLING))  # created_at = AGORA
+
+    assert await jobs.active_for_url(SITE, within_secs=300) is None
+
+
+async def test_mesma_chave_dez_vezes_guarda_um_job_so(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-014.2 — quem perde a corrida do INSERT recebe o job de quem ganhou."""
+    keys = SqlIdempotencyKeys(session_factory)
+
+    vencedores = [await keys.remember("repo-test-chave", job_id=f"job-{n}") for n in range(10)]
+
+    assert vencedores == ["job-0"] * 10
+    assert await keys.job_for("repo-test-chave", within_secs=3600) == "job-0"
+
+
+async def test_chave_fora_da_janela_nao_e_replay(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-014.2 — passadas 24h a chave volta a ser uma chave livre."""
+    keys = SqlIdempotencyKeys(session_factory)
+    await keys.remember("repo-test-antiga", job_id="job-1")
+
+    assert await keys.job_for("repo-test-antiga", within_secs=-1) is None
+
+
+async def test_forget_libera_a_chave(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    keys = SqlIdempotencyKeys(session_factory)
+    await keys.remember("repo-test-solta", job_id="job-1")
+
+    assert await keys.forget("repo-test-solta") is True
+    assert await keys.job_for("repo-test-solta", within_secs=3600) is None
+    assert await keys.forget("repo-test-solta") is False
+    assert await keys.remember("repo-test-solta", job_id="job-2") == "job-2"
+
+
+async def test_pagina_repetida_no_mesmo_job_e_recusada_pelo_schema(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-014.3 — a unicidade de `(job_id, url)` e a rede de seguranca do schema."""
+    jobs = SqlJobRepository(session_factory)
+    pages = SqlPageRepository(session_factory)
+    await jobs.add(_job("repo-dup-1"))
+    await pages.add(_page("p1", "repo-dup-1", url=f"{SITE}a"), [])
+
+    with pytest.raises(IntegrityError):
+        await pages.add(_page("p2", "repo-dup-1", url=f"{SITE}a"), [])
+
+    assert await pages.exists("repo-dup-1", f"{SITE}a") is True
+
+
+async def test_a_mesma_url_em_jobs_diferentes_continua_valendo(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A unicidade e por job: reanalisar o site amanha nao conflita com hoje."""
+    jobs = SqlJobRepository(session_factory)
+    pages = SqlPageRepository(session_factory)
+    await jobs.add(_job("repo-dup-2"))
+    await jobs.add(_job("repo-dup-3"))
+
+    await pages.add(_page("p3", "repo-dup-2", url=f"{SITE}a"), [])
+    await pages.add(_page("p4", "repo-dup-3", url=f"{SITE}a"), [])
+
+    assert await pages.exists("repo-dup-3", f"{SITE}a") is True

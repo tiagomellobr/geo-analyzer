@@ -70,6 +70,17 @@ class TestJobStatus:
         assert JobStatus.QUEUED_DOMAIN_LIMIT.can_transition_to(JobStatus.CRAWLING)
         assert JobStatus.QUEUED_DOMAIN_LIMIT.can_transition_to(JobStatus.PENDING)
 
+    def test_espera_por_slot_cabe_nos_dois_momentos_de_crawl(self) -> None:
+        """CA-012.1 — quem assume o job so descobre o limite depois do claim.
+
+        O job sai da fila ja em `discovering` (metade da descoberta) ou em
+        `crawling` (metade da analise). Nao aceitar a espera nesses dois status
+        deixaria o job automatico da CA-006.4 — que descobre e crawleia na mesma
+        passada — sem lugar nenhum para esperar.
+        """
+        assert JobStatus.DISCOVERING.can_transition_to(JobStatus.QUEUED_DOMAIN_LIMIT)
+        assert JobStatus.CRAWLING.can_transition_to(JobStatus.QUEUED_DOMAIN_LIMIT)
+
     def test_transicoes_invalidas(self) -> None:
         assert not JobStatus.PENDING.can_transition_to(JobStatus.COMPLETED)
         assert not JobStatus.PENDING.can_transition_to(JobStatus.ANALYZING)
@@ -85,7 +96,6 @@ class TestJobStatus:
             (JobStatus.PENDING, JobStatus.QUEUED_DOMAIN_LIMIT),
             (JobStatus.DISCOVERING, JobStatus.CRAWLING),
             (JobStatus.DISCOVERING, JobStatus.ANALYZING),
-            (JobStatus.DISCOVERING, JobStatus.QUEUED_DOMAIN_LIMIT),
             (JobStatus.SELECTING, JobStatus.ANALYZING),
             (JobStatus.SELECTING, JobStatus.COMPLETED),
             (JobStatus.SELECTING, JobStatus.DISCOVERING),

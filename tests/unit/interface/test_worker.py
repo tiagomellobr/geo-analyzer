@@ -15,7 +15,11 @@ import pytest
 
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.worker import ScheduleTicker, Worker
-from tests.doubles import InMemoryJobRepository, InMemoryWorkerHeartbeats
+from tests.doubles import (
+    InMemoryDomainLocks,
+    InMemoryJobRepository,
+    InMemoryWorkerHeartbeats,
+)
 
 BASE = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 TIMEOUT = 3.0
@@ -70,6 +74,7 @@ def _worker(
     runner: GatedRunner,
     heartbeats: InMemoryWorkerHeartbeats | None = None,
     scheduler: ScheduleTicker | None = None,
+    domain_locks: InMemoryDomainLocks | None = None,
     **kwargs: float,
 ) -> Worker:
     options: dict[str, float] = {
@@ -90,6 +95,8 @@ def _worker(
         worker_id="teste:1:abc",
         concurrency=int(options.pop("concurrency")),
         max_attempts=int(max_attempts) if max_attempts is not None else None,
+        domain_locks=domain_locks,
+        max_crawls_per_domain=int(options.pop("max_crawls_per_domain", 1)),
         scheduler=scheduler,
         **options,
     )
@@ -736,3 +743,196 @@ async def test_lease_recusado_por_job_ja_concluido_nao_e_reassuncao() -> None:
     assert runner.finalizou.is_set()
     assert runner.cancelled == []
     assert jobs.jobs["j0"].status is JobStatus.COMPLETED
+
+
+# ------------------------------------------------- SPEC-012: slots de crawl
+
+
+async def _one(jobs: InMemoryJobRepository, job_id: str, url: str) -> None:
+    await jobs.add(Job(id=job_id, url=url, created_at=BASE))
+
+
+async def test_sem_slot_no_dominio_o_job_espera_em_queued_domain_limit() -> None:
+    """CA-012.1 — o excedente do dominio nao crawleia: ele espera."""
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await locks.acquire("site.com", job_id="outro", slots=1, ttl_secs=300)
+    await _one(jobs, "j1", "https://site.com/")
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    # True: o consumidor tratou o job e segue para o proximo, em vez de dormir.
+    assert await _worker(jobs, runner, domain_locks=locks, domain_retry_secs=30).process_next()
+
+    esperando = jobs.jobs["j1"]
+    assert esperando.status is JobStatus.QUEUED_DOMAIN_LIMIT
+    assert runner.started == []
+    assert esperando.locked_until is not None
+    assert esperando.locked_until > datetime.now(UTC)
+    assert esperando.lock_token is None
+    assert esperando.domain_wait_message == "Aguardando slot de crawl para site.com..."
+
+
+async def test_espera_por_slot_nao_gasta_tentativa() -> None:
+    """CA-011.5 x CA-012.1: dominio ocupado nao pode reprovar job que nao rodou."""
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await locks.acquire("site.com", job_id="outro", slots=1, ttl_secs=300)
+    await _one(jobs, "j1", "https://site.com/")
+    worker = _worker(jobs, GatedRunner(jobs), domain_locks=locks, max_attempts=3)
+
+    for _ in range(5):
+        await worker.process_next()
+        jobs.jobs["j1"] = replace(jobs.jobs["j1"], locked_until=None)
+
+    assert jobs.jobs["j1"].attempts == 0
+    assert jobs.jobs["j1"].status is JobStatus.QUEUED_DOMAIN_LIMIT
+
+
+async def test_dois_jobs_do_mesmo_dominio_nao_crawleiam_juntos() -> None:
+    """CA-012.1 — com o default 1, o segundo job do dominio espera o primeiro."""
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await jobs.add(Job(id="j1", url="https://site.com/a", created_at=BASE))
+    await jobs.add(Job(id="j2", url="https://site.com/b", created_at=BASE + timedelta(seconds=1)))
+    runner = GatedRunner(jobs)
+    worker = _worker(jobs, runner, domain_locks=locks, concurrency=2)
+
+    primeiro = asyncio.create_task(worker.process_next())
+    await _until(lambda: runner.started == ["j1"])
+    assert await worker.process_next() is True  # j2: sem slot
+
+    assert jobs.jobs["j2"].status is JobStatus.QUEUED_DOMAIN_LIMIT
+    assert runner.peak == 1
+    runner.gate.set()
+    await primeiro
+    # CA-012.3: terminado o primeiro, o slot volta e o segundo pode entrar.
+    assert await locks.holders("site.com") == []
+
+
+async def test_dominios_diferentes_nao_esperam_um_pelo_outro() -> None:
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await locks.acquire("outro.com", job_id="alheio", slots=1, ttl_secs=300)
+    await _one(jobs, "j1", "https://site.com/")
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    assert await _worker(jobs, runner, domain_locks=locks).process_next() is True
+
+    assert runner.started == ["j1"]
+    assert jobs.jobs["j1"].status is JobStatus.COMPLETED
+
+
+async def test_limite_maior_que_um_libera_o_segundo_job() -> None:
+    """CA-012.1 — `MAX_CONCURRENT_CRAWLS_PER_DOMAIN=2` deixa dois jobs juntos."""
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await jobs.add(Job(id="j1", url="https://site.com/a", created_at=BASE))
+    await jobs.add(Job(id="j2", url="https://site.com/b", created_at=BASE + timedelta(seconds=1)))
+    await jobs.add(Job(id="j3", url="https://site.com/c", created_at=BASE + timedelta(seconds=2)))
+    runner = GatedRunner(jobs)
+    worker = _worker(jobs, runner, domain_locks=locks, concurrency=3, max_crawls_per_domain=2)
+
+    tarefas = [asyncio.create_task(worker.process_next()) for _ in range(2)]
+    await _until(lambda: len(runner.started) == 2)
+    assert await worker.process_next() is True  # j3 nao cabe
+
+    assert runner.peak == 2
+    assert jobs.jobs["j3"].status is JobStatus.QUEUED_DOMAIN_LIMIT
+    runner.gate.set()
+    await asyncio.gather(*tarefas)
+
+
+async def test_slot_e_devolvido_quando_o_job_falha() -> None:
+    """CA-012.3 — falha tambem libera o slot; so o vencimento seria tarde demais."""
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await _one(jobs, "j1", "https://site.com/")
+
+    class Explode:
+        async def run(self, job_id: str) -> None:
+            raise RuntimeError("falhou no meio do crawl")
+
+    worker = _worker(jobs, Explode(), domain_locks=locks)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError):
+        await worker.process_next()
+
+    assert await locks.holders("site.com") == []
+    assert locks.releases == [("site.com", "j1")]
+
+
+async def test_slot_e_devolvido_quando_o_worker_encerra() -> None:
+    """CA-012.3 — encerramento gracioso nao deixa o dominio travado."""
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await _one(jobs, "j1", "https://site.com/")
+    runner = GatedRunner(jobs)
+    worker = _worker(jobs, runner, domain_locks=locks, shutdown_grace=0.05)
+
+    laco = asyncio.create_task(worker.run())
+    await _until(lambda: runner.started == ["j1"])
+    worker.stop()
+    await asyncio.wait_for(laco, timeout=TIMEOUT)
+
+    assert await locks.holders("site.com") == []
+    assert jobs.jobs["j1"].status is JobStatus.PENDING
+
+
+async def test_slot_vencido_e_tomado_pelo_proximo_job() -> None:
+    """CA-012.3 — sem vencimento, um worker morto travaria o dominio para sempre."""
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await locks.acquire("site.com", job_id="worker-morto", slots=1, ttl_secs=300)
+    locks.expire("site.com")
+    await _one(jobs, "j1", "https://site.com/")
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    assert await _worker(jobs, runner, domain_locks=locks).process_next() is True
+
+    assert runner.started == ["j1"]
+
+
+async def test_segunda_passada_do_mesmo_job_nao_espera_por_si_mesma() -> None:
+    """CA-006.3 x CA-012.1: o job que ja detem o slot o retoma, nao o disputa."""
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await locks.acquire("site.com", job_id="j1", slots=1, ttl_secs=300)
+    await _one(jobs, "j1", "https://site.com/")
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    assert await _worker(jobs, runner, domain_locks=locks).process_next() is True
+
+    assert runner.started == ["j1"]
+
+
+async def test_heartbeat_renova_o_slot_junto_com_o_lease() -> None:
+    """CA-012.3 — crawl mais longo que o prazo do slot continua dono dele."""
+    jobs = InMemoryJobRepository()
+    locks = InMemoryDomainLocks()
+    await _one(jobs, "j1", "https://site.com/")
+    runner = GatedRunner(jobs)
+    worker = _worker(jobs, runner, domain_locks=locks, job_heartbeat_interval=0.01)
+
+    tarefa = asyncio.create_task(worker.process_next())
+    await _until(lambda: jobs.renewals.count("j1") >= 2)
+    vencimento = max(until for (dominio, _), (_, until) in locks.slots.items() if dominio)
+    await _until(lambda: jobs.renewals.count("j1") >= 4)
+
+    assert max(until for _, (_, until) in locks.slots.items()) > vencimento
+    runner.gate.set()
+    await tarefa
+
+
+async def test_sem_repositorio_de_locks_o_limite_fica_desligado() -> None:
+    """Instalacao sem a tabela (ou teste antigo) continua processando a fila."""
+    jobs = InMemoryJobRepository()
+    await _one(jobs, "j1", "https://site.com/")
+    runner = GatedRunner(jobs)
+    runner.gate.set()
+
+    assert await _worker(jobs, runner, domain_locks=None).process_next() is True
+
+    assert runner.started == ["j1"]

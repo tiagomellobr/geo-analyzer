@@ -176,16 +176,22 @@ class InMemoryJobRepository:
     async def claim_next_ready(self, *, max_attempts: int | None = None) -> Job | None:
         """Mais antigo primeiro (ordem de insercao quando `created_at` falta).
 
-        Reproduz as duas regras do SQL que mudam o resultado: job com lease em
-        vigor nao esta na fila, e job que esgotou as tentativas e reprovado em
-        vez de assumido, seguindo a fila para o proximo (CA-011.5).
+        Reproduz as tres regras do SQL que mudam o resultado: job com lease em
+        vigor nao esta na fila, job que esperava slot de dominio volta a ser
+        candidato quando o prazo vence (SPEC-012) e job que esgotou as
+        tentativas e reprovado em vez de assumido, seguindo a fila para o
+        proximo (CA-011.5).
         """
         while True:
             now = datetime.now(UTC)
             ready = [
                 job
                 for job in self.jobs.values()
-                if (job.status is JobStatus.PENDING or job.ready_for_analysis)
+                if (
+                    job.status is JobStatus.PENDING
+                    or job.status is JobStatus.QUEUED_DOMAIN_LIMIT
+                    or job.ready_for_analysis
+                )
                 and (job.locked_until is None or job.lease_expired(now=now))
             ]
             if not ready:
@@ -196,6 +202,8 @@ class InMemoryJobRepository:
                     oldest.exhausted(max_attempts=max_attempts, now=now).lease_released()
                 )
                 continue
+            if oldest.status is JobStatus.QUEUED_DOMAIN_LIMIT:
+                oldest = oldest.returned_to_queue(now=now)
             claimed = (
                 oldest.claimed_for_analysis(now=now)
                 if oldest.ready_for_analysis
@@ -241,6 +249,111 @@ class InMemoryJobRepository:
             return False
         await self.save(job.returned_to_queue(now=datetime.now(UTC)))
         return True
+
+    async def wait_for_domain_slot(self, job_id: str, *, retry_after_secs: float) -> bool:
+        job = self.jobs.get(job_id)
+        if job is None or job.status.is_terminal:
+            return False
+        now = datetime.now(UTC)
+        await self.save(
+            job.waiting_for_domain_slot(until=now + timedelta(seconds=retry_after_secs), now=now)
+        )
+        return True
+
+    async def active_for_url(self, url: str, *, within_secs: float) -> Job | None:
+        """Mais recente primeiro, como o SQL; so job ativo dentro da janela."""
+        limite = datetime.now(UTC) - timedelta(seconds=within_secs)
+        candidatos = _newest_first(
+            job
+            for job in self.jobs.values()
+            if job.url == url
+            and job.status.is_active
+            and job.created_at is not None
+            and job.created_at >= limite
+        )
+        return candidatos[0] if candidatos else None
+
+
+class InMemoryDomainLocks:
+    """`DomainLocks` em dicionario, com relogio real e vencimento por slot."""
+
+    def __init__(self) -> None:
+        self.slots: dict[tuple[str, int], tuple[str, datetime]] = {}
+        self.acquisitions: list[tuple[str, str]] = []
+        """Cada `(dominio, job_id)` que conseguiu slot, na ordem."""
+        self.releases: list[tuple[str, str]] = []
+
+    async def acquire(self, domain: str, *, job_id: str, slots: int, ttl_secs: float) -> bool:
+        now = datetime.now(UTC)
+        until = now + timedelta(seconds=ttl_secs)
+        for slot in range(max(1, slots)):
+            dono = self.slots.get((domain, slot))
+            livre = dono is None or dono[1] <= now or dono[0] == job_id
+            if livre:
+                self.slots[(domain, slot)] = (job_id, until)
+                self.acquisitions.append((domain, job_id))
+                return True
+        return False
+
+    async def renew(self, domain: str, *, job_id: str, ttl_secs: float) -> bool:
+        until = datetime.now(UTC) + timedelta(seconds=ttl_secs)
+        renovou = False
+        for chave, (dono, _) in list(self.slots.items()):
+            if chave[0] == domain and dono == job_id:
+                self.slots[chave] = (job_id, until)
+                renovou = True
+        return renovou
+
+    async def release(self, domain: str, *, job_id: str) -> bool:
+        soltou = False
+        for chave, (dono, _) in list(self.slots.items()):
+            if chave[0] == domain and dono == job_id:
+                del self.slots[chave]
+                soltou = True
+        if soltou:
+            self.releases.append((domain, job_id))
+        return soltou
+
+    async def holders(self, domain: str) -> Sequence[str]:
+        now = datetime.now(UTC)
+        return [
+            dono
+            for chave, (dono, until) in sorted(self.slots.items())
+            if chave[0] == domain and until > now
+        ]
+
+    def expire(self, domain: str) -> None:
+        """Vence agora todos os slots do dominio, sem passar pelo relogio."""
+        now = datetime.now(UTC)
+        for chave, (dono, _) in list(self.slots.items()):
+            if chave[0] == domain:
+                self.slots[chave] = (dono, now - timedelta(seconds=1))
+
+
+class InMemoryIdempotencyKeys:
+    """`IdempotencyKeys` em dicionario, com a mesma semantica de "quem gravou primeiro"."""
+
+    def __init__(self) -> None:
+        self.keys: dict[str, tuple[str, datetime]] = {}
+
+    async def remember(self, key: str, *, job_id: str) -> str:
+        gravado = self.keys.get(key)
+        if gravado is not None:
+            return gravado[0]
+        self.keys[key] = (job_id, datetime.now(UTC))
+        return job_id
+
+    async def job_for(self, key: str, *, within_secs: float) -> str | None:
+        gravado = self.keys.get(key)
+        if gravado is None:
+            return None
+        job_id, criado = gravado
+        if criado < datetime.now(UTC) - timedelta(seconds=within_secs):
+            return None
+        return job_id
+
+    async def forget(self, key: str) -> bool:
+        return self.keys.pop(key, None) is not None
 
 
 class InMemoryWorkerHeartbeats:

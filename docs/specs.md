@@ -873,8 +873,10 @@ Rodar a análise dentro do request HTTP limita a escalabilidade e perde jobs em 
 
 ### SPEC-012 — Controle de Concorrência por Domínio
 
-**Status:** ready
+**Status:** done
 **Fase:** 12 — Controle de Crawling e Cancelamento
+
+> **Histórico:** a Fase 6 já tinha criado o status `queued_domain_limit` e as transições de e para ele (`selecting -> queued_domain_limit -> crawling`/`pending`). A Fase 12 implementou a tabela, a tomada do slot no worker e a mensagem de espera no SSE, e acrescentou `discovering -> queued_domain_limit` e `crawling -> queued_domain_limit`: o job sai da fila **já** em um desses dois status (o claim move `pending -> discovering` e `selecting -> crawling` no mesmo commit), e é só então que o worker descobre se há slot.
 
 #### Contexto
 Jobs simultâneos no mesmo domínio podem sobrecarregar o site alvo e gerar rate limiting ou bloqueio. O sistema serializa (ou limita) o crawling por domínio.
@@ -893,8 +895,14 @@ Jobs simultâneos no mesmo domínio podem sobrecarregar o site alvo e gerar rate
 - Encerramento, falha ou cancelamento do job libera o lock
 
 #### Restrições Técnicas
-- Tabela `domain_locks(domain TEXT PK, job_id TEXT, acquired_at, expires_at)` no PostgreSQL; **sem estado em memória**, para funcionar com múltiplos workers
+- Tabela `domain_locks(domain TEXT, slot INT, job_id TEXT, acquired_at, expires_at)` no PostgreSQL, com chave primária **composta** `(domain, slot)`; **sem estado em memória**, para funcionar com múltiplos workers
 - Migração `0010_domain_locks`
+- A chave do lock é o **host** da URL (`exemplo.com`), sem porta e sem tentar derivar o domínio registrável: sem a lista pública de sufixos não dá para saber que `a.exemplo.com.br` e `b.exemplo.com.br` têm o mesmo dono, e quem sofre com crawl simultâneo é de qualquer forma o host que serve as páginas
+- O slot vence junto com o lease do job (`JOB_LEASE_SECS`, 5 min) e é renovado pelo mesmo tique de heartbeat: o worker que morre para de renovar os dois ao mesmo tempo
+- Job sem slot espera `DOMAIN_RETRY_SECS` (30s) em `queued_domain_limit`, com `locked_until = now() + 30s` — a mesma coluna do lease, lida como "não tente antes disto", de modo que a espera não precisou de uma segunda agenda no schema nem de um laço próprio para devolver o job à fila
+- A espera **não** conta tentativa (`attempts`): o claim já havia incrementado, e `waiting_for_domain_slot` desfaz o incremento. Sem isso, um domínio ocupado gastaria `MAX_JOB_ATTEMPTS` em esperas de 30s e reprovaria um job que nunca chegou a ser processado
+
+> **Divergência declarada (chave composta):** a restrição original descrevia `domain TEXT PK`, uma linha por domínio. Com uma linha só, a tabela não sabe representar o segundo job permitido por `MAX_CONCURRENT_CRAWLS_PER_DOMAIN=2`, e a variável documentada na CA-005.6 viraria enfeite — a CA-012.1 fala em "no máximo N", e N acima de 1 não seria verificável. A chave virou `(domain, slot)`, com `slot` em `0..N-1`; com o default 1 o resultado é exatamente o desenho original: uma linha por domínio, `slot = 0`.
 
 #### Dependências
 - SPEC-011
@@ -903,8 +911,10 @@ Jobs simultâneos no mesmo domínio podem sobrecarregar o site alvo e gerar rate
 
 ### SPEC-013 — Cancelamento Manual de Jobs
 
-**Status:** ready
+**Status:** done
 **Fase:** 12 — Controle de Crawling e Cancelamento
+
+> **Histórico:** `jobs.cancelled_at`, o status `cancelled` e as transições de todo status ativo para ele existem desde a `0001_initial` (Fase 1), e o laço de análise já parava no cancelamento desde então. A Fase 12 acrescentou a rota, a liberação do slot de domínio e a exibição na UI.
 
 #### Critérios de Aceitação
 
@@ -923,7 +933,10 @@ Jobs simultâneos no mesmo domínio podem sobrecarregar o site alvo e gerar rate
 - Botão "Cancelar" visível na tela de progresso enquanto o job está ativo
 
 #### Restrições Técnicas
-- Coluna `cancelled_at TIMESTAMPTZ` em `jobs` (migração `0011_job_cancel`)
+- Coluna `cancelled_at TIMESTAMPTZ` em `jobs` — **já existe desde a `0001_initial`**; a migração `0011_job_cancel` não chegou a ser criada, porque não havia nada para ela fazer (mesmo caso de `jobs.attempts` na `0009`). O número fica registrado como não usado, e a cadeia vai da `0010_domain_locks` direto para a `0012_idempotency`
+- O worker verifica o cancelamento **a cada página** (não a cada cinco): a consulta já acontece no mesmo ponto do laço, para gravar o progresso, e checar antes de cada download é mais barato do que baixar uma página que ninguém vai ler
+- Cancelar um job já cancelado é `400`, não operação sem efeito: reescrever `cancelled_at` apagaria a hora em que o usuário de fato cancelou
+- O cancelamento é uma marca no banco, não uma ordem ao worker: quem processa o job pode ser outro processo, em outra máquina. A rota grava `cancelled` e volta; o worker lê a marca entre as páginas, para, e solta o slot de domínio (CA-012.3)
 
 #### Dependências
 - SPEC-011
@@ -932,8 +945,12 @@ Jobs simultâneos no mesmo domínio podem sobrecarregar o site alvo e gerar rate
 
 ### SPEC-014 — Deduplicação e Idempotência
 
-**Status:** ready
+**Status:** done (CA-014.2 parcial: ver nota)
 **Fase:** 12 — Controle de Crawling e Cancelamento
+
+> **Histórico:** a CA-014.3 saiu em partes antes desta fase — o worker já pulava página existente (`PageRepository.exists`, Fase 1) e já não duplicava URLs descobertas nem ignoradas (`ON CONFLICT DO NOTHING`, Fases 3 e 6). A Fase 12 fechou a CA com a unicidade de `(job_id, url)` no schema, e acrescentou a deduplicação por tempo e o armazenamento de `Idempotency-Key`.
+
+> **Nota de dependência (CA-014.2):** a CA descreve `POST /api/v1/jobs`, rota da **SPEC-015** (Fase 13) — a própria lista de dependências desta spec aponta para lá. O que a Fase 12 entregou: a tabela `idempotency_keys`, o repositório, a janela de 24h, a liberação da chave que aponta para job excluído e o cabeçalho `Idempotency-Replayed: true` na repetição, verificados por `POST /analyze` (dez envios da mesma chave criam um job só). Falta apenas o que não existe sem a rota da Fase 13: o par de códigos `202` (criação) e `200` (replay) — em `/analyze`, rota de formulário, os dois casos são `303` para a tela de progresso. A T-015.3 acopla o mesmo repositório à rota nova e fecha a CA.
 
 #### Critérios de Aceitação
 
@@ -950,8 +967,11 @@ Jobs simultâneos no mesmo domínio podem sobrecarregar o site alvo e gerar rate
 
 #### Restrições Técnicas
 - Tabela `idempotency_keys(key TEXT PK, job_id TEXT, created_at)` — limpeza automática após 24h (SPEC-021)
-- Índice único em `pages(job_id, url)`
+- Índice único em `pages(job_id, url)` (constraint `uq_pages_job_url`); a migração apaga duplicatas anteriores antes de criá-la, mantendo a linha mais antiga de cada par — é a que anotações, status de recomendação e sugestões de reescrita já referenciam
 - Migração `0012_idempotency`
+- `remember` é `INSERT ... ON CONFLICT DO NOTHING` e devolve o job **que vale**: quem perde a corrida não sobrescreve o job de quem ganhou. Com `DO UPDATE`, dez requisições simultâneas com a mesma chave criariam dez jobs e a tabela guardaria só o último — exatamente o que a CA proíbe. A rota apaga o job que perdeu a corrida antes de redirecionar para o original
+- Chave acima de 255 caracteres é recusada com `400`, não truncada: duas chaves diferentes cortadas no mesmo prefixo virariam a mesma chave, e a segunda requisição receberia de volta o job da primeira
+- A janela de 5 min da CA-014.1 conta do **início** do job e só olha para job ativo; a URL comparada é a normalizada (`exemplo.com` e `https://exemplo.com/` são o mesmo pedido). Com `Idempotency-Key` presente, a dedup por tempo não se aplica: quem manda a chave está dizendo qual pedido é qual
 
 #### Dependências
 - SPEC-011, SPEC-015
@@ -1225,6 +1245,10 @@ Dados temporários (cache de LLM, entregas de webhook, chaves de idempotência, 
 
 **CA-021.3 — Limpeza de chaves de idempotência**
 - `idempotency_keys` com mais de 24h removidas a cada hora
+
+**CA-021.8 — Limpeza de locks de domínio vencidos** _(acrescentada pela Fase 12, junto com a tabela)_
+- `domain_locks` com `expires_at` no passado são removidos diariamente (índice `ix_domain_locks_expires_at`)
+- Não é correção de bug: o lock vencido já é **tomado** pelo próximo job do mesmo domínio (CA-012.3), e por isso nunca bloqueia nada. A linha só sobra, indefinidamente, para um domínio que não for crawleado de novo
 
 **CA-021.4 — Limpeza de URLs descobertas**
 - `job_discovered_urls` de jobs terminais há mais de `DISCOVERED_URLS_TTL_DAYS` (default: 30) são removidas diariamente (a lista selecionada permanece em `jobs.pages_list`)

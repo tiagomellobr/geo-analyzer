@@ -85,6 +85,10 @@
         <td class="px-4 py-2">
           {% if entry.job.status.value == "failed" %}
           <span class="text-rose-700" title="{{ entry.job.error_message or '' }}">🔴 falhou</span>
+          {# CA-013.3: também no histórico do domínio, cancelado é cinza. #}
+          {% elif entry.job.status.value == "cancelled" %}
+          <span class="rounded-full bg-slate-200 px-2 py-0.5 text-slate-700"
+                title="Análise cancelada pelo usuário">Cancelado</span>
           {% elif entry.job.warning_message %}
           <span class="text-amber-700" title="{{ entry.job.warning_message }}">⚠️ {{ entry.job.status.value }}</span>
           {% else %}

@@ -6,7 +6,13 @@
     <div>
       <h1 class="text-xl font-semibold">{{ view.job.url }}</h1>
       <p class="text-xs text-slate-500">
-        {{ view.job.status.value }} &middot; perfil de peso <strong>{{ view.job.weight_profile }}</strong>
+        {# CA-013.3: o resultado de um job cancelado diz que ele foi cancelado —
+           as páginas listadas abaixo são as que deu tempo de analisar. #}
+        {% if view.job.status.value == "cancelled" %}
+        <span class="rounded-full bg-slate-200 px-2 py-0.5 font-medium text-slate-700"
+              title="Análise cancelada pelo usuário">Cancelado</span>
+        {% else %}{{ view.job.status.value }}{% endif %}
+        &middot; perfil de peso <strong>{{ view.job.weight_profile }}</strong>
       </p>
     </div>
     <div class="flex flex-wrap gap-2 text-xs">

@@ -93,7 +93,13 @@ class PageRow(Base):
     """Uma pagina analisada dentro de um job."""
 
     __tablename__ = "pages"
-    __table_args__ = (Index("ix_pages_job_id_geo_score", "job_id", "geo_score"),)
+    __table_args__ = (
+        Index("ix_pages_job_id_geo_score", "job_id", "geo_score"),
+        UniqueConstraint("job_id", "url", name="uq_pages_job_url"),
+    )
+    """A unicidade de `(job_id, url)` e a garantia de schema da CA-014.3: o
+    worker ja pula pagina existente, mas duas passadas sobrepostas do mesmo job
+    nao podem depender so disso para nao duplicar a mesma URL."""
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
     job_id: Mapped[str] = mapped_column(
@@ -229,6 +235,51 @@ class LlmCacheEntry(Base):
         nullable=False,
         server_default=func.now(),
         index=True,  # usado pela limpeza por idade (LLM_CACHE_TTL_DAYS / SPEC-021)
+    )
+
+
+class DomainLockRow(Base):
+    """Um slot de crawl simultaneo de um dominio (CA-012.1).
+
+    Chave composta `(domain, slot)`, e nao so `domain`: com
+    `MAX_CONCURRENT_CRAWLS_PER_DOMAIN` acima de 1 um unico registro por dominio
+    nao teria como representar o segundo job permitido, e a configuracao viraria
+    enfeite. Com o default 1 a tabela tem exatamente um registro por dominio,
+    que e o desenho descrito na SPEC-012.
+
+    `expires_at` e o que impede o deadlock da CA-012.3: worker que morre sem
+    liberar o slot para de renova-lo, e o proximo job o toma vencido o prazo.
+    """
+
+    __tablename__ = "domain_locks"
+    __table_args__ = (Index("ix_domain_locks_expires_at", "expires_at"),)
+
+    domain: Mapped[str] = mapped_column(String(255), primary_key=True)
+    slot: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    """Sem FK para `jobs`: o slot e um lock operacional, nao um dado do job. Uma
+    FK com CASCADE faria a exclusao de uma analise mexer em lock de crawl, e com
+    RESTRICT impediria a exclusao enquanto o lock nao vencesse."""
+    acquired_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class IdempotencyKeyRow(Base):
+    """Uma chave `Idempotency-Key` ja usada e o job que ela criou (CA-014.2).
+
+    Sem FK para `jobs` pelo mesmo motivo do `activity_log`: a chave tem de
+    continuar reconhecivel como repetida mesmo que a analise que ela criou tenha
+    sido excluida. A limpeza por idade (24h) e da SPEC-021.
+    """
+
+    __tablename__ = "idempotency_keys"
+
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )
 
 

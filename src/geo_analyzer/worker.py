@@ -33,6 +33,12 @@ exatamente ela que recupera o horario perdido enquanto o app esteve desligado.
 Job que esgota `MAX_JOB_ATTEMPTS` nao volta para a fila: o claim o reprova com
 a razao escrita (CA-011.5). Sem isso, um job que derruba o worker o derrubaria
 para sempre, uma retomada depois da outra.
+
+Antes de processar, o worker toma um slot de crawl do dominio do job
+(`MAX_CONCURRENT_CRAWLS_PER_DOMAIN`, SPEC-012). Sem slot livre, o job espera em
+`queued_domain_limit` por `DOMAIN_RETRY_SECS` e o consumidor segue para o
+proximo da fila; com slot, ele e renovado junto com o lease e devolvido em
+qualquer saida — conclusao, falha, cancelamento ou encerramento (CA-012.3).
 """
 
 from __future__ import annotations
@@ -49,8 +55,8 @@ from typing import Protocol
 
 from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
 from geo_analyzer.bootstrap import configure_logging, log_config, open_runtime
-from geo_analyzer.domain.entities.job import Job
-from geo_analyzer.domain.ports.repositories import JobRepository, WorkerHeartbeats
+from geo_analyzer.domain.entities.job import JOB_LEASE_SECS, Job
+from geo_analyzer.domain.ports.repositories import DomainLocks, JobRepository, WorkerHeartbeats
 from geo_analyzer.settings import Settings, load_settings
 
 logger = logging.getLogger("geo_analyzer.worker")  # __name__ vira "__main__" com -m
@@ -72,6 +78,14 @@ SHUTDOWN_GRACE_SECS = 5.0
 """Tempo que um job em andamento tem para terminar quando o worker para."""
 SCHEDULER_INTERVAL_SECS = 300.0
 """Intervalo entre verificacoes de agendamento (CA-007.4: a cada 5 minutos)."""
+DOMAIN_RETRY_SECS = 30.0
+"""Espera do job que nao conseguiu slot de crawl no dominio (SPEC-012).
+
+Curta de proposito: o slot se solta no fim de *outro* job, e nao em um horario
+conhecido, entao o que esta esperando precisa reperguntar. Trinta segundos
+custam duas consultas por minuto por job em espera e nao atrasam de forma
+perceptivel uma analise que leva minutos.
+"""
 DEAD_WORKER_RETENTION_SECS = 24 * 3600.0
 """Registro de worker morto ha mais que isto e apagado na subida de outro."""
 
@@ -97,6 +111,9 @@ class Worker:
         heartbeats: WorkerHeartbeats,
         concurrency: int,
         max_attempts: int | None = None,
+        domain_locks: DomainLocks | None = None,
+        max_crawls_per_domain: int = 1,
+        domain_retry_secs: float = DOMAIN_RETRY_SECS,
         scheduler: ScheduleTicker | None = None,
         worker_id: str | None = None,
         poll_interval: float = POLL_INTERVAL_SECS,
@@ -114,6 +131,10 @@ class Worker:
         self._concurrency = max(1, concurrency)
         self._max_attempts = max_attempts
         """`MAX_JOB_ATTEMPTS`; None desliga o limite (CA-011.5)."""
+        self._domain_locks = domain_locks
+        """Slots de crawl por dominio; None desliga o limite (SPEC-012)."""
+        self._max_crawls_per_domain = max(1, max_crawls_per_domain)
+        self._domain_retry_secs = domain_retry_secs
         self.worker_id = worker_id or default_worker_id()
         self._poll_interval = poll_interval
         self._heartbeat_interval = heartbeat_interval
@@ -196,6 +217,22 @@ class Worker:
             return False
         self.in_flight.add(job.id)
         logger.info("worker %s: assumiu o job %s (%s)", self.worker_id, job.id, job.url)
+        if not await self._hold_domain_slot(job):
+            # Dominio no limite: o job volta a esperar (CA-012.1) e este
+            # consumidor segue para o proximo da fila em vez de ficar parado.
+            # O `wait_for_domain_slot` tambem solta o lease: enquanto espera, o
+            # job nao esta nas maos de worker nenhum.
+            await self._safely(
+                self._jobs.wait_for_domain_slot(job.id, retry_after_secs=self._domain_retry_secs)
+            )
+            logger.info(
+                "worker %s: job %s aguardando slot de crawl para %s",
+                self.worker_id,
+                job.id,
+                job.domain,
+            )
+            self.in_flight.discard(job.id)
+            return True
         lost = asyncio.Event()
         work = asyncio.create_task(self._runner.run(job.id), name=f"job-{job.id}")
         lease = asyncio.create_task(self._keep_lease(job, work, lost), name=f"lease-{job.id}")
@@ -224,6 +261,10 @@ class Worker:
         finally:
             lease.cancel()
             await asyncio.gather(lease, return_exceptions=True)
+            # CA-012.3: o slot do dominio e devolvido em qualquer saida —
+            # conclusao, falha, cancelamento ou encerramento do worker. Antes do
+            # lease do job, porque e o lock que outro job esta esperando.
+            await self._release_domain_slot(job)
             if job.lock_token is not None:
                 # Depois de cancelar a renovacao, nunca antes: solto primeiro, o
                 # heartbeat seguinte regravaria o lease de um job que este
@@ -231,6 +272,32 @@ class Worker:
                 await self._safely(self._jobs.release_lease(job.id, token=job.lock_token))
             self.in_flight.discard(job.id)
         return True
+
+    async def _hold_domain_slot(self, job: Job) -> bool:
+        """Toma um slot de crawl do dominio do job (CA-012.1).
+
+        True quando o limite esta desligado ou o job nao tem host: sem slot a
+        tomar, nao ha fila de dominio. Falha de banco conta como "sem slot" — o
+        job espera 30s e tenta de novo, que e mais seguro do que crawlear sem
+        saber quantos workers estao no mesmo site.
+        """
+        if self._domain_locks is None or not job.domain:
+            return True
+        return bool(
+            await self._safely(
+                self._domain_locks.acquire(
+                    job.domain,
+                    job_id=job.id,
+                    slots=self._max_crawls_per_domain,
+                    ttl_secs=JOB_LEASE_SECS,
+                )
+            )
+        )
+
+    async def _release_domain_slot(self, job: Job) -> None:
+        if self._domain_locks is None or not job.domain:
+            return
+        await self._safely(self._domain_locks.release(job.domain, job_id=job.id))
 
     async def _keep_lease(self, job: Job, work: asyncio.Task[None], lost: asyncio.Event) -> None:
         """Renova o lease do job enquanto ele roda; aborta se o perdeu (CA-011.3).
@@ -243,6 +310,14 @@ class Worker:
             return
         while True:
             await asyncio.sleep(self._job_heartbeat_interval)
+            # O slot do dominio vence junto com o lease do job e e renovado
+            # pelo mesmo tique (CA-012.3): um crawl mais longo que o prazo
+            # continua dono do slot, e o worker que morre para de renovar os
+            # dois de uma vez.
+            if self._domain_locks is not None and job.domain:
+                await self._safely(
+                    self._domain_locks.renew(job.domain, job_id=job.id, ttl_secs=JOB_LEASE_SECS)
+                )
             try:
                 alive = await self._jobs.renew_lease(job.id, token=job.lock_token)
             except Exception:  # noqa: BLE001 - banco fora nao tira o job do worker
@@ -369,6 +444,8 @@ async def serve(settings: Settings, *, install_signals: Callable[[Worker], None]
             heartbeats=runtime.heartbeats,
             concurrency=settings.WORKER_CONCURRENCY,
             max_attempts=settings.MAX_JOB_ATTEMPTS,
+            domain_locks=runtime.domain_locks,
+            max_crawls_per_domain=settings.MAX_CONCURRENT_CRAWLS_PER_DOMAIN,
             scheduler=RunDueSchedulesUseCase(
                 schedules=runtime.schedules,
                 jobs=runtime.jobs,

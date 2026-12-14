@@ -16,6 +16,7 @@ from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.domain.ports.repositories import (
     ActivityLog,
     BenchmarkRepository,
+    IdempotencyKeys,
     JobRepository,
     PageNoteRepository,
     PageRepository,
@@ -107,6 +108,12 @@ def get_worker_heartbeats(request: Request) -> WorkerHeartbeats | None:
     return heartbeats
 
 
+def get_idempotency_keys(request: Request) -> IdempotencyKeys | None:
+    """Chaves `Idempotency-Key` ja usadas (CA-014.2). None antes do lifespan."""
+    keys: IdempotencyKeys | None = request.app.state.idempotency_keys
+    return keys
+
+
 def get_pdf_cache(request: Request) -> PdfCache:
     """Cache em disco dos PDFs exportados (CA-004.2)."""
     cache: PdfCache = request.app.state.pdf_cache
@@ -128,4 +135,5 @@ RecStatusRepositoryDep = Annotated[
     RecommendationStatusRepository, Depends(get_rec_status_repository)
 ]
 ActivityLogDep = Annotated[ActivityLog, Depends(get_activity_log)]
+IdempotencyKeysDep = Annotated[IdempotencyKeys | None, Depends(get_idempotency_keys)]
 LlmGatewayDep = Annotated[LlmGateway | None, Depends(get_llm_gateway)]

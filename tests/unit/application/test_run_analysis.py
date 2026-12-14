@@ -396,7 +396,13 @@ async def test_progresso_e_salvo_pagina_a_pagina() -> None:
 
 
 async def test_cancelamento_interrompe_o_laco() -> None:
-    """CA-012.1: job cancelado durante a analise para de processar."""
+    """CA-013.2: job cancelado durante a analise para e preserva o que analisou.
+
+    O worker le `cancelled_at` entre as paginas — aqui, a cada pagina, bem
+    dentro do limite de cinco da CA — e nao ha caminho em que ele volte a
+    gravar progresso depois disso: a pagina ja analisada fica, as seguintes nao
+    chegam a ser baixadas.
+    """
     jobs = InMemoryJobRepository()
     pages = InMemoryPageRepository()
     await jobs.add(Job(id="j1", url=SITE, auto_select=True))

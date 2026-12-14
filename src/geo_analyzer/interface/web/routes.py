@@ -16,11 +16,12 @@ from datetime import UTC, datetime
 from typing import Annotated
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from geo_analyzer.application.errors import (
     BenchmarkNotFound,
+    JobAlreadyFinished,
     JobNotAwaitingSelection,
     JobNotFound,
 )
@@ -41,6 +42,7 @@ from geo_analyzer.application.use_cases.benchmarks import (
     CreateBenchmarkUseCase,
     competitor_counts,
 )
+from geo_analyzer.application.use_cases.cancel_job import CancelJobUseCase
 from geo_analyzer.application.use_cases.compare_jobs import CompareJobsUseCase, is_comparable
 from geo_analyzer.application.use_cases.generate_rewrite import (
     GenerateRewriteUseCase,
@@ -78,6 +80,7 @@ from geo_analyzer.interface.deps import (
     ActivityLogDep,
     BenchmarkRepositoryDep,
     HostResolverDep,
+    IdempotencyKeysDep,
     JobRepositoryDep,
     LlmGatewayDep,
     NoteRepositoryDep,
@@ -190,6 +193,34 @@ LONG_NOTE_ERROR = (
 """Recusar e melhor que truncar: cortar no limite devolveria a tela dizendo que
 deu certo, com metade do que a pessoa escreveu jogada fora em silencio."""
 
+DEDUP_WINDOW_SECS = 5 * 60
+"""Janela da deduplicacao do `POST /analyze` (CA-014.1): 5 minutos.
+
+Conta do *inicio* do job, nao do fim: o que a CA recusa e a segunda submissao do
+mesmo formulario (duplo clique, F5, botao de voltar), e uma analise que ja
+terminou dentro da janela nao impede reanalisar — ela saiu do filtro de ativos.
+"""
+
+DEDUP_NOTICE = "Uma análise recente já está em andamento para esse site."
+"""Texto literal da CA-014.1, exibido na tela de progresso do job reaproveitado."""
+
+CANCELLED_NOTICE = "Análise cancelada pelo usuário"
+"""Texto literal da CA-013.3, no lugar do spinner da tela de progresso."""
+
+IDEMPOTENCY_HEADER = "Idempotency-Key"
+IDEMPOTENCY_REPLAYED_HEADER = "Idempotency-Replayed"
+IDEMPOTENCY_WINDOW_SECS = 24 * 3600
+"""Validade de uma `Idempotency-Key` (CA-014.2). A limpeza e da SPEC-021."""
+
+IDEMPOTENCY_KEY_MAX_CHARS = 255
+"""Tamanho da coluna. Chave maior e recusada, nao truncada: duas chaves
+diferentes cortadas no mesmo prefixo virariam a mesma chave, e a segunda
+requisicao receberia de volta o job da primeira."""
+
+LONG_IDEMPOTENCY_KEY_ERROR = (
+    f"O cabeçalho {IDEMPOTENCY_HEADER} passou de {IDEMPOTENCY_KEY_MAX_CHARS} caracteres."
+)
+
 BENCHMARK_POLL_SECS = 5
 """Intervalo com que a tela do benchmark se atualiza enquanto ha job em andamento
 (CA-009.2). Mais curto que isso so consulta o banco mais vezes: o passo de um
@@ -226,9 +257,11 @@ async def analyze(
     queue: QueueNotifierDep,
     settings: SettingsDep,
     resolver: HostResolverDep,
+    idempotency: IdempotencyKeysDep,
     url: Annotated[str, Form()],
     weight_profile: Annotated[str, Form()] = DEFAULT_PROFILE,
     auto_select: Annotated[bool, Form()] = False,
+    idempotency_key: Annotated[str | None, Header(alias=IDEMPOTENCY_HEADER)] = None,
 ) -> HTMLResponse | RedirectResponse:
     """Cria o job como `pending` e volta; quem o processa e o worker (CA-005.3).
 
@@ -238,8 +271,21 @@ async def analyze(
 
     `auto_select=true` pula a tela de selecao (CA-006.4). A escolha vai gravada
     no job porque quem descobre e o worker, possivelmente em outro processo.
+
+    Dois guardas impedem que o mesmo pedido vire dois jobs:
+
+    - `Idempotency-Key` repetida nas ultimas 24h devolve o job daquela chave,
+      com `Idempotency-Replayed: true` (CA-014.2). A validacao da URL acontece
+      antes, para que uma chave nova com URL invalida nao fique gravada;
+    - sem a chave, um job **ativo** para a mesma URL criado nos ultimos 5
+      minutos e reaproveitado, com `?dedup=true` na tela de progresso
+      (CA-014.1). A URL comparada e a normalizada, nao a digitada: `exemplo.com`
+      e `https://exemplo.com/` sao a mesma analise.
     """
     profile = weight_profile if weight_profile in available_profiles() else DEFAULT_PROFILE
+    chave = (idempotency_key or "").strip() or None
+    if chave is not None and len(chave) > IDEMPOTENCY_KEY_MAX_CHARS:
+        raise HTTPException(status_code=400, detail=LONG_IDEMPOTENCY_KEY_ERROR)
 
     try:
         normalized = await _validate(url, resolver=resolver, settings=settings)
@@ -258,6 +304,17 @@ async def analyze(
             status_code=400,
         )
 
+    if chave is not None and idempotency is not None:
+        repetida = await _replayed_job(jobs, idempotency, chave)
+        if repetida is not None:
+            return _progress_redirect(repetida, replayed=True)
+    elif (
+        recente := await jobs.active_for_url(normalized, within_secs=DEDUP_WINDOW_SECS)
+    ) is not None:
+        # CA-014.1: nenhum job novo, nenhuma linha no log — nada aconteceu alem
+        # de o usuario ter clicado duas vezes.
+        return _progress_redirect(recente, dedup=True)
+
     job = await jobs.add(
         Job(
             id=str(uuid.uuid4()),
@@ -268,17 +325,37 @@ async def analyze(
             created_at=datetime.now(UTC),
         )
     )
+    if chave is not None and idempotency is not None:
+        # Grava a chave depois do `add`: `remember` devolve o job que vale, que e
+        # o de outra requisicao se ela gravou a mesma chave primeiro. Nesse caso
+        # este job fica orfao na lista (criado e nunca processado seria pior:
+        # dois jobs rodando o mesmo crawl), entao ele e removido antes de
+        # redirecionar para o original.
+        vencedor = await idempotency.remember(chave, job_id=job.id)
+        if vencedor != job.id:
+            await jobs.delete(job.id)
+            original = await jobs.get(vencedor)
+            if original is not None:
+                return _progress_redirect(original, replayed=True)
     # CA-010.4: uma linha por analise criada. Registrado depois do `add`, nao
     # antes: um job que nao chegou a ser gravado nao aconteceu, e o log existe
     # para contar o que aconteceu.
     await _log_job_created(activity, job, origin="manual")
     if queue is not None:
         queue.notify()
-    return RedirectResponse(f"/jobs/{job.id}/progress", status_code=303)
+    # Sem `replayed`: a chave foi usada agora pela primeira vez, e este job e
+    # original. `Idempotency-Replayed: true` so sai na repeticao dela.
+    return _progress_redirect(job)
 
 
 @router.get("/jobs/{job_id}/progress")
-async def progress(request: Request, job_id: str, jobs: JobRepositoryDep) -> HTMLResponse:
+async def progress(
+    request: Request,
+    job_id: str,
+    jobs: JobRepositoryDep,
+    dedup: Annotated[bool, Query()] = False,
+) -> HTMLResponse:
+    """Tela de acompanhamento. `?dedup=true` anuncia o reaproveitamento (CA-014.1)."""
     job = await _require_job(jobs, job_id)
     return templates.TemplateResponse(
         request,
@@ -288,6 +365,8 @@ async def progress(request: Request, job_id: str, jobs: JobRepositoryDep) -> HTM
             "steps": STEPS,
             "step_order": [step for step, _ in STEPS],
             "status_labels": STATUS_LABELS,
+            "dedup_notice": DEDUP_NOTICE if dedup else None,
+            "cancelled_notice": CANCELLED_NOTICE,
         },
     )
 
@@ -886,6 +965,25 @@ async def export_benchmark(
     )
 
 
+@router.post("/jobs/{job_id}/cancel", response_model=None)
+async def cancel_job(job_id: str, jobs: JobRepositoryDep) -> RedirectResponse:
+    """CA-013.1: cancela o job ativo e volta para o dashboard dele.
+
+    Volta para o dashboard, e nao para a tela de progresso: o job parou, e o que
+    interessa a partir dai e o que ele chegou a analisar antes de parar
+    (CA-013.2). Job ja terminado devolve 400 — o botao nem aparece nesse caso, e
+    um `POST` fora de hora nao pode reescrever `cancelled_at` de um job que
+    concluiu.
+    """
+    try:
+        await CancelJobUseCase(jobs=jobs).execute(job_id)
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail="job nao encontrado") from exc
+    except JobAlreadyFinished as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return RedirectResponse(f"/jobs/{job_id}", status_code=303)
+
+
 @router.post("/jobs/{job_id}/delete")
 async def delete_job(
     job_id: str,
@@ -1163,6 +1261,43 @@ async def _log_job_created(activity: ActivityLogDep, job: Job, *, origin: str) -
         job.id,
         details={"url": job.url, "weight_profile": job.weight_profile, "origin": origin},
     )
+
+
+def _progress_redirect(
+    job: Job, *, dedup: bool = False, replayed: bool = False
+) -> RedirectResponse:
+    """Manda para a tela de progresso do job, marcando por que ele e esse.
+
+    `dedup=true` faz a tela exibir o aviso da CA-014.1; o header da CA-014.2 vai
+    na resposta para quem chamou por script — o navegador segue o redirect e
+    nunca o le, mas e nele que a repeticao da chave e verificavel.
+    """
+    destino = f"/jobs/{job.id}/progress"
+    if dedup:
+        destino = f"{destino}?dedup=true"
+    headers = {IDEMPOTENCY_REPLAYED_HEADER: "true"} if replayed else None
+    return RedirectResponse(destino, status_code=303, headers=headers)
+
+
+async def _replayed_job(
+    jobs: JobRepositoryDep, idempotency: IdempotencyKeysDep, key: str
+) -> Job | None:
+    """O job daquela `Idempotency-Key`, se ela vale e o job ainda existe.
+
+    Chave que aponta para um job excluido e liberada: nao ha "job original" para
+    devolver, e mante-la faria toda repeticao dela apontar para um job que nao
+    existe mais.
+    """
+    if idempotency is None:
+        return None
+    job_id = await idempotency.job_for(key, within_secs=IDEMPOTENCY_WINDOW_SECS)
+    if job_id is None:
+        return None
+    job = await jobs.get(job_id)
+    if job is None:
+        await idempotency.forget(key)
+        return None
+    return job
 
 
 def _note_problem(texto: str) -> str | None:

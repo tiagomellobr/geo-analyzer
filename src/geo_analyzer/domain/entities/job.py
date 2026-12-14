@@ -16,6 +16,7 @@ from types import MappingProxyType
 
 from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.errors import EmptySelection, InvalidStatusTransition
+from geo_analyzer.domain.url_policy import crawl_domain
 
 JOB_LEASE_SECS = 300
 """Validade do lease de um job assumido: 5 minutos (CA-011.3).
@@ -30,6 +31,9 @@ ATTEMPTS_EXHAUSTED = (
     "sem concluir. Nenhum worker vai assumi-lo de novo."
 )
 """Mensagem do job reprovado por esgotamento de tentativas (CA-011.5)."""
+
+DOMAIN_WAIT_MESSAGE = "Aguardando slot de crawl para {domain}..."
+"""Texto literal da CA-012.2, emitido no SSE enquanto o job espera o slot."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,14 +83,23 @@ _INTERRUPTIONS = frozenset({JobStatus.FAILED, JobStatus.CANCELLED})
 ALLOWED_TRANSITIONS: Mapping[JobStatus, frozenset[JobStatus]] = MappingProxyType(
     {
         JobStatus.PENDING: frozenset({JobStatus.DISCOVERING}) | _INTERRUPTIONS,
-        JobStatus.DISCOVERING: frozenset({JobStatus.SELECTING}) | _INTERRUPTIONS,
+        # `discovering -> queued_domain_limit`: o worker assume o job e so
+        # entao descobre que o dominio esta no limite. A descoberta ja baixa
+        # sitemap e robots.txt do site, e com `auto_select` o mesmo passo segue
+        # direto para o crawl — esperar so a partir de `selecting` deixaria de
+        # fora justamente o caminho automatico da CA-006.4.
+        JobStatus.DISCOVERING: (
+            frozenset({JobStatus.SELECTING, JobStatus.QUEUED_DOMAIN_LIMIT}) | _INTERRUPTIONS
+        ),
         JobStatus.SELECTING: (
             frozenset({JobStatus.CRAWLING, JobStatus.QUEUED_DOMAIN_LIMIT}) | _INTERRUPTIONS
         ),
         JobStatus.QUEUED_DOMAIN_LIMIT: (
             frozenset({JobStatus.CRAWLING, JobStatus.PENDING}) | _INTERRUPTIONS
         ),
-        JobStatus.CRAWLING: frozenset({JobStatus.ANALYZING}) | _INTERRUPTIONS,
+        JobStatus.CRAWLING: (
+            frozenset({JobStatus.ANALYZING, JobStatus.QUEUED_DOMAIN_LIMIT}) | _INTERRUPTIONS
+        ),
         # analyzing -> completed cobre tanto o sucesso limpo quanto a conclusao
         # com aviso (CA-003.2), que nao e falha.
         JobStatus.ANALYZING: frozenset({JobStatus.COMPLETED}) | _INTERRUPTIONS,
@@ -150,6 +163,23 @@ class Job:
         return self.status is JobStatus.SELECTING and self.pages_list is None
 
     @property
+    def domain(self) -> str:
+        """Host do site, chave do limite de crawls simultaneos (CA-012.1)."""
+        return crawl_domain(self.url)
+
+    @property
+    def domain_wait_message(self) -> str | None:
+        """Texto da CA-012.2 enquanto o job espera slot; None fora dessa espera.
+
+        Mora na entidade, e nao no template, porque quem precisa dele primeiro e
+        o SSE: a CA-012.2 pede a frase *no stream*, e a tela de progresso so a
+        repete.
+        """
+        if self.status is not JobStatus.QUEUED_DOMAIN_LIMIT:
+            return None
+        return DOMAIN_WAIT_MESSAGE.format(domain=self.domain or self.url)
+
+    @property
     def ready_for_analysis(self) -> bool:
         """A selecao esta gravada e o job espera um worker para analisar."""
         return self.status is JobStatus.SELECTING and self.pages_list is not None
@@ -207,6 +237,27 @@ class Job:
         if self.pages_list is None:
             raise InvalidStatusTransition("job sem selecao de paginas nao pode ser analisado")
         return replace(self.transition_to(JobStatus.CRAWLING, now=now), attempts=self.attempts + 1)
+
+    def waiting_for_domain_slot(self, *, until: datetime, now: datetime | None = None) -> Job:
+        """Para o job em `queued_domain_limit` ate `until` (CA-012.1).
+
+        `locked_until` passa a significar "nao tente de novo antes disto": o job
+        continua sem dono (`lock_token` vazio) e a fila so volta a olhar para
+        ele quando o prazo vence. Reusar a mesma coluna evita uma segunda
+        agenda de espera no schema, e a consulta da fila ja a compara com o
+        relogio do banco.
+
+        A tentativa **nao** conta: `claim_next_ready` ja incrementou `attempts`
+        ao assumir o job, e sem desfazer isso um dominio ocupado gastaria as
+        `MAX_JOB_ATTEMPTS` em esperas de 30s e reprovaria um job que nunca
+        chegou a ser processado (CA-011.5).
+        """
+        return replace(
+            self.transition_to(JobStatus.QUEUED_DOMAIN_LIMIT, now=now),
+            attempts=max(0, self.attempts - 1),
+            locked_until=until,
+            lock_token=None,
+        )
 
     def leased(self, *, token: str, until: datetime) -> Job:
         """Grava o lease da assuncao: `token` e ate quando ele vale (CA-011.3).

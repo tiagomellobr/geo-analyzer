@@ -29,11 +29,11 @@
 | Fase 9 | Benchmark Competitivo | **7/7** | `concluída` ✔ |
 | Fase 10 | Anotações e Acompanhamento | **5/5** | `concluída` ✔ |
 | Fase 11 | Fila de Jobs e Workers | **7/7** | `concluída` ✔ (T-011.2, T-011.4 e T-011.7 saíram adiantadas na Fase 5; a fila ganhou o segundo estado pronto na Fase 6) |
-| Fase 12 | Controle de Crawling e Cancelamento | 0/11 | `não iniciada` |
+| Fase 12 | Controle de Crawling e Cancelamento | **11/11** | `concluída` ✔ (T-013.1 sem migração: `jobs.cancelled_at` existe desde a `0001_initial`; CA-014.2 fecha na Fase 13, com a rota da SPEC-015) |
 | Fase 13 | API Local e Webhooks | 0/13 | `não iniciada` |
-| Fase 14 | Observabilidade e Manutenção | 2/20 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela) |
+| Fase 14 | Observabilidade e Manutenção | 2/21 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela; T-021.6 acrescentada na Fase 12, com `domain_locks`) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **86/145** | — |
+| **Total** | — | **97/146** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -1115,51 +1115,112 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-012 — Controle de Concorrência por Domínio
 
-- [ ] **T-012.1** Criar migração `0010_domain_locks` (`domain_locks(domain PK, job_id, acquired_at, expires_at)`)
-  - _Critério:_ migração sem erro
+- [x] **T-012.1** Criar migração `0010_domain_locks` (`domain_locks(domain, slot, job_id, acquired_at, expires_at)`)
+  - Chave primária **composta** `(domain, slot)`, não só `domain`: com uma linha por domínio, `MAX_CONCURRENT_CRAWLS_PER_DOMAIN=2` não teria onde registrar o segundo job permitido e a variável da CA-005.6 viraria enfeite. Com o default 1, a tabela tem exatamente um registro por domínio (`slot = 0`), que é o desenho descrito na spec — a divergência está declarada na SPEC-012
+  - Sem FK para `jobs`: o registro é um lock operacional, não um dado da análise. Com CASCADE, excluir uma análise mexeria no lock de um crawl em andamento; com RESTRICT, a exclusão da CA-001.10 falharia até o lock vencer
+  - Índice em `expires_at` para a limpeza de locks vencidos (SPEC-021); a tomada do slot é sempre por chave primária
+  - _Critério:_ migração sem erro — `alembic upgrade head` aplicado sobre o banco de desenvolvimento com dados, `downgrade`/`upgrade` fecham o ciclo e `alembic check` não acusa divergência entre modelos e migrações
 
-- [ ] **T-012.2** Implementar `acquire_domain_lock()` / `release_domain_lock()`
-  - `INSERT ... ON CONFLICT (domain) DO UPDATE ... WHERE domain_locks.expires_at < now()`; retorna se adquiriu
-  - _Critério:_ CA-012.1 — dois workers no mesmo domínio: apenas um adquire
+- [x] **T-012.2** Implementar `acquire_domain_lock()` / `release_domain_lock()` (`SqlDomainLocks`)
+  - `INSERT ... ON CONFLICT (domain, slot) DO UPDATE ... WHERE domain_locks.expires_at < now() OR domain_locks.job_id = :job_id`, com `RETURNING slot` — é o `RETURNING` que diz se a linha é nossa: `rowcount = 0` não distinguiria "slot ocupado" de "nada mudou"
+  - A cláusula `OR job_id = :job_id` torna a tomada idempotente para o mesmo job: a segunda passada de worker do mesmo job (CA-006.3) retoma o próprio slot em vez de esperar por si mesma
+  - `release` só apaga o slot do próprio job; `renew` só empurra o vencimento do próprio job. Todos os prazos saem do `now()` do banco, a mesma fonte que o `WHERE` compara
+  - _Critério:_ CA-012.1 — dois workers no mesmo domínio: apenas um adquire (`test_dois_workers_no_mesmo_dominio_so_um_adquire`, contra PostgreSQL real), mais `test_limite_de_dois_aceita_dois_jobs_e_recusa_o_terceiro`, `test_o_mesmo_job_retoma_o_proprio_slot`, `test_release_so_apaga_o_slot_do_proprio_job` e `test_dominios_diferentes_tem_slots_independentes`
 
-- [ ] **T-012.3** Integrar locks no `worker_loop`
-  - Antes do crawl adquire; se falhar, status `queued_domain_limit` e requeue com `locked_until = now() + 30s`; libera ao final (sucesso, falha ou cancelamento)
-  - _Critério:_ CA-012.3 — job travado por timeout libera o slot
+- [x] **T-012.3** Integrar locks no `worker_loop`
+  - `Worker.process_next` toma o slot depois do claim e antes de chamar o runner; sem slot, `wait_for_domain_slot` grava `queued_domain_limit` com `locked_until = now() + 30s` (`DOMAIN_RETRY_SECS`) e o consumidor segue para o próximo job da fila, em vez de ficar parado
+  - A espera reusa `locked_until` como "não tente antes disto": `queued_domain_limit` virou o **terceiro estado pronto** de `claim_next_ready`, ao lado de `pending` e `selecting` com `pages_list`. Assim a volta não precisou de um laço próprio, e o job retomado passa pelo mesmo caminho de sempre (`returned_to_queue` escolhe entre `pending` e `selecting`, preservando a seleção do usuário)
+  - A espera **não** gasta tentativa: `claim_next_ready` já havia incrementado `attempts`, e `waiting_for_domain_slot` desfaz o incremento. Sem isso, um domínio ocupado gastaria `MAX_JOB_ATTEMPTS` em esperas de 30s e reprovaria um job que nunca chegou a rodar (CA-011.5)
+  - O slot vence junto com o lease do job e é renovado pelo mesmo tique de heartbeat; é liberado no `finally` de `process_next`, antes do lease — conclusão, falha, cancelamento ou encerramento do worker
+  - Falha de banco na tomada conta como "sem slot": o job espera 30s e tenta de novo, o que é mais seguro do que crawlear sem saber quantos workers estão no mesmo site
+  - _Critério:_ CA-012.3 — job travado por timeout libera o slot (`test_slot_vencido_e_tomado_pelo_proximo_job`, `test_slot_vencido_e_tomado_automaticamente` e `test_renew_empurra_o_vencimento_do_slot` no banco real), mais `test_slot_e_devolvido_quando_o_job_falha`, `test_slot_e_devolvido_quando_o_worker_encerra` e `test_heartbeat_renova_o_slot_junto_com_o_lease`. CA-012.1 de ponta a ponta no worker: `test_dois_jobs_do_mesmo_dominio_nao_crawleiam_juntos`, `test_limite_maior_que_um_libera_o_segundo_job`, `test_espera_por_slot_nao_gasta_tentativa` e, no banco, `test_job_sem_slot_espera_e_volta_para_a_fila_no_prazo` e `test_job_com_selecao_volta_da_espera_para_a_analise`
 
-- [ ] **T-012.4** Emitir mensagem de espera no SSE
-  - `"Aguardando slot de crawl para <domínio>..."` enquanto bloqueado
-  - _Critério:_ CA-012.2 verificado no stream
+- [x] **T-012.4** Emitir mensagem de espera no SSE
+  - `Job.domain_wait_message` devolve `"Aguardando slot de crawl para <domínio>..."` **só** em `queued_domain_limit`; o payload do SSE a carrega em `domain_wait_message`, e a tela de progresso a mostra (e a apaga sozinha quando o slot aparece)
+  - A mensagem mora na entidade, não no template: quem precisa dela primeiro é o stream, porque é lá que a CA-012.2 a pede
+  - O stream **não** encerra nessa espera, ao contrário do que faz em `selecting`: dali o job sai sozinho, assim que outro worker liberar o domínio, e é justamente enquanto ele espera que a tela precisa dizer por que nada acontece
+  - _Critério:_ CA-012.2 verificado no stream — `test_payload_do_sse_anuncia_a_espera_por_slot` e `test_payload_do_sse_sem_espera_nao_tem_aviso` (o payload é exatamente o que o SSE emite; abrir o stream de um job em espera não retornaria nunca, porque ele não é terminal), mais `test_progresso_mostra_a_espera_por_slot` na tela
 
 ### SPEC-013 — Cancelamento Manual de Jobs
 
-- [ ] **T-013.1** Criar migração `0011_job_cancel` (`jobs.cancelled_at TIMESTAMPTZ`)
-  - _Critério:_ migração sem erro
+- [x] **T-013.1** ~~Criar migração `0011_job_cancel`~~ — nada a fazer: `jobs.cancelled_at` existe desde a `0001_initial`
+  - A coluna, o status `cancelled` e as transições de todo status ativo para ele nasceram com o schema (Fase 1). Uma revisão vazia só para ocupar o número não mudaria nenhum banco e esconderia esse fato; o número fica registrado como não usado aqui e na SPEC-013, e a cadeia vai da `0010_domain_locks` direto para a `0012_idempotency` — mesmo tratamento dado a `jobs.attempts` na `0009`
+  - _Critério:_ migração sem erro — satisfeito pelo schema existente; `alembic check` limpo confirma que não falta coluna nenhuma
 
-- [ ] **T-013.2** Implementar `POST /jobs/{id}/cancel`
-  - Cancela nos status ativos listados na CA-013.1; `400` se terminal
-  - _Critério:_ CA-013.1 verificado para cada status
+- [x] **T-013.2** Implementar `POST /jobs/{id}/cancel`
+  - `CancelJobUseCase` marca `cancelled` (e `cancelled_at`) em qualquer status ativo e levanta `JobAlreadyFinished` em terminal; a rota traduz em `303` para o dashboard do job e `400`
+  - Volta para o dashboard, e não para a tela de progresso: o job parou, e o que interessa a partir dali é o que ele chegou a analisar
+  - Cancelar um job já cancelado é `400`, não operação sem efeito: reescrever `cancelled_at` apagaria a hora em que o usuário de fato cancelou
+  - _Critério:_ CA-013.1 verificado para cada status — `test_cancelar_redireciona_para_o_dashboard` (6 status ativos, um por parâmetro) e `test_cancelar_job_terminal_devolve_400` (3 terminais), mais os unitários do caso de uso em `tests/unit/application/test_cancel_job.py`
 
-- [ ] **T-013.3** Verificar cancelamento no worker
-  - Checa `cancelled_at` a cada 5 páginas; para o loop, libera lock de domínio, preserva páginas analisadas
-  - _Critério:_ CA-013.2 — job para em até 5 páginas após o cancelamento
+- [x] **T-013.3** Verificar cancelamento no worker
+  - `RunAnalysisUseCase._process` relê o job **antes de cada página** (não a cada cinco): a consulta já acontece nesse ponto do laço, para gravar o progresso, e checar antes de cada download é mais barato do que baixar uma página que ninguém vai ler
+  - Detectado o cancelamento, o laço para, o job não é levado a `completed` e as páginas já analisadas ficam; o slot de domínio é liberado no `finally` de `process_next`
+  - Como todo terminal, `cancelled` solta o lease no mesmo `save`. Isso não entrega o job a outro worker (nenhum terminal é candidato ao claim) e a renovação recusada já tinha tratamento: o worker reconsulta o job, vê que terminou e não anuncia reassunção nenhuma (CA-011.3)
+  - _Critério:_ CA-013.2 — job para em até 5 páginas após o cancelamento (`test_cancelamento_interrompe_o_laco`: para na página seguinte e preserva a analisada), liberação do slot em `test_slot_e_devolvido_quando_o_job_falha`/`test_slot_e_devolvido_quando_o_worker_encerra` e, no banco, `test_job_cancelado_nao_volta_para_a_espera`
 
-- [ ] **T-013.4** Atualizar UI para `cancelled`
-  - Badge cinza "Cancelado"; mensagem na tela de progresso; botão "Cancelar" durante a execução
-  - _Critério:_ CA-013.3 verificado
+- [x] **T-013.4** Atualizar UI para `cancelled`
+  - Badge cinza "Cancelado" na lista de análises recentes, no histórico do domínio e no cabeçalho do resultado; "Análise cancelada pelo usuário" na tela de progresso, no lugar do andamento; botão "Cancelar" enquanto o job está ativo, some ao terminar (o JS esconde o botão quando o SSE anuncia estado terminal)
+  - Cinza de propósito: cancelado não é falha (🔴) nem aviso (⚠️) — a análise parou porque alguém mandou parar
+  - _Critério:_ CA-013.3 verificado — `test_lista_marca_o_job_cancelado_com_badge_cinza`, `test_progresso_de_job_cancelado_mostra_a_mensagem`, `test_progresso_de_job_ativo_tem_botao_cancelar` e `test_status_sse_de_job_cancelado_encerra_o_stream`
 
 ### SPEC-014 — Deduplicação e Idempotência
 
-- [ ] **T-014.1** Implementar deduplicação de 5 min em `POST /analyze`
-  - Job ativo para a mesma URL nos últimos 5 min → redirect `?dedup=true` com banner
-  - _Critério:_ CA-014.1 — dois POSTs seguidos criam um único job
+- [x] **T-014.1** Implementar deduplicação de 5 min em `POST /analyze`
+  - `JobRepository.active_for_url(url, within_secs=300)` consulta o índice `(url, created_at)` com o corte de tempo do banco; havendo job ativo, a rota redireciona para `?dedup=true` e **não** cria job nem registra linha no log de atividades — nada aconteceu além de um clique repetido
+  - A URL comparada é a normalizada, não a digitada: `exemplo.com` e `https://exemplo.com/` são o mesmo pedido. Job já terminado não deduplica: o que a CA recusa é a segunda submissão do formulário, não a reanálise
+  - _Critério:_ CA-014.1 — dois POSTs seguidos criam um único job (`test_dois_posts_seguidos_criam_um_job_so`), mais `test_dedup_compara_a_url_normalizada`, `test_job_terminado_nao_impede_reanalise`, `test_sites_diferentes_nao_se_deduplicam`, `test_tela_do_job_reaproveitado_explica_o_porque` e, no banco, `test_active_for_url_*`
 
-- [ ] **T-014.2** Criar migração `0012_idempotency` e implementar `Idempotency-Key`
-  - `idempotency_keys(key PK, job_id, created_at)`; replay devolve `200` + `Idempotency-Replayed: true`
-  - _Critério:_ CA-014.2 — mesma chave enviada 10× cria 1 job
+- [x] **T-014.2** Criar migração `0012_idempotency` e implementar `Idempotency-Key`
+  - Tabela `idempotency_keys(key PK, job_id, created_at)` + `SqlIdempotencyKeys`: `remember` é `INSERT ... ON CONFLICT DO NOTHING` e devolve o job **que vale** — com `DO UPDATE`, dez requisições simultâneas com a mesma chave criariam dez jobs e a tabela guardaria só o último
+  - `POST /analyze` aceita o cabeçalho: repetição dentro de 24h devolve o job original com `Idempotency-Replayed: true`; chave acima de 255 caracteres é `400` (truncar faria duas chaves virarem a mesma); chave que aponta para job excluído é liberada, porque "o job original" não existe mais
+  - **Parcial, por dependência declarada:** a CA-014.2 descreve `POST /api/v1/jobs`, rota da SPEC-015 (Fase 13). Falta só o que não existe sem ela: o par `202` (criação) / `200` (replay) — em `/analyze`, rota de formulário, os dois casos são `303`. A T-015.3 acopla o mesmo repositório à rota nova e fecha a CA
+  - _Critério:_ CA-014.2 — mesma chave enviada 10× cria 1 job (`test_mesma_chave_de_idempotencia_dez_vezes_cria_um_job`, com o cabeçalho de replay em todas as repetições e ausente na primeira; `test_mesma_chave_dez_vezes_guarda_um_job_so` no banco real), mais `test_chave_diferente_cria_job_novo`, `test_chave_de_job_excluido_e_liberada`, `test_chave_longa_demais_e_recusada`, `test_url_invalida_com_chave_nao_grava_a_chave` e `test_chave_fora_da_janela_nao_e_replay`
 
-- [ ] **T-014.3** Garantir não-reprocessamento de páginas
-  - Índice único em `pages(job_id, url)`; worker pula página já existente e incrementa o contador
-  - _Critério:_ CA-014.3 — restart no meio da análise não duplica páginas
+- [x] **T-014.3** Garantir não-reprocessamento de páginas
+  - Constraint `uq_pages_job_url` em `pages(job_id, url)`; a migração apaga duplicatas anteriores antes de criá-la, mantendo a linha mais antiga de cada par — é a que anotações, status e sugestões de reescrita já referenciam
+  - O worker já pulava página existente e contava o progresso (`PageRepository.exists`, Fase 1), e as URLs descobertas e ignoradas já eram `ON CONFLICT DO NOTHING` (Fases 3 e 6). O que faltava era a garantia no schema: o pulo depende de o worker lembrar de perguntar
+  - _Critério:_ CA-014.3 — restart no meio da análise não duplica páginas (`test_pagina_repetida_no_mesmo_job_e_recusada_pelo_schema`, `test_a_mesma_url_em_jobs_diferentes_continua_valendo`, somados aos testes de retomada da Fase 11 que já exercem o restart com banco real)
+
+> **Estado:** 11/11 — fase concluída. 1352 testes passando (`make check` limpo: ruff, mypy strict e
+> suíte inteira), 71 deles novos nesta fase: unitários do domínio, do caso de uso de cancelamento e do worker
+> (slots de crawl), integração com PostgreSQL real para `domain_locks`, `idempotency_keys`, a espera
+> na fila e a unicidade de `pages(job_id, url)`, e testes de borda HTTP para cancelamento,
+> deduplicação e `Idempotency-Key`.
+>
+> **Decisões tomadas na fase:**
+>
+> 1. **Chave composta `(domain, slot)` em vez de `domain PK`.** Divergência declarada na SPEC-012:
+>    com uma linha por domínio, `MAX_CONCURRENT_CRAWLS_PER_DOMAIN=2` não teria onde registrar o
+>    segundo job permitido, e a CA-012.1 ("no máximo N") não seria verificável acima de 1. Com o
+>    default 1 o schema é exatamente o descrito: uma linha por domínio.
+> 2. **A espera por slot reusa `locked_until`.** `queued_domain_limit` virou o terceiro estado
+>    pronto da fila, com `locked_until` lido como "não tente antes disto". A alternativa — uma
+>    coluna `retry_at` e um laço que devolvesse o job à fila — acrescentaria agenda e varredura
+>    para repetir o que a consulta da fila já faz, comparando a mesma coluna com o mesmo `now()`.
+> 3. **Esperar não é tentar.** `waiting_for_domain_slot` desfaz o `attempts` que o claim
+>    incrementou. Sem isso, três esperas de 30s em um domínio ocupado reprovariam, por
+>    `MAX_JOB_ATTEMPTS`, um job que nunca chegou a baixar uma página — e a mensagem de falha diria
+>    "esgotou as tentativas de processamento", que seria falso.
+> 4. **O slot de domínio vence e renova junto com o lease do job.** Um prazo próprio exigiria um
+>    segundo heartbeat e teria o mesmo dono; assim, o worker que morre para de renovar os dois ao
+>    mesmo tempo, e um crawl mais longo que o prazo continua dono do slot.
+> 5. **A `0011` não foi criada.** `jobs.cancelled_at` existe desde a `0001_initial`. Uma revisão
+>    vazia para ocupar o número não mudaria banco nenhum e esconderia isso de quem lê a cadeia;
+>    o número fica registrado como não usado, como já se fez com `jobs.attempts` na `0009`.
+> 6. **Cancelar é marcar, não mandar parar.** Quem processa o job pode ser outro processo, em outra
+>    máquina, e não há canal para interrompê-lo. A rota grava `cancelled` e responde na hora; o
+>    worker lê a marca entre as páginas, para e solta o slot. Por isso o cancelamento é verificado
+>    **antes de cada página**, e não a cada cinco: a consulta já estava ali, para gravar progresso.
+> 7. **Cancelamento não gera linha no log de atividades.** A CA-010.4 enumera as ações registradas,
+>    e cancelamento não está entre elas; acrescentar uma sétima ação mudaria o contrato da SPEC-010
+>    por conta própria. O que o cancelamento deixa gravado é `cancelled_at`, no próprio job.
+> 8. **Chave de idempotência repetida não sobrescreve.** `ON CONFLICT DO NOTHING` + leitura na mesma
+>    transação: quem perde a corrida recebe de volta o job de quem ganhou e descarta o seu. Com
+>    `DO UPDATE`, dez requisições simultâneas com a mesma chave criariam dez jobs — o oposto da CA.
+> 9. **Chave longa demais é recusada, não truncada.** Cortar em 255 faria duas chaves diferentes com
+>    o mesmo prefixo virarem a mesma chave, e a segunda requisição receberia o job da primeira.
+>    Mesma régua da anotação acima do limite, na Fase 10.
 
 ---
 
@@ -1309,9 +1370,14 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - Entra em `run_cleanup` (`make cleanup`) e na linha de resumo; o agendamento diário é a T-021.5
   - _Critério:_ CA-021.4 verificado contra o PostgreSQL — job terminado há 31 dias perde as URLs, o de 29 dias e o em `selecting` mantêm, e `pages_list` sobrevive
 
+- [ ] **T-021.6** Implementar `cleanup_domain_locks()` (vencidos) _(acrescentada pela Fase 12, com a tabela)_
+  - `DELETE FROM domain_locks WHERE expires_at < now()`, pelo índice `ix_domain_locks_expires_at`
+  - Não corrige bug nenhum: o lock vencido já é **tomado** pelo próximo job do mesmo domínio (CA-012.3) e nunca bloqueia nada. A linha só sobra para um domínio que não for crawleado de novo
+  - _Critério:_ CA-021.8 verificado
+
 - [ ] **T-021.5** Agendar as rotinas no loop do worker e expor `make cleanup`
   - `make cleanup` já existe desde a Fase 5 (llm_cache + PDFs expirados, linha de log da CA-021.5); falta o agendamento no worker e as rotinas novas
-  - Intervalos: `llm_cache` semanal, `webhook_deliveries` diário, `idempotency_keys` a cada hora, `discovered_urls` diário
+  - Intervalos: `llm_cache` semanal, `webhook_deliveries` diário, `idempotency_keys` a cada hora, `discovered_urls` diário, `domain_locks` diário
   - Cada rotina loga a contagem removida
   - _Critério:_ CA-021.5 e CA-021.7 verificados; CA-021.6 verificado por inspeção — jobs, páginas, critérios, notas, agendamentos e benchmarks intactos
 
@@ -1392,7 +1458,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | T-018.1 – T-018.4 | SPEC-018 | 14 | CA-018.1 – CA-018.4 |
 | T-019.1 – T-019.4 | SPEC-019 | 14 | CA-019.1 – CA-019.3 |
 | T-020.1 – T-020.4 | SPEC-020 | 14 | CA-020.1 – CA-020.5 |
-| T-021.1 – T-021.5 | SPEC-021 | 14 | CA-021.1 – CA-021.7 |
+| T-021.1 – T-021.6 | SPEC-021 | 14 | CA-021.1 – CA-021.8 |
 | T-022.1 – T-022.9 | SPEC-022 | 15 | CA-022.1 – CA-022.9 |
 
 ---
@@ -1429,9 +1495,9 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | `0007_benchmarks` | SPEC-009 | `benchmarks`, `benchmark_competitors` |
 | `0008_notes_status_activity` | SPEC-010 | `page_notes`, `recommendation_status`, `activity_log` |
 | `0009_job_queue` | SPEC-011 | `jobs.locked_until/lock_token` (`attempts` já existe; `worker_heartbeats` foi para a `0016`) |
-| `0010_domain_locks` | SPEC-012 | `domain_locks` |
-| `0011_job_cancel` | SPEC-013 | `jobs.cancelled_at` |
-| `0012_idempotency` | SPEC-014 | `idempotency_keys`, índice único `pages(job_id,url)` |
+| `0010_domain_locks` | SPEC-012 | `domain_locks(domain, slot, job_id, acquired_at, expires_at)` — **criada** na Fase 12, encadeada após `0009_job_queue`; chave composta `(domain, slot)`, divergência declarada na SPEC-012 |
+| ~~`0011_job_cancel`~~ | SPEC-013 | `jobs.cancelled_at` — **não criada**: a coluna existe desde a `0001_initial`. Número registrado como não usado; a cadeia vai da `0010` direto para a `0012` |
+| `0012_idempotency` | SPEC-014 | `idempotency_keys`, constraint única `uq_pages_job_url` em `pages(job_id,url)` — **criada** na Fase 12, encadeada após `0010_domain_locks`; apaga duplicatas anteriores antes de criar a constraint |
 | `0013_webhooks` | SPEC-016 | `webhooks`, `webhook_deliveries` |
 | `0014_visibility_simulation` | SPEC-022 | `simulations`, `simulation_sources`, `simulation_runs`, `simulation_scores` |
 | `0015_skipped_urls` | SPEC-003 | `job_skipped_urls` — criada na Fase 3 com o próximo número livre, encadeada após `0001_initial` |

@@ -63,6 +63,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.rec_status_repository = runtime.rec_status
         app.state.activity_log = runtime.activity
         app.state.worker_heartbeats = runtime.heartbeats
+        app.state.domain_locks = runtime.domain_locks
+        app.state.idempotency_keys = runtime.idempotency
         app.state.analysis_runner = runtime.runner
         app.state.host_resolver = SystemHostResolver()
 
@@ -74,6 +76,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 heartbeats=runtime.heartbeats,
                 concurrency=settings.WORKER_CONCURRENCY,
                 max_attempts=settings.MAX_JOB_ATTEMPTS,
+                domain_locks=runtime.domain_locks,
+                max_crawls_per_domain=settings.MAX_CONCURRENT_CRAWLS_PER_DOMAIN,
                 scheduler=RunDueSchedulesUseCase(
                     schedules=runtime.schedules,
                     jobs=runtime.jobs,
@@ -113,6 +117,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.pdf_cache = PdfCache.from_settings(settings)
     app.state.worker = None
     app.state.worker_heartbeats = None
+    app.state.idempotency_keys = None
     app.state.schedule_repository = None
     app.state.rewrite_repository = None
     app.state.benchmark_repository = None

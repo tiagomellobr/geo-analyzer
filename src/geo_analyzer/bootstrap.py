@@ -22,6 +22,8 @@ from geo_analyzer.infrastructure.db.engine import create_engine, create_session_
 from geo_analyzer.infrastructure.db.repositories import (
     SqlActivityLog,
     SqlBenchmarkRepository,
+    SqlDomainLocks,
+    SqlIdempotencyKeys,
     SqlJobRepository,
     SqlPageNoteRepository,
     SqlPageRepository,
@@ -65,6 +67,10 @@ class Runtime:
     rec_status: SqlRecommendationStatusRepository
     activity: SqlActivityLog
     heartbeats: SqlWorkerHeartbeats
+    domain_locks: SqlDomainLocks
+    """Slots de crawl simultaneo por dominio (SPEC-012)."""
+    idempotency: SqlIdempotencyKeys
+    """Chaves `Idempotency-Key` ja usadas (CA-014.2)."""
     llm_gateway: LlmGateway
     model_check: ModelCheck
     runner: AnalysisRunner
@@ -102,6 +108,8 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
             rec_status=SqlRecommendationStatusRepository(session_factory),
             activity=SqlActivityLog(session_factory),
             heartbeats=SqlWorkerHeartbeats(session_factory),
+            domain_locks=SqlDomainLocks(session_factory),
+            idempotency=SqlIdempotencyKeys(session_factory),
             llm_gateway=llm_gateway,
             model_check=model_check,
             runner=runner,

@@ -34,10 +34,12 @@ from geo_analyzer.domain.ports.fetcher import FetchedPage
 from geo_analyzer.domain.ports.llm import RewriteDraft
 from geo_analyzer.infrastructure.pdf import report as pdf_report
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
+from geo_analyzer.interface.api import routes as api_routes
 from geo_analyzer.interface.deps import (
     get_activity_log,
     get_benchmark_repository,
     get_host_resolver,
+    get_idempotency_keys,
     get_job_repository,
     get_llm_gateway,
     get_note_repository,
@@ -56,6 +58,7 @@ from tests.builders import page_content, settings_with
 from tests.doubles import (
     InMemoryActivityLog,
     InMemoryBenchmarkRepository,
+    InMemoryIdempotencyKeys,
     InMemoryJobRepository,
     InMemoryPageNoteRepository,
     InMemoryPageRepository,
@@ -147,6 +150,12 @@ def activity() -> InMemoryActivityLog:
 
 
 @pytest.fixture
+def idempotency() -> InMemoryIdempotencyKeys:
+    """Chaves `Idempotency-Key` ja usadas (CA-014.2)."""
+    return InMemoryIdempotencyKeys()
+
+
+@pytest.fixture
 def pdf_cache(tmp_path: Path) -> PdfCache:
     """Cache de PDF isolado por teste: nada vai para o temporario do sistema."""
     return PdfCache(tmp_path / "pdf-cache")
@@ -162,6 +171,7 @@ def web_app(
     notes: InMemoryPageNoteRepository,
     rec_status: InMemoryRecommendationStatusRepository,
     activity: InMemoryActivityLog,
+    idempotency: InMemoryIdempotencyKeys,
     queue: SpyQueue,
     pdf_cache: PdfCache,
 ) -> FastAPI:
@@ -180,6 +190,7 @@ def web_app(
     app.dependency_overrides[get_note_repository] = lambda: notes
     app.dependency_overrides[get_rec_status_repository] = lambda: rec_status
     app.dependency_overrides[get_activity_log] = lambda: activity
+    app.dependency_overrides[get_idempotency_keys] = lambda: idempotency
     app.dependency_overrides[get_queue_notifier] = lambda: queue
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     # resolver dublado por padrao: nenhum teste faz DNS de verdade
@@ -3395,3 +3406,272 @@ async def test_relatorio_de_job_em_andamento_mostra_o_que_ja_existe(
 
     assert response.status_code == 200
     assert "analyzing" in response.text
+
+
+# ------------------------------------------- SPEC-013: cancelamento manual
+
+CANCELAVEIS = (
+    JobStatus.PENDING,
+    JobStatus.DISCOVERING,
+    JobStatus.SELECTING,
+    JobStatus.QUEUED_DOMAIN_LIMIT,
+    JobStatus.CRAWLING,
+    JobStatus.ANALYZING,
+)
+
+
+@pytest.mark.parametrize("status", CANCELAVEIS)
+async def test_cancelar_redireciona_para_o_dashboard(
+    web: AsyncClient, jobs: InMemoryJobRepository, status: JobStatus
+) -> None:
+    """CA-013.1 — cada status ativo cancela e volta para o resultado do job."""
+    await jobs.add(Job(id="j1", url=SITE, status=status))
+
+    resposta = await web.post("/jobs/j1/cancel")
+
+    assert resposta.status_code == 303
+    assert resposta.headers["location"] == "/jobs/j1"
+    assert jobs.jobs["j1"].status is JobStatus.CANCELLED
+    assert jobs.jobs["j1"].cancelled_at is not None
+
+
+@pytest.mark.parametrize("status", [JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED])
+async def test_cancelar_job_terminal_devolve_400(
+    web: AsyncClient, jobs: InMemoryJobRepository, status: JobStatus
+) -> None:
+    """CA-013.1 — `400` para job que ja terminou."""
+    await jobs.add(Job(id="j1", url=SITE, status=status))
+
+    resposta = await web.post("/jobs/j1/cancel")
+
+    assert resposta.status_code == 400
+    assert jobs.jobs["j1"].status is status
+
+
+async def test_cancelar_job_inexistente_devolve_404(web: AsyncClient) -> None:
+    assert (await web.post("/jobs/fantasma/cancel")).status_code == 404
+
+
+async def test_progresso_de_job_ativo_tem_botao_cancelar(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-013.3 — o botao existe enquanto o job esta ativo."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.CRAWLING))
+
+    corpo = (await web.get("/jobs/j1/progress")).text
+
+    assert 'action="/jobs/j1/cancel"' in corpo
+    assert _escondido(_banner(corpo, "cancelled-notice"))
+
+
+async def test_progresso_de_job_cancelado_mostra_a_mensagem(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-013.3 — "Análise cancelada pelo usuário" no lugar do andamento."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.CANCELLED))
+
+    corpo = (await web.get("/jobs/j1/progress")).text
+
+    assert "Análise cancelada pelo usuário" in corpo
+    assert not _escondido(_banner(corpo, "cancelled-notice"))
+    assert 'action="/jobs/j1/cancel"' not in corpo
+
+
+async def test_lista_marca_o_job_cancelado_com_badge_cinza(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-013.3 — badge cinza "Cancelado", nem falha nem aviso."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.CANCELLED))
+
+    corpo = (await web.get("/")).text
+
+    assert "bg-slate-200" in corpo
+    assert ">Cancelado</span>" in corpo
+    assert "🔴" not in corpo
+
+
+async def test_status_sse_de_job_cancelado_encerra_o_stream(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-013.3 — a tela recebe `cancelled` e para de esperar progresso."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.CANCELLED))
+
+    resposta = await web.get("/jobs/j1/status")
+
+    assert resposta.status_code == 200
+    assert '"status": "cancelled"' in resposta.text
+
+
+# ------------------------------------------- SPEC-012: espera pelo dominio
+
+
+def test_payload_do_sse_anuncia_a_espera_por_slot() -> None:
+    """CA-012.2 — a frase vai **no stream**, com o dominio do job.
+
+    Verificado no payload, e nao abrindo o stream: o job em espera por slot nao
+    e terminal e nao encerra o SSE — ele sai dessa espera sozinho, quando outro
+    worker liberar o dominio —, entao ler a resposta ate o fim seguraria o teste
+    por minutos. O dicionario abaixo e exatamente o que o stream emite a cada
+    mudanca de estado.
+    """
+    esperando = Job(id="j1", url=SITE, status=JobStatus.QUEUED_DOMAIN_LIMIT)
+
+    payload = api_routes._snapshot(esperando)
+
+    assert payload["status"] == "queued_domain_limit"
+    assert payload["domain_wait_message"] == "Aguardando slot de crawl para site.com..."
+
+
+def test_payload_do_sse_sem_espera_nao_tem_aviso() -> None:
+    """Fora da espera o campo e `None`, e a tela apaga o aviso sozinha."""
+    rodando = Job(id="j1", url=SITE, status=JobStatus.CRAWLING, total_pages=1)
+
+    assert api_routes._snapshot(rodando)["domain_wait_message"] is None
+
+
+async def test_progresso_mostra_a_espera_por_slot(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-012.2 — quem abre a tela com o job ja parado tambem ve o motivo."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.QUEUED_DOMAIN_LIMIT))
+
+    corpo = (await web.get("/jobs/j1/progress")).text
+
+    assert "Aguardando slot de crawl para site.com..." in corpo
+    assert not _escondido(_banner(corpo, "domain-wait"))
+    assert "na fila do domínio" in corpo
+
+
+# ------------------------------------- SPEC-014: deduplicacao e idempotencia
+
+
+async def test_dois_posts_seguidos_criam_um_job_so(
+    web: AsyncClient, jobs: InMemoryJobRepository, activity: InMemoryActivityLog
+) -> None:
+    """CA-014.1 — o segundo POST reaproveita o job ativo e avisa."""
+    primeiro = await web.post("/analyze", data={"url": SITE})
+    segundo = await web.post("/analyze", data={"url": SITE})
+
+    assert primeiro.status_code == 303
+    assert segundo.status_code == 303
+    assert segundo.headers["location"] == f"{primeiro.headers['location']}?dedup=true"
+    assert len(jobs.jobs) == 1
+    # Nada aconteceu: nenhum job novo, nenhuma linha no log.
+    assert len(activity.entries) == 1
+
+
+async def test_tela_do_job_reaproveitado_explica_o_porque(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-014.1 — o texto literal da CA na tela de progresso."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.CRAWLING))
+
+    corpo = (await web.get("/jobs/j1/progress?dedup=true")).text
+
+    assert "Uma análise recente já está em andamento para esse site." in corpo
+    assert (await web.get("/jobs/j1/progress")).text.count("dedup-notice") == 0
+
+
+async def test_job_terminado_nao_impede_reanalise(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-014.1 — a deduplicacao e de job **ativo**, nao de site ja analisado."""
+    await jobs.add(Job(id="j1", url=SITE, status=JobStatus.COMPLETED, created_at=datetime.now(UTC)))
+
+    resposta = await web.post("/analyze", data={"url": SITE})
+
+    assert resposta.status_code == 303
+    assert "dedup" not in resposta.headers["location"]
+    assert len(jobs.jobs) == 2
+
+
+async def test_dedup_compara_a_url_normalizada(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-014.1 — `site.com` e `https://site.com/` sao o mesmo pedido."""
+    await web.post("/analyze", data={"url": "site.com"})
+    segundo = await web.post("/analyze", data={"url": "https://site.com/"})
+
+    assert "dedup=true" in segundo.headers["location"]
+    assert len(jobs.jobs) == 1
+
+
+async def test_sites_diferentes_nao_se_deduplicam(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    await web.post("/analyze", data={"url": SITE})
+    await web.post("/analyze", data={"url": "https://outro.com/"})
+
+    assert len(jobs.jobs) == 2
+
+
+async def test_mesma_chave_de_idempotencia_dez_vezes_cria_um_job(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-014.2 — a repeticao devolve o job original, com o header de replay."""
+    cabecalho = {"Idempotency-Key": "11111111-1111-1111-1111-111111111111"}
+
+    primeira = await web.post("/analyze", data={"url": SITE}, headers=cabecalho)
+    repeticoes = [
+        await web.post("/analyze", data={"url": SITE}, headers=cabecalho) for _ in range(9)
+    ]
+
+    assert len(jobs.jobs) == 1
+    assert "Idempotency-Replayed" not in primeira.headers
+    for resposta in repeticoes:
+        assert resposta.status_code == 303
+        assert resposta.headers["Idempotency-Replayed"] == "true"
+        assert resposta.headers["location"] == primeira.headers["location"]
+
+
+async def test_chave_diferente_cria_job_novo(web: AsyncClient, jobs: InMemoryJobRepository) -> None:
+    """CA-014.2 — a chave e do pedido, nao do site: outra chave e outro pedido.
+
+    Com chave, a janela de 5 minutos da CA-014.1 nao se aplica: quem envia
+    `Idempotency-Key` esta dizendo qual pedido e qual, e a dedup por tempo
+    existe justamente para quem nao diz.
+    """
+    await web.post("/analyze", data={"url": SITE}, headers={"Idempotency-Key": "a"})
+    await web.post("/analyze", data={"url": SITE}, headers={"Idempotency-Key": "b"})
+
+    assert len(jobs.jobs) == 2
+
+
+async def test_chave_de_job_excluido_e_liberada(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    idempotency: InMemoryIdempotencyKeys,
+) -> None:
+    """A chave nao pode apontar para sempre para um job que nao existe mais."""
+    primeira = await web.post("/analyze", data={"url": SITE}, headers={"Idempotency-Key": "k"})
+    job_id = primeira.headers["location"].split("/")[2]
+    await jobs.delete(job_id)
+
+    segunda = await web.post("/analyze", data={"url": SITE}, headers={"Idempotency-Key": "k"})
+
+    assert segunda.status_code == 303
+    assert "Idempotency-Replayed" not in segunda.headers
+    assert segunda.headers["location"] != primeira.headers["location"]
+    assert await idempotency.job_for("k", within_secs=3600) is not None
+
+
+async def test_chave_longa_demais_e_recusada(web: AsyncClient, jobs: InMemoryJobRepository) -> None:
+    """Truncar faria duas chaves diferentes virarem a mesma."""
+    resposta = await web.post(
+        "/analyze", data={"url": SITE}, headers={"Idempotency-Key": "x" * 256}
+    )
+
+    assert resposta.status_code == 400
+    assert jobs.jobs == {}
+
+
+async def test_url_invalida_com_chave_nao_grava_a_chave(
+    web: AsyncClient, idempotency: InMemoryIdempotencyKeys
+) -> None:
+    """A validacao vem antes: chave nova com URL recusada continua livre."""
+    resposta = await web.post(
+        "/analyze", data={"url": "nao-e-url::"}, headers={"Idempotency-Key": "k"}
+    )
+
+    assert resposta.status_code == 400
+    assert await idempotency.job_for("k", within_secs=3600) is None

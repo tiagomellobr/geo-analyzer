@@ -66,6 +66,10 @@
           <a class="font-medium text-slate-700 underline" href="/jobs/{{ job.id }}/select-pages">⏸️ aguardando seleção de páginas</a>
           {% elif job.status.value == "failed" %}
           <span class="font-medium text-rose-700" title="{{ job.error_message or 'A análise falhou.' }}">🔴 {{ job.status.value }}</span>
+          {# CA-013.3: cinza, nem falha nem aviso — a análise parou porque alguém mandou parar. #}
+          {% elif job.status.value == "cancelled" %}
+          <span class="rounded-full bg-slate-200 px-2 py-0.5 font-medium text-slate-700"
+                title="Análise cancelada pelo usuário">Cancelado</span>
           {% elif job.warning_message %}
           <span class="font-medium text-amber-700" title="{{ job.warning_message }}">⚠️ {{ job.status.value }} com aviso</span>
           {% else %}

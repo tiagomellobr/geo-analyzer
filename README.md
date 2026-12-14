@@ -147,6 +147,7 @@ deve querer mexer:
 | `RUN_EMBEDDED_WORKER` | `true` | `true`: o servidor web também processa análises. `false`: rode `make worker` |
 | `WORKER_CONCURRENCY` | `2` | Análises simultâneas por processo worker |
 | `MAX_JOB_ATTEMPTS` | `3` | Vezes que uma análise pode ser retomada antes de ser marcada como falha |
+| `MAX_CONCURRENT_CRAWLS_PER_DOMAIN` | `1` | Análises que podem baixar páginas do **mesmo site** ao mesmo tempo. As demais esperam em "na fila do domínio" ([cancelando e esperando](#cancelando-uma-análise)) |
 | `REGRESSION_THRESHOLD` | `5` | Queda em pontos que dispara o alerta 📉 ([acompanhando a evolução](#acompanhando-a-evolução-de-um-site)). `0` desliga |
 | `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | Endereço do `make run` |
 | `API_KEY` | vazia | Chave exigida pela API `/api/v1` (Fase 13) |
@@ -527,6 +528,31 @@ URL do site, lida antes de apagar. Não há coluna de autor: a instalação é d
 
 ---
 
+## Cancelando uma análise
+
+A tela de progresso tem um botão **Cancelar** enquanto a análise está rodando. O cancelamento não
+é um "parar agora": o worker — que pode ser outro processo, em outra máquina — lê a marca antes de
+baixar a próxima página e para ali. Na prática isso leva o tempo de uma página.
+
+O que já foi analisado **fica**: a análise aparece com o selo cinza "Cancelado" e o resultado
+mostra as páginas que deu tempo de avaliar, com as anotações e os status que você tiver posto
+nelas. Análise cancelada não pode ser retomada; para continuar, crie outra (as páginas baixadas
+de novo serão as mesmas, então o custo é o tempo do crawl).
+
+**Um site de cada vez.** Duas análises do mesmo site não baixam páginas ao mesmo tempo: a segunda
+espera, com o status "na fila do domínio" e a mensagem "Aguardando slot de crawl para
+`<domínio>`..." na tela de progresso, e entra sozinha assim que a primeira terminar. É o que evita
+que o seu próprio servidor leve dois crawls simultâneos e passe a responder 429. Para permitir
+mais de uma, aumente `MAX_CONCURRENT_CRAWLS_PER_DOMAIN` — sites diferentes nunca esperam um pelo
+outro.
+
+**Clique duas vezes e nada acontece duas vezes.** Enviar o mesmo site de novo enquanto a análise
+está em andamento (duplo clique, F5, voltar e reenviar) não cria uma segunda: o app leva você para
+a que já existe, com o aviso "Uma análise recente já está em andamento para esse site.". Depois que
+ela termina, reanalisar volta a valer normalmente.
+
+---
+
 ## Usando pela linha de comando (curl)
 
 A API REST `/api/v1` chega na Fase 13. Até lá, as mesmas rotas da interface servem para scripts:
@@ -579,6 +605,26 @@ curl -o relatorio.pdf  "$APP/jobs/$JOB/export?format=pdf&detail=true"
 
 # apaga a análise (páginas e resultados vão junto)
 curl -X POST "$APP/jobs/$JOB/delete"
+```
+
+Para interromper uma análise em andamento, e para não criar duas sem querer:
+
+```bash
+# cancela: 303 para o resultado do job; 400 se ele já terminou
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$APP/jobs/$JOB/cancel"
+
+# duas chamadas seguidas para o mesmo site devolvem o MESMO job:
+# a segunda vem com ?dedup=true no redirect
+curl -s -o /dev/null -w '%{redirect_url}\n' -X POST \
+     --data-urlencode 'url=https://exemplo.com' "$APP/analyze"
+curl -s -o /dev/null -w '%{redirect_url}\n' -X POST \
+     --data-urlencode 'url=https://exemplo.com' "$APP/analyze"
+
+# em script com retry, mande uma chave: a repetição dela (24h) devolve o job
+# original com o cabeçalho Idempotency-Replayed: true, sem criar outro
+curl -s -D - -o /dev/null -X POST -H "Idempotency-Key: $(uuidgen)" \
+     --data-urlencode 'url=https://exemplo.com' \
+     --data-urlencode 'auto_select=true' "$APP/analyze" | grep -i 'location\|replayed'
 ```
 
 Plano de ação, posição no ranking e reescrita, na página de detalhe:

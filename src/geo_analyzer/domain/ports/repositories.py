@@ -153,6 +153,89 @@ class JobRepository(Protocol):
         """
         ...
 
+    async def wait_for_domain_slot(self, job_id: str, *, retry_after_secs: float) -> bool:
+        """Para o job em `queued_domain_limit` por `retry_after_secs` (CA-012.1).
+
+        Chamado quando o worker assumiu o job e nao conseguiu o slot de crawl do
+        dominio. O prazo e contado pelo relogio do banco, a mesma fonte que a
+        fila consulta: o worker nao decide sozinho quando o job volta a ser
+        candidato. False se o job nao existe ou ja terminou — um job cancelado
+        enquanto esperava nao volta para a espera.
+        """
+        ...
+
+    async def active_for_url(self, url: str, *, within_secs: float) -> Job | None:
+        """Job ainda ativo criado para `url` nos ultimos `within_secs` (CA-014.1).
+
+        E a deduplicacao do `POST /analyze`: o mais recente, se houver. Ativo =
+        status nao terminal, de modo que reanalisar um site logo depois de a
+        analise terminar continua valendo — o que a CA recusa e a segunda
+        submissao do mesmo formulario, nao a reanalise.
+        """
+        ...
+
+
+class DomainLocks(Protocol):
+    """Slots de crawl simultaneo por dominio (SPEC-012).
+
+    Estado no banco, nunca em memoria: o limite tem de valer para todos os
+    workers, inclusive o separado em outra maquina.
+    """
+
+    async def acquire(self, domain: str, *, job_id: str, slots: int, ttl_secs: float) -> bool:
+        """Toma um dos `slots` do dominio para `job_id`; False se nao houver livre.
+
+        Idempotente para o mesmo job: um job que ja detem um slot o retoma em
+        vez de esperar por si mesmo (a segunda passada de worker do mesmo job,
+        CA-006.3). Slot com `expires_at` vencido e tomado de quem parou de
+        renovar, que e o que impede o deadlock da CA-012.3.
+        """
+        ...
+
+    async def renew(self, domain: str, *, job_id: str, ttl_secs: float) -> bool:
+        """Empurra o vencimento do slot deste job; False se ele nao o detem mais."""
+        ...
+
+    async def release(self, domain: str, *, job_id: str) -> bool:
+        """Devolve o slot que `job_id` detem. False se o slot ja e de outro job."""
+        ...
+
+    async def holders(self, domain: str) -> Sequence[str]:
+        """Jobs que detem slot vigente do dominio, para teste e diagnostico."""
+        ...
+
+
+class IdempotencyKeys(Protocol):
+    """Chaves `Idempotency-Key` ja usadas e o job que cada uma criou (CA-014.2)."""
+
+    async def remember(self, key: str, *, job_id: str) -> str:
+        """Grava `key -> job_id` e devolve o job_id **que vale**.
+
+        Devolve o job gravado antes quando a chave ja existia: e isso que faz a
+        mesma chave enviada dez vezes criar um job so, mesmo com as dez
+        requisicoes em paralelo — quem perde a corrida do INSERT recebe de volta
+        o job de quem ganhou.
+        """
+        ...
+
+    async def job_for(self, key: str, *, within_secs: float) -> str | None:
+        """Job criado por `key` nas ultimas `within_secs`; None se nao houver.
+
+        Chave mais velha que a janela nao e replay: ela volta a ser uma chave
+        livre, como manda a limpeza de 24h da CA-014.2.
+        """
+        ...
+
+    async def forget(self, key: str) -> bool:
+        """Desfaz o vinculo da chave. False se ela nao estava gravada.
+
+        Existe para um caso so: a chave aponta para um job que foi excluido
+        (CA-001.10). Devolver "o job original" e impossivel ai, e manter o
+        vinculo faria toda repeticao da chave apontar para um job que nao
+        existe — entao ela e liberada e a requisicao seguinte cria um job novo.
+        """
+        ...
+
 
 class WorkerHeartbeats(Protocol):
     """Sinais de vida dos workers (CA-005.3, CA-005.7).

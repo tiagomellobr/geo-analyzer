@@ -34,6 +34,8 @@ from geo_analyzer.infrastructure.db.models import (
     BenchmarkCompetitorRow,
     BenchmarkRow,
     CriterionResultRow,
+    DomainLockRow,
+    IdempotencyKeyRow,
     JobDiscoveredUrlRow,
     JobRow,
     JobSkippedUrlRow,
@@ -59,6 +61,14 @@ dominio (SPEC-012), nao processamento, e nao tem worker para morrer.
 """
 
 
+_TERMINAL_STATUS = tuple(status.value for status in JobStatus if status.is_terminal)
+"""Os status que encerram um job, para filtros SQL de "ainda ativo" (CA-014.1).
+
+Derivado do dominio, nao escrito a mao: um status terminal novo precisa sair da
+deduplicacao sozinho.
+"""
+
+
 def _ready_for_claim() -> Any:
     """A consulta da fila dos prontos (CA-011.2), uma linha por vez.
 
@@ -66,12 +76,19 @@ def _ready_for_claim() -> Any:
     `pages_list` — e, nos dois, nenhum lease em vigor: um job com `locked_until`
     no futuro esta nas maos de um worker vivo e nao e da fila. O vencimento e
     comparado com `now()` do banco, a mesma fonte que grava o lease.
+
+    A SPEC-012 acrescentou o terceiro: `queued_domain_limit`, o job que esperou
+    por slot de crawl. Nele `locked_until` nao e lease, e sim "nao tente antes
+    disto" — a mesma coluna, lida pela mesma comparacao, de modo que a espera
+    pelo dominio nao precisou de uma segunda agenda no schema nem de um segundo
+    laco para devolver o job a fila.
     """
     return (
         select(JobRow)
         .where(
             or_(
                 JobRow.status == JobStatus.PENDING.value,
+                JobRow.status == JobStatus.QUEUED_DOMAIN_LIMIT.value,
                 and_(
                     JobRow.status == JobStatus.SELECTING.value,
                     JobRow.pages_list.is_not(None),
@@ -85,9 +102,19 @@ def _ready_for_claim() -> Any:
     )
 
 
+def _in_seconds(secs: float) -> Any:
+    """`now() + secs`, calculado pelo banco."""
+    return func.now() + func.make_interval(0, 0, 0, 0, 0, 0, float(secs))
+
+
+def _ago(secs: float) -> Any:
+    """`now() - secs`, calculado pelo banco."""
+    return func.now() - func.make_interval(0, 0, 0, 0, 0, 0, float(secs))
+
+
 def _lease_deadline() -> Any:
     """`now() + JOB_LEASE_SECS` calculado pelo banco, para o UPDATE do heartbeat."""
-    return func.now() + func.make_interval(0, 0, 0, 0, 0, 0, float(JOB_LEASE_SECS))
+    return _in_seconds(JOB_LEASE_SECS)
 
 
 class SqlJobRepository:
@@ -295,6 +322,13 @@ class SqlJobRepository:
                         max_attempts,
                     )
                     continue
+                if job.status is JobStatus.QUEUED_DOMAIN_LIMIT:
+                    # Esperou slot de crawl e o prazo venceu: volta a ser o job
+                    # da fila que era antes da espera (`pending`, ou `selecting`
+                    # se a selecao ja estava gravada) e segue pelo caminho
+                    # normal de assuncao. Sem este passo, o claim teria de saber
+                    # sozinho qual das duas metades do job retomar.
+                    job = job.returned_to_queue(now=now)
                 claimed = (
                     job.claimed_for_analysis(now=now)
                     if job.ready_for_analysis
@@ -386,6 +420,53 @@ class SqlJobRepository:
             mappers.apply_job_to_row(devolvido, row)
             mappers.apply_lease_to_row(devolvido, row)
             return True
+
+    async def wait_for_domain_slot(self, job_id: str, *, retry_after_secs: float) -> bool:
+        """Para o job em `queued_domain_limit` ate `now() + retry_after_secs` (CA-012.1).
+
+        O prazo sai do relogio do banco, nao do worker: e o mesmo relogio com
+        que a fila decide se a espera acabou, e um worker adiantado nao devolve
+        o job a fila antes da hora.
+        """
+        async with self._session_factory() as session, session.begin():
+            stmt = select(JobRow).where(JobRow.id == job_id).with_for_update()
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            if row is None:
+                return False
+            job = mappers.job_to_entity(row)
+            if job.status.is_terminal:
+                # Cancelado (ou reprovado) enquanto o worker buscava o slot: nao
+                # se poe de volta na espera o que ja terminou.
+                return False
+            now = (await session.execute(select(func.now()))).scalar_one()
+            esperando = job.waiting_for_domain_slot(
+                until=now + timedelta(seconds=retry_after_secs), now=now
+            )
+            mappers.apply_job_to_row(esperando, row)
+            mappers.apply_lease_to_row(esperando, row)
+            return True
+
+    async def active_for_url(self, url: str, *, within_secs: float) -> Job | None:
+        """O job ativo mais recente criado para `url` na janela (CA-014.1).
+
+        Apoiada no indice `(url, created_at)`, o mesmo do historico. O corte de
+        tempo e do banco (`now() - interval`), para que a janela de 5 min nao
+        dependa do relogio do processo web.
+        """
+        limite = func.now() - func.make_interval(0, 0, 0, 0, 0, 0, float(within_secs))
+        async with self._session_factory() as session:
+            stmt = (
+                select(JobRow)
+                .where(
+                    JobRow.url == url,
+                    JobRow.status.notin_(_TERMINAL_STATUS),
+                    JobRow.created_at >= limite,
+                )
+                .order_by(JobRow.created_at.desc(), JobRow.id.desc())
+                .limit(1)
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            return mappers.job_to_entity(row) if row else None
 
     async def count_pages(self, job_id: str) -> int:
         async with self._session_factory() as session:
@@ -595,6 +676,140 @@ class SqlWorkerHeartbeats:
                 ),
             )
             return int(result.rowcount or 0)
+
+
+class SqlDomainLocks:
+    """Slots de crawl por dominio em `domain_locks` (SPEC-012).
+
+    Tomar um slot e **uma** instrucao: `INSERT ... ON CONFLICT (domain, slot) DO
+    UPDATE ... WHERE` o slot esta vencido ou ja e deste job. O `RETURNING` diz
+    se a linha e nossa: sem ele, um `rowcount` de zero nao distinguiria "slot
+    ocupado" de "nada mudou". Todos os prazos saem do `now()` do banco, a mesma
+    fonte que o `WHERE` compara.
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def acquire(self, domain: str, *, job_id: str, slots: int, ttl_secs: float) -> bool:
+        """Toma o primeiro slot livre do dominio; False se todos estao ocupados.
+
+        Os slots sao tentados em ordem (`0..slots-1`) e nao em paralelo: com o
+        default 1 e uma instrucao so, e com N o primeiro livre e quase sempre o
+        primeiro tentado. Reatribuir o slot que ja e deste job e o que permite
+        que a segunda passada de worker do mesmo job (CA-006.3) nao espere por
+        si mesma.
+        """
+        for slot in range(max(1, slots)):
+            if await self._take(domain, slot=slot, job_id=job_id, ttl_secs=ttl_secs):
+                return True
+        return False
+
+    async def _take(self, domain: str, *, slot: int, job_id: str, ttl_secs: float) -> bool:
+        expires = _in_seconds(ttl_secs)
+        stmt = (
+            insert(DomainLockRow)
+            .values(
+                domain=domain,
+                slot=slot,
+                job_id=job_id,
+                acquired_at=func.now(),
+                expires_at=expires,
+            )
+            .on_conflict_do_update(
+                index_elements=[DomainLockRow.domain, DomainLockRow.slot],
+                set_={"job_id": job_id, "acquired_at": func.now(), "expires_at": expires},
+                where=or_(
+                    DomainLockRow.expires_at < func.now(),
+                    DomainLockRow.job_id == job_id,
+                ),
+            )
+            .returning(DomainLockRow.slot)
+        )
+        async with self._session_factory() as session, session.begin():
+            return (await session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def renew(self, domain: str, *, job_id: str, ttl_secs: float) -> bool:
+        """Empurra o vencimento do slot deste job (CA-012.3).
+
+        Renovado junto com o lease do job: um crawl mais longo que o prazo do
+        slot continua sendo o dono dele, e um worker que morre no meio para de
+        renovar os dois ao mesmo tempo.
+        """
+        stmt = (
+            update(DomainLockRow)
+            .where(DomainLockRow.domain == domain, DomainLockRow.job_id == job_id)
+            .values(expires_at=_in_seconds(ttl_secs))
+        )
+        async with self._session_factory() as session, session.begin():
+            result = cast("CursorResult[Any]", await session.execute(stmt))
+            return bool(result.rowcount)
+
+    async def release(self, domain: str, *, job_id: str) -> bool:
+        """Apaga o slot deste job. Nunca mexe no slot de outro job."""
+        stmt = delete(DomainLockRow).where(
+            DomainLockRow.domain == domain, DomainLockRow.job_id == job_id
+        )
+        async with self._session_factory() as session, session.begin():
+            result = cast("CursorResult[Any]", await session.execute(stmt))
+            return bool(result.rowcount)
+
+    async def holders(self, domain: str) -> Sequence[str]:
+        """Jobs com slot vigente do dominio, do mais antigo para o mais novo."""
+        stmt = (
+            select(DomainLockRow.job_id)
+            .where(DomainLockRow.domain == domain, DomainLockRow.expires_at > func.now())
+            .order_by(DomainLockRow.slot)
+        )
+        async with self._session_factory() as session:
+            return list((await session.execute(stmt)).scalars().all())
+
+
+class SqlIdempotencyKeys:
+    """Chaves `Idempotency-Key` em `idempotency_keys` (CA-014.2).
+
+    `remember` e um `INSERT ... ON CONFLICT DO NOTHING` seguido de leitura
+    dentro da mesma transacao: quem perde a corrida nao sobrescreve o job de
+    quem ganhou, e recebe de volta o job que vale. Fosse `DO UPDATE`, dez
+    requisicoes simultaneas com a mesma chave criariam dez jobs e a tabela
+    guardaria so o ultimo — exatamente o que a CA proibe.
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def remember(self, key: str, *, job_id: str) -> str:
+        stmt = (
+            insert(IdempotencyKeyRow)
+            .values(key=key, job_id=job_id, created_at=func.now())
+            .on_conflict_do_nothing(index_elements=[IdempotencyKeyRow.key])
+            .returning(IdempotencyKeyRow.job_id)
+        )
+        async with self._session_factory() as session, session.begin():
+            gravado = (await session.execute(stmt)).scalar_one_or_none()
+            if gravado is not None:
+                return str(gravado)
+            existente = (
+                await session.execute(
+                    select(IdempotencyKeyRow.job_id).where(IdempotencyKeyRow.key == key)
+                )
+            ).scalar_one_or_none()
+            return str(existente) if existente is not None else job_id
+
+    async def job_for(self, key: str, *, within_secs: float) -> str | None:
+        stmt = select(IdempotencyKeyRow.job_id).where(
+            IdempotencyKeyRow.key == key,
+            IdempotencyKeyRow.created_at >= _ago(within_secs),
+        )
+        async with self._session_factory() as session:
+            found = (await session.execute(stmt)).scalar_one_or_none()
+            return str(found) if found is not None else None
+
+    async def forget(self, key: str) -> bool:
+        stmt = delete(IdempotencyKeyRow).where(IdempotencyKeyRow.key == key)
+        async with self._session_factory() as session, session.begin():
+            result = cast("CursorResult[Any]", await session.execute(stmt))
+            return bool(result.rowcount)
 
 
 SITE_URL_UNIQUE = "uq_scheduled_analyses_site_url"

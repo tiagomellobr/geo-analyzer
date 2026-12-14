@@ -136,3 +136,18 @@ class _Parts:
     port: int | None
     path: str
     query: str
+
+
+def crawl_domain(url: str) -> str:
+    """Chave do limite de crawls simultaneos da SPEC-012: o host da URL.
+
+    O host, e nao o dominio registravel: sem a lista publica de sufixos nao da
+    para saber que `a.exemplo.com.br` e `b.exemplo.com.br` tem o mesmo dono, e
+    chutar dois rotulos erraria em `.com.br`. Quem sofre com crawl simultaneo e
+    de qualquer forma o host que serve as paginas.
+
+    Sem porta: o limite protege o servidor, e `exemplo.com:8080` e
+    `exemplo.com` sao o mesmo. URL sem host devolve string vazia — quem chama
+    decide o que fazer, porque um job sem host nao chega a ser baixado.
+    """
+    return (urlsplit(url).hostname or "").lower()
