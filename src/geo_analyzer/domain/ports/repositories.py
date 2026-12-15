@@ -19,8 +19,15 @@ from geo_analyzer.domain.entities.job import AnalyzedSite, Job, JobPage, JobStat
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
+from geo_analyzer.domain.entities.simulation import (
+    Simulation,
+    SimulationRun,
+    SimulationScore,
+    SimulationSource,
+)
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.domain.entities.webhook import Webhook, WebhookDelivery, WebhookEvent
+from geo_analyzer.domain.metrics.comparison import VariantLabel
 
 
 class JobRepository(Protocol):
@@ -615,4 +622,86 @@ class WebhookRepository(Protocol):
         self, webhook_id: str, *, limit: int = 20
     ) -> Sequence[WebhookDelivery]:
         """As ultimas tentativas do webhook, da mais recente para a mais antiga (CA-016.6)."""
+        ...
+
+
+class SimulationRepository(Protocol):
+    """Simulacoes de visibilidade, fontes, respostas e notas (SPEC-022).
+
+    A fila das simulacoes e separada da fila de jobs porque a unidade de
+    trabalho e outra: uma simulacao nao baixa um site inteiro nem precisa de
+    slot de crawl por dominio — ela gasta chamadas de LLM. Dividir a mesma
+    tabela faria um lote de simulacoes lentas segurar as analises atras delas.
+    """
+
+    async def add(self, simulation: Simulation) -> Simulation: ...
+
+    async def get(self, simulation_id: str) -> Simulation | None: ...
+
+    async def save(self, simulation: Simulation) -> Simulation:
+        """Persiste o estado (status, progresso, mensagens). Nao escreve lease."""
+        ...
+
+    async def delete(self, simulation_id: str) -> bool: ...
+
+    async def list_recent(
+        self,
+        *,
+        limit: int = 50,
+        query: str | None = None,
+        target_url: str | None = None,
+    ) -> Sequence[Simulation]:
+        """Historico, mais recente primeiro, filtravel por query e alvo (CA-022.9)."""
+        ...
+
+    async def find_cached(self, cache_key: str) -> Simulation | None:
+        """Simulacao concluida com a mesma chave de cache (CA-022.9)."""
+        ...
+
+    async def set_sources(self, sources: Sequence[SimulationSource]) -> None:
+        """Grava ou atualiza as fontes de uma rodada, por `(idx, variant_label)`."""
+        ...
+
+    async def list_sources(
+        self, simulation_id: str, *, variant: VariantLabel | None = None
+    ) -> Sequence[SimulationSource]:
+        """Fontes da simulacao; sem `variant`, as da rodada original."""
+        ...
+
+    async def add_run(self, run: SimulationRun, scores: Sequence[SimulationScore]) -> SimulationRun:
+        """Grava uma resposta e as notas dela no mesmo commit.
+
+        Juntas de proposito: uma resposta sem notas apareceria no relatorio como
+        fonte que nao pontuou nada, que e indistinguivel de uma fonte ignorada
+        pelo motor.
+        """
+        ...
+
+    async def list_runs(
+        self, simulation_id: str, *, variant: VariantLabel | None = None
+    ) -> Sequence[SimulationRun]: ...
+
+    async def scores_for(self, simulation_id: str) -> Mapping[str, Sequence[SimulationScore]]:
+        """Notas por `run_id`, para agregar media e desvio na camada de leitura."""
+        ...
+
+    async def claim_next_pending(self, *, max_attempts: int | None = None) -> Simulation | None:
+        """Assume a proxima simulacao pronta, com `FOR UPDATE SKIP LOCKED`.
+
+        Mesma regra de esgotamento da fila de jobs (CA-011.5): quem ja gastou
+        `max_attempts` e reprovada com a razao escrita, em vez de voltar para a
+        fila e derrubar o worker de novo.
+        """
+        ...
+
+    async def renew_lease(self, simulation_id: str, *, token: str) -> bool: ...
+
+    async def release_lease(self, simulation_id: str, *, token: str) -> bool: ...
+
+    async def requeue_expired(self) -> int:
+        """Devolve para a fila as simulacoes de worker morto; quantas voltaram."""
+        ...
+
+    async def return_to_queue(self, simulation_id: str) -> bool:
+        """Devolve a simulacao em andamento para `pending` (encerramento do worker)."""
         ...

@@ -25,6 +25,8 @@ class ActivityAction(StrEnum):
     REC_STATUS_CHANGED = "rec_status_changed"
     SCHEDULE_CREATED = "schedule_created"
     SCHEDULE_DELETED = "schedule_deleted"
+    SIMULATION_CREATED = "simulation_created"
+    SIMULATION_DELETED = "simulation_deleted"
 
     @property
     def label(self) -> str:
@@ -38,6 +40,8 @@ ACTION_LABELS: dict[ActivityAction, str] = {
     ActivityAction.REC_STATUS_CHANGED: "status de recomendação alterado",
     ActivityAction.SCHEDULE_CREATED: "agendamento criado",
     ActivityAction.SCHEDULE_DELETED: "agendamento excluído",
+    ActivityAction.SIMULATION_CREATED: "simulação criada",
+    ActivityAction.SIMULATION_DELETED: "simulação excluída",
 }
 """Rotulo legivel de cada acao. O valor do enum continua sendo o dado gravado."""
 
@@ -49,6 +53,7 @@ class ActivityEntity(StrEnum):
     PAGE = "page"
     SCHEDULE = "schedule"
     BENCHMARK = "benchmark"
+    SIMULATION = "simulation"
 
 
 @dataclass(frozen=True, slots=True)

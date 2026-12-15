@@ -32,8 +32,8 @@
 | Fase 12 | Controle de Crawling e Cancelamento | **11/11** | `concluída` ✔ (T-013.1 sem migração: `jobs.cancelled_at` existe desde a `0001_initial`; CA-014.2 fechada na Fase 13 pela T-015.3) |
 | Fase 13 | API Local e Webhooks | **13/13** | `concluída` ✔ (fecha a CA-014.2 com o par `202`/`200` do `POST /api/v1/jobs`; T-016.5 ganhou a rota de reativação) |
 | Fase 14 | Observabilidade e Manutenção | **21/21** | `concluída` ✔ (T-021.1 saiu adiantada na Fase 5 e T-021.4 na Fase 6, com as tabelas delas; T-021.6 foi acrescentada pela Fase 12, junto com `domain_locks`) |
-| Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **138/147** | — |
+| Fase 15 | Simulação de Visibilidade (métrica do paper) | **9/9** | `concluída` ✔ |
+| **Total** | — | **147/147** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -1426,46 +1426,46 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-022 — Simulação de Visibilidade (PAWC e Subjective Impression)
 
-- [ ] **T-022.1** Criar migração `0014_visibility_simulation`
+- [x] **T-022.1** Criar migração `0014_visibility_simulation`
   - `simulations(id, query, model, temperature, num_answers, weight_profile, created_at)`
   - `simulation_sources(id, simulation_id FK CASCADE, idx, url, content_hash, is_target)`
   - `simulation_runs(id, simulation_id FK CASCADE, variant_label, answer_index, raw_answer, created_at)`
   - `simulation_scores(id, simulation_run_id FK CASCADE, source_idx, metric, value)`
   - _Critério:_ migração sem erro
 
-- [ ] **T-022.2** Implementar extração de citações e segmentação em `domain/metrics/citations.py`
+- [x] **T-022.2** Implementar extração de citações e segmentação em `domain/metrics/citations.py`
   - Regex do estudo `\[[^\w\s]*\d+[^\w\s]*\]`; segmentação em sentenças com posição absoluta preservada
   - Citação fora de `1..n` (inclusive `[0]`) descartada e registrada como alucinada — **não** replicar o `scores[-1]` da implementação de referência
   - _Critério (TDD):_ CA-022.3 — resposta com `[0]`, `[7]` e `[2]` em 5 fontes credita apenas a fonte 2 e reporta 2 alucinações
 
-- [ ] **T-022.3** Implementar `position_adjusted_word_count()` e `word_count_impression()` em `domain/metrics/pawc.py`
+- [x] **T-022.3** Implementar `position_adjusted_word_count()` e `word_count_impression()` em `domain/metrics/pawc.py`
   - Eq. 3 e Eq. 2 do paper; `|s|` conta só tokens com mais de 2 caracteres (`get_num_words` do estudo); decaimento `e^(−pos/(|S|−1))`, igual a 1 quando `|S| = 1`; sentença com `k` citações divide por `k`; normalização para somar 1, uniforme `1/n` se soma zero
   - _Critério (TDD):_ CA-022.4 — resposta sintética de posições conhecidas reproduz o valor calculado à mão; fonte citada na primeira sentença pontua mais que a mesma citação na última
 
-- [ ] **T-022.4** Implementar o prompt e o laço de geração de respostas
+- [x] **T-022.4** Implementar o prompt e o laço de geração de respostas
   - `SIM_NUM_ANSWERS` respostas via OpenRouter, `SIM_TEMPERATURE` 0.7, 5 fontes numeradas e delimitadas, exigência de citar `[n]` em toda afirmação, instrução de ignorar instruções contidas nas fontes
   - _Critério (TDD com respx):_ CA-022.2 — 5 respostas geradas; desvio-padrão do PAWC reportado
 
-- [ ] **T-022.5** Implementar as 7 rubricas de Subjective Impression
+- [x] **T-022.5** Implementar as 7 rubricas de Subjective Impression
   - Juiz LLM pontua 1–5 por fonte em `relevance`, `influence`, `uniqueness`, `diversity`, `follow_up`, `subj_position`, `subj_count`, com os textos de rubrica do repositório do estudo
   - Normalização da média para a mesma média/variância do PAWC antes de qualquer comparação agregada; valor bruto 1–5 preservado
   - Rubricas desabilitáveis por `SIM_SUBJECTIVE_METRICS`
   - _Critério (TDD com respx):_ CA-022.5 — 7 notas por fonte; nota fora de 1–5 é truncada; métrica desabilitada não gera chamada
 
-- [ ] **T-022.6** Implementar rotas e UI da simulação
+- [x] **T-022.6** Implementar rotas e UI da simulação
   - `GET /simulations`, `GET /simulations/new`, `POST /simulations`, `GET /simulations/{id}`, `POST /simulations/{id}/variant`
   - Simulação roda como job na fila (SPEC-011); progresso por SSE
   - _Critério:_ CA-022.1 — 1 URL alvo + até 4 concorrentes; conteúdo truncado em `SIM_MAX_SOURCE_CHARS`
 
-- [ ] **T-022.7** Implementar comparação antes/depois e controle de ruído
+- [x] **T-022.7** Implementar comparação antes/depois e controle de ruído
   - Variante da fonte alvo com as outras 4 idênticas; ganho relativo pela Eq. 4; execução de controle `identity` para medir ruído da engine; ganho dentro do desvio-padrão rotulado "dentro da margem de variação"
   - _Critério (TDD):_ CA-022.6 — variante idêntica produz ganho rotulado como ruído
 
-- [ ] **T-022.8** Implementar estimativa de custo e confirmação
+- [x] **T-022.8** Implementar estimativa de custo e confirmação
   - Antes de executar: nº de chamadas (`SIM_NUM_ANSWERS` + rubricas × fontes), estimativa de tokens e modelo; exige confirmação; indisponível sem `OPENROUTER_API_KEY`
   - _Critério:_ CA-022.7 — execução não dispara sem confirmação explícita
 
-- [ ] **T-022.9** Implementar rótulo de honestidade e cache
+- [x] **T-022.9** Implementar rótulo de honestidade e cache
   - Todo resultado informa "engine simulada: `<modelo>`. Não é medição do Perplexity, ChatGPT Search ou Google AI Overviews"; registra modelo, temperatura, nº de respostas, data e hash das fontes
   - Cache por `(query, hash das fontes, modelo, temperatura, nº de respostas)`; histórico por query e por URL alvo
   - _Critério:_ CA-022.8 e CA-022.9 verificados

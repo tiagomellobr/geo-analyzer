@@ -27,6 +27,14 @@ from geo_analyzer.domain.entities.job import (
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
+from geo_analyzer.domain.entities.simulation import (
+    SIMULATION_LEASE_SECS,
+    Simulation,
+    SimulationRun,
+    SimulationScore,
+    SimulationSource,
+    SimulationStatus,
+)
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.domain.entities.webhook import (
     Webhook,
@@ -35,7 +43,9 @@ from geo_analyzer.domain.entities.webhook import (
     WebhookStatus,
 )
 from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
+from geo_analyzer.domain.metrics.comparison import VariantLabel
 from geo_analyzer.domain.ports.fetcher import DiscoveredUrls, FetchedPage
+from geo_analyzer.domain.ports.llm import RubricScore
 from geo_analyzer.domain.ports.webhooks import PostOutcome
 from geo_analyzer.infrastructure.db.repositories import host_filter
 
@@ -948,3 +958,308 @@ def webhook_fixture(
         failure_count=failure_count,
         created_at=datetime.now(UTC),
     )
+
+
+# ---------------------------------------------------------- simulacao (SPEC-022)
+
+
+def simulation_fixture(
+    *,
+    simulation_id: str = "sim1",
+    query: str = "qual o melhor plano de saude para MEI?",
+    model: str = "engine/teste",
+    judge_model: str = "juiz/teste",
+    num_answers: int = 3,
+    status: SimulationStatus = SimulationStatus.DRAFT,
+    subjective_metrics: tuple = (),
+) -> Simulation:
+    """Simulacao pronta para os testes, em `draft` e sem fontes por padrao."""
+    return Simulation(
+        id=simulation_id,
+        query=query,
+        model=model,
+        judge_model=judge_model,
+        temperature=0.7,
+        num_answers=num_answers,
+        subjective_metrics=subjective_metrics,
+        status=status,
+        created_at=datetime.now(UTC),
+    )
+
+
+def source_fixture(
+    simulation_id: str,
+    idx: int,
+    *,
+    is_target: bool = False,
+    variant: VariantLabel = VariantLabel.ORIGINAL,
+    content: str = "",
+    fetch_error: str | None = None,
+) -> SimulationSource:
+    """Fonte de simulacao pronta; `content` preenchido gera o hash junto."""
+    from geo_analyzer.domain.entities.simulation import content_fingerprint
+
+    return SimulationSource(
+        id=f"{simulation_id}-s{idx}-{variant.value}",
+        simulation_id=simulation_id,
+        idx=idx,
+        url=f"https://fonte{idx}.exemplo.com/pagina",
+        content=content,
+        content_hash=content_fingerprint(content) if content else "",
+        is_target=is_target,
+        variant_label=variant,
+        fetch_error=fetch_error,
+    )
+
+
+class InMemorySimulationRepository:
+    """`SimulationRepository` em dicionario, com a mecanica de lease do SQL.
+
+    As mesmas regras de sempre: mais recente primeiro no historico, cascata na
+    exclusao e `claim` que so entrega simulacao pronta — um dublê que aceita o
+    que o SQL recusa deixaria o teste passar com o banco quebrando.
+    """
+
+    def __init__(self) -> None:
+        self.simulations: dict[str, Simulation] = {}
+        self.sources: dict[str, SimulationSource] = {}
+        self.runs: dict[str, SimulationRun] = {}
+        self.scores: dict[str, list[SimulationScore]] = {}
+
+    async def add(self, simulation: Simulation) -> Simulation:
+        self.simulations[simulation.id] = simulation
+        return simulation
+
+    async def get(self, simulation_id: str) -> Simulation | None:
+        return self.simulations.get(simulation_id)
+
+    async def save(self, simulation: Simulation) -> Simulation:
+        self.simulations[simulation.id] = simulation
+        return simulation
+
+    async def delete(self, simulation_id: str) -> bool:
+        for key, source in list(self.sources.items()):
+            if source.simulation_id == simulation_id:
+                del self.sources[key]
+        for key, run in list(self.runs.items()):
+            if run.simulation_id == simulation_id:
+                self.scores.pop(key, None)
+                del self.runs[key]
+        return self.simulations.pop(simulation_id, None) is not None
+
+    async def list_recent(
+        self,
+        *,
+        limit: int = 50,
+        query: str | None = None,
+        target_url: str | None = None,
+    ) -> Sequence[Simulation]:
+        encontradas = list(self.simulations.values())
+        if query:
+            encontradas = [s for s in encontradas if query.casefold() in s.query.casefold()]
+        if target_url:
+            alvos = {
+                source.simulation_id
+                for source in self.sources.values()
+                if source.is_target and target_url in source.url
+            }
+            encontradas = [s for s in encontradas if s.id in alvos]
+        ordenadas = sorted(
+            encontradas,
+            key=lambda s: (s.created_at.timestamp() if s.created_at else float("-inf"), s.id),
+            reverse=True,
+        )
+        return ordenadas[:limit]
+
+    async def find_cached(self, cache_key: str) -> Simulation | None:
+        prontas = [
+            s
+            for s in self.simulations.values()
+            if s.cache_key == cache_key and s.status is SimulationStatus.COMPLETED
+        ]
+        if not prontas:
+            return None
+        return sorted(
+            prontas,
+            key=lambda s: (s.created_at.timestamp() if s.created_at else float("-inf"), s.id),
+            reverse=True,
+        )[0]
+
+    async def set_sources(self, sources: Sequence[SimulationSource]) -> None:
+        for source in sources:
+            existente = next(
+                (
+                    key
+                    for key, item in self.sources.items()
+                    if item.simulation_id == source.simulation_id
+                    and item.variant_label is source.variant_label
+                    and item.idx == source.idx
+                ),
+                None,
+            )
+            if existente is not None:
+                del self.sources[existente]
+            self.sources[source.id] = source
+
+    async def list_sources(
+        self, simulation_id: str, *, variant: VariantLabel | None = None
+    ) -> Sequence[SimulationSource]:
+        variante = variant or VariantLabel.ORIGINAL
+        encontradas = [
+            source
+            for source in self.sources.values()
+            if source.simulation_id == simulation_id and source.variant_label is variante
+        ]
+        return sorted(encontradas, key=lambda source: source.idx)
+
+    async def add_run(self, run: SimulationRun, scores: Sequence[SimulationScore]) -> SimulationRun:
+        self.runs[run.id] = run
+        self.scores[run.id] = [dataclasses.replace(score, run_id=run.id) for score in scores]
+        return run
+
+    async def list_runs(
+        self, simulation_id: str, *, variant: VariantLabel | None = None
+    ) -> Sequence[SimulationRun]:
+        encontradas = [
+            run
+            for run in self.runs.values()
+            if run.simulation_id == simulation_id
+            and (variant is None or run.variant_label is variant)
+        ]
+        return sorted(encontradas, key=lambda run: (run.variant_label.value, run.answer_index))
+
+    async def scores_for(self, simulation_id: str) -> Mapping[str, Sequence[SimulationScore]]:
+        return {
+            run_id: notas
+            for run_id, notas in self.scores.items()
+            if self.runs[run_id].simulation_id == simulation_id
+        }
+
+    async def claim_next_pending(self, *, max_attempts: int | None = None) -> Simulation | None:
+        # Quem esgotou as tentativas e reprovada com a razao escrita, como no SQL.
+        for simulacao in sorted(
+            (s for s in self.simulations.values() if s.status is SimulationStatus.PENDING),
+            key=lambda s: (s.created_at.timestamp() if s.created_at else float("inf"), s.id),
+        ):
+            if simulacao.attempts_exhausted(max_attempts or 0):
+                self.simulations[simulacao.id] = simulacao.transition_to(
+                    SimulationStatus.FAILED,
+                    now=datetime.now(UTC),
+                    error_message="esgotou as tentativas",
+                )
+                continue
+            assumida = simulacao.claimed(now=datetime.now(UTC)).leased(
+                token=str(uuid.uuid4()),
+                until=datetime.now(UTC) + timedelta(seconds=SIMULATION_LEASE_SECS),
+            )
+            self.simulations[simulacao.id] = assumida
+            return assumida
+        return None
+
+    async def renew_lease(self, simulation_id: str, *, token: str) -> bool:
+        atual = self.simulations.get(simulation_id)
+        if atual is None or atual.lock_token != token:
+            return False
+        self.simulations[simulation_id] = atual.leased(
+            token=token, until=datetime.now(UTC) + timedelta(seconds=SIMULATION_LEASE_SECS)
+        )
+        return True
+
+    async def release_lease(self, simulation_id: str, *, token: str) -> bool:
+        atual = self.simulations.get(simulation_id)
+        if atual is None or atual.lock_token != token:
+            return False
+        self.simulations[simulation_id] = atual.lease_released()
+        return True
+
+    async def requeue_expired(self) -> int:
+        agora = datetime.now(UTC)
+        vencidas = [
+            s
+            for s in self.simulations.values()
+            if s.status is SimulationStatus.RUNNING
+            and s.locked_until is not None
+            and s.locked_until <= agora
+        ]
+        for simulacao in vencidas:
+            self.simulations[simulacao.id] = dataclasses.replace(
+                simulacao.lease_released(), status=SimulationStatus.PENDING, processed_answers=0
+            )
+        return len(vencidas)
+
+    async def return_to_queue(self, simulation_id: str) -> bool:
+        atual = self.simulations.get(simulation_id)
+        if atual is None or atual.status.is_terminal:
+            return False
+        self.simulations[simulation_id] = dataclasses.replace(
+            atual.lease_released(), status=SimulationStatus.PENDING, processed_answers=0
+        )
+        return True
+
+
+class FakeSimulationEngine:
+    """`SimulationEngine` de mentira: respostas e rubricas roteadas pelo teste.
+
+    `answers` e consumida em ciclo; `rubric_scores` recebe a rubrica e devolve
+    a nota. Falhas entram como excecao na lista — o laco do caso de uso e que
+    decide o que fazer com ela, como com o gateway de verdade.
+    """
+
+    def __init__(
+        self,
+        answers: Sequence[str | Exception] = ("A resposta cita [1] e [2].",),
+        *,
+        enabled: bool = True,
+        rubric_scores: Mapping[str, float | Exception] | None = None,
+        engine_model: str = "engine/teste",
+        judge_model: str = "juiz/teste",
+    ) -> None:
+        self._answers = list(answers)
+        self._enabled = enabled
+        self._rubric_scores = dict(rubric_scores or {})
+        self._engine_model = engine_model
+        self._judge_model = judge_model
+        self.generate_calls: list[dict[str, Any]] = []
+        self.judge_calls: list[dict[str, Any]] = []
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def engine_model(self) -> str:
+        return self._engine_model
+
+    @property
+    def judge_model(self) -> str:
+        return self._judge_model
+
+    async def generate_answer(
+        self,
+        *,
+        query: str,
+        sources: Sequence[str],
+        temperature: float,
+    ) -> str:
+        self.generate_calls.append(
+            {"query": query, "sources": list(sources), "temperature": temperature}
+        )
+        resposta = self._answers[len(self.generate_calls) % len(self._answers) - 1]
+        if isinstance(resposta, Exception):
+            raise resposta
+        return resposta
+
+    async def judge_rubric(
+        self,
+        *,
+        metric: str,
+        query: str,
+        answer: str,
+        source_text: str,
+        source_marker: str,
+    ) -> RubricScore:
+        self.judge_calls.append({"metric": metric, "source_marker": source_marker})
+        nota = self._rubric_scores.get(metric, 4.0)
+        if isinstance(nota, Exception):
+            raise nota
+        return RubricScore(value=nota, rationale="justificativa de teste")

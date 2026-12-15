@@ -421,3 +421,116 @@ async def test_suggest_rewrite_recusa_criterio_sem_objetivo() -> None:
             content_excerpt="x",
         )
     await gateway.aclose()
+
+
+# ---------------------------------------------------------- simulacao (SPEC-022)
+
+
+@respx.mock
+async def test_generate_answer_manda_temperatura_e_le_texto_livre() -> None:
+    """CA-022.2: a temperatura da simulacao viaja no payload; a resposta e texto."""
+    route = respx.post(CHAT_URL).mock(
+        return_value=httpx.Response(
+            200, json={"choices": [{"message": {"content": "O plano X é bom [1]."}}]}
+        )
+    )
+    gateway = OpenRouterGateway(make_settings(), sleep=Sleeps())
+
+    resposta = await gateway.generate_answer(
+        query="qual o melhor plano?", sources=["fonte um", "fonte dois"], temperature=0.7
+    )
+    await gateway.aclose()
+
+    assert resposta == "O plano X é bom [1]."
+    payload = json.loads(route.calls[0].request.content)
+    assert payload["temperature"] == 0.7
+    assert payload["model"] == MODEL
+    # Texto livre, nao JSON: a resposta e o objeto de medida.
+    assert "response_format" not in payload
+    user = payload["messages"][1]["content"]
+    assert "<source 1>" in user and "<source 2>" in user
+
+
+@respx.mock
+async def test_generate_answer_sem_fontes_nem_chama_a_api() -> None:
+    route = respx.post(CHAT_URL)
+    gateway = OpenRouterGateway(make_settings(), sleep=Sleeps())
+
+    with pytest.raises(LlmUnavailable):
+        await gateway.generate_answer(query="q", sources=[], temperature=0.7)
+    await gateway.aclose()
+
+    assert route.call_count == 0
+
+
+@respx.mock
+async def test_generate_answer_vazia_e_indisponibilidade() -> None:
+    respx.post(CHAT_URL).mock(
+        return_value=httpx.Response(200, json={"choices": [{"message": {"content": "   "}}]})
+    )
+    gateway = OpenRouterGateway(make_settings(), sleep=Sleeps())
+
+    with pytest.raises(LlmUnavailable, match="vazio|conteudo textual"):
+        await gateway.generate_answer(query="q", sources=["fonte"], temperature=0.7)
+    await gateway.aclose()
+
+
+@respx.mock
+async def test_judge_rubric_usa_o_modelo_juiz_e_json_mode() -> None:
+    """CA-022.5: `SIM_JUDGE_MODEL` julga; a nota chega truncada na faixa 1-5."""
+    route = respx.post(CHAT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"score": 9, "rationale": "ótima"}'}}]},
+        )
+    )
+    gateway = OpenRouterGateway(make_settings(SIM_JUDGE_MODEL="juiz/forte"), sleep=Sleeps())
+
+    nota = await gateway.judge_rubric(
+        metric="relevance",
+        query="pergunta",
+        answer="resposta [1]",
+        source_text="texto da fonte",
+        source_marker="[1]",
+    )
+    await gateway.aclose()
+
+    assert nota.value == 5.0  # 9 truncado para o teto da escala (CA-022.5)
+    assert nota.rationale == "ótima"
+    payload = json.loads(route.calls[0].request.content)
+    assert payload["model"] == "juiz/forte"
+    assert payload["response_format"] == {"type": "json_object"}
+    assert "RELEVANCIA" in payload["messages"][1]["content"]
+
+
+@respx.mock
+async def test_judge_rubric_sem_modelo_proprio_cai_no_principal() -> None:
+    route = respx.post(CHAT_URL).mock(
+        return_value=httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"score": 3}'}}]}
+        )
+    )
+    gateway = OpenRouterGateway(make_settings(), sleep=Sleeps())
+
+    nota = await gateway.judge_rubric(
+        metric="influence", query="q", answer="a", source_text="s", source_marker="[1]"
+    )
+    await gateway.aclose()
+
+    assert nota.value == 3.0
+    assert json.loads(route.calls[0].request.content)["model"] == MODEL
+
+
+@respx.mock
+async def test_judge_rubric_desconhecida_nem_chama_a_api() -> None:
+    """Rubrica fora das 7 e erro de configuracao, nao de LLM: falha na hora."""
+    route = respx.post(CHAT_URL)
+    gateway = OpenRouterGateway(make_settings(), sleep=Sleeps())
+
+    with pytest.raises(LlmUnavailable, match="rubrica desconhecida"):
+        await gateway.judge_rubric(
+            metric="beleza", query="q", answer="a", source_text="s", source_marker="[1]"
+        )
+    await gateway.aclose()
+
+    assert route.call_count == 0

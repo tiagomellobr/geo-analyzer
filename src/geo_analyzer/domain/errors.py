@@ -86,3 +86,24 @@ class NoWebhookEvents(DomainError):
     Um endpoint que nao assina evento nenhum nunca seria chamado: guarda-lo
     seria gravar uma linha que so pode confundir quem ler a tela depois.
     """
+
+
+class SimulationNotFound(DomainError):
+    """Simulacao de visibilidade inexistente (SPEC-022)."""
+
+
+class SimulationUnavailable(DomainError):
+    """Simulacao pedida sem `OPENROUTER_API_KEY` (CA-022.7).
+
+    Unica funcionalidade do produto sem fallback heuristico: nao existe como
+    medir a resposta de um motor generativo sem chamar um. Recusar com a
+    explicacao e mais honesto que oferecer um numero inventado.
+    """
+
+
+class InvalidSimulationSources(DomainError):
+    """Fontes insuficientes, repetidas ou acima do limite do paper (CA-022.1)."""
+
+
+class SimulationNotConfirmed(DomainError):
+    """Execucao pedida sem a confirmacao explicita do custo (CA-022.7)."""

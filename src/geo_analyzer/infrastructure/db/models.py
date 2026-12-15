@@ -505,3 +505,152 @@ class WebhookDeliveryRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class SimulationRow(Base):
+    """Uma simulacao de visibilidade (SPEC-022).
+
+    Nota de schema: a SPEC-022 lista `id, query, model, temperature,
+    num_answers, weight_profile, created_at`. As colunas a mais sao as que a
+    T-022.6 passou a exigir ao pedir que a simulacao **rode como job na fila**:
+    `status`, `attempts`, `locked_until` e `lock_token` sao a mesma mecanica de
+    lease dos jobs (CA-011.3), e sem elas duas instancias do worker assumiriam a
+    mesma simulacao e cobrariam a conta duas vezes. `pending_variant` diz qual
+    rodada esta na fila; `cache_key` e a chave da CA-022.9; `processed_answers`
+    e `total_answers` alimentam o progresso da tela.
+    """
+
+    __tablename__ = "simulations"
+    __table_args__ = (
+        Index("ix_simulations_cache_key", "cache_key"),
+        Index("ix_simulations_locked_until", "locked_until"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    query: Mapped[str] = mapped_column(Text, nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    judge_model: Mapped[str] = mapped_column(String(128), nullable=False)
+    """`SIM_JUDGE_MODEL` efetivo. Guardado junto, e nao deduzido da configuracao
+    atual: o relatorio precisa dizer quem julgou **naquela** execucao."""
+    temperature: Mapped[float] = mapped_column(Float, nullable=False)
+    num_answers: Mapped[int] = mapped_column(Integer, nullable=False)
+    weight_profile: Mapped[str] = mapped_column(String(32), nullable=False, default="geral")
+    subjective_metrics: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    """Rubricas ativas na execucao (`SIM_SUBJECTIVE_METRICS`, CA-022.5)."""
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    pending_variant: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="original", server_default=text("'original'")
+    )
+    processed_answers: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    total_answers: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lock_token: Mapped[str | None] = mapped_column(PgUUID(as_uuid=False), nullable=True)
+    cache_key: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SimulationSourceRow(Base):
+    """Uma fonte apresentada ao motor, com o conteudo que ele leu (CA-022.1).
+
+    `content` e guardado porque a rodada da variante tem de usar as outras
+    quatro fontes **identicas** (CA-022.6): rebaixa-las arriscaria comparar com
+    um site que mudou no meio do experimento, e o ganho medido deixaria de ser
+    atribuivel a reescrita.
+
+    Unico por `(simulation_id, variant_label, idx)`: cada rodada tem uma fonte
+    por posicao, e a variante substitui **apenas** a fonte alvo.
+    """
+
+    __tablename__ = "simulation_sources"
+    __table_args__ = (
+        UniqueConstraint(
+            "simulation_id", "variant_label", "idx", name="uq_simulation_sources_slot"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    simulation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("simulations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    idx: Mapped[int] = mapped_column(Integer, nullable=False)
+    """Posicao na lista numerada do prompt; `[idx + 1]` no texto da resposta."""
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    is_target: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    variant_label: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="original", server_default=text("'original'")
+    )
+    fetch_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class SimulationRunRow(Base):
+    """Uma resposta gerada pelo motor simulado (CA-022.2).
+
+    A resposta crua fica inteira: e ela que o usuario le para conferir de onde
+    saiu cada citacao, e e sobre ela que as metricas foram calculadas. Recalcular
+    a partir do texto guardado e o que torna o resultado auditavel.
+    """
+
+    __tablename__ = "simulation_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "simulation_id", "variant_label", "answer_index", name="uq_simulation_runs_answer"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    simulation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("simulations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    variant_label: Mapped[str] = mapped_column(String(16), nullable=False)
+    answer_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    raw_answer: Mapped[str] = mapped_column(Text, nullable=False)
+    hallucinated: Mapped[list[int]] = mapped_column(JSONB, nullable=False, default=list)
+    """Numeros citados fora da faixa `1..n`, descartados (CA-022.3). A lista fica
+    no relatorio: citacao alucinada e sinal sobre a engine, nao detalhe de log."""
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class SimulationScoreRow(Base):
+    """Valor de uma metrica para uma fonte em uma resposta (CA-022.4, CA-022.5).
+
+    Uma linha por `(resposta, fonte, metrica)`: `pawc`, `word_count` e cada
+    rubrica ativa. Formato longo, e nao uma coluna por metrica, porque o
+    conjunto de rubricas e configuravel (`SIM_SUBJECTIVE_METRICS`) e uma coluna
+    por rubrica exigiria migracao a cada mudanca de configuracao.
+    """
+
+    __tablename__ = "simulation_scores"
+    __table_args__ = (
+        UniqueConstraint(
+            "simulation_run_id", "source_idx", "metric", name="uq_simulation_scores_metric"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    simulation_run_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("simulation_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source_idx: Mapped[int] = mapped_column(Integer, nullable=False)
+    metric: Mapped[str] = mapped_column(String(32), nullable=False)
+    value: Mapped[float] = mapped_column(Float, nullable=False)

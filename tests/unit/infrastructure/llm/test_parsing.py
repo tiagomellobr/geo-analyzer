@@ -132,3 +132,56 @@ def test_reescrita_longa_e_cortada() -> None:
     draft = parse_rewrite('{"before": "' + "a" * 5000 + '", "after": "b"}')
 
     assert len(draft.before) == MAX_REWRITE_CHARS
+
+
+# ---------------------------------------------------------- rubricas (CA-022.5)
+
+
+def test_rubrica_completa() -> None:
+    from geo_analyzer.infrastructure.llm.parsing import parse_rubric
+
+    nota = parse_rubric('{"score": 4, "rationale": "A fonte sustenta a afirmacao."}')
+
+    assert nota.value == 4.0
+    assert nota.rationale == "A fonte sustenta a afirmacao."
+
+
+def test_rubrica_fora_da_faixa_e_truncada_nao_recusada() -> None:
+    """CA-022.5: `0` ou `9` ainda informam a direcao da avaliacao."""
+    from geo_analyzer.infrastructure.llm.parsing import parse_rubric
+
+    assert parse_rubric('{"score": 0, "rationale": "x"}').value == 1.0
+    assert parse_rubric('{"score": 9, "rationale": "x"}').value == 5.0
+
+
+def test_rubrica_nota_como_string_decimal() -> None:
+    from geo_analyzer.infrastructure.llm.parsing import parse_rubric
+
+    assert parse_rubric('{"score": "4,5", "rationale": "x"}').value == 4.5
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"rationale": "sem nota"}',
+        '{"score": null, "rationale": "x"}',
+        '{"score": true, "rationale": "x"}',
+        '{"score": "alta", "rationale": "x"}',
+        '{"score": [4], "rationale": "x"}',
+        "sem json nenhum",
+    ],
+)
+def test_rubrica_sem_nota_e_indisponibilidade(raw: str) -> None:
+    """Sem numero nao ha rubrica: inventar 3 seria fabricar medicao."""
+    from geo_analyzer.infrastructure.llm.parsing import parse_rubric
+
+    with pytest.raises(LlmUnavailable):
+        parse_rubric(raw)
+
+
+def test_rubrica_justificativa_longa_e_cortada() -> None:
+    from geo_analyzer.infrastructure.llm.parsing import MAX_RATIONALE_CHARS, parse_rubric
+
+    nota = parse_rubric('{"score": 3, "rationale": "' + "a" * 5000 + '"}')
+
+    assert len(nota.rationale) == MAX_RATIONALE_CHARS

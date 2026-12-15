@@ -56,7 +56,13 @@ from typing import Protocol
 from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
 from geo_analyzer.bootstrap import configure_logging, log_config, open_runtime
 from geo_analyzer.domain.entities.job import JOB_LEASE_SECS, Job
-from geo_analyzer.domain.ports.repositories import DomainLocks, JobRepository, WorkerHeartbeats
+from geo_analyzer.domain.entities.simulation import SIMULATION_LEASE_SECS
+from geo_analyzer.domain.ports.repositories import (
+    DomainLocks,
+    JobRepository,
+    SimulationRepository,
+    WorkerHeartbeats,
+)
 from geo_analyzer.infrastructure.maintenance.cleanup import CleanupReport, MaintenanceScheduler
 from geo_analyzer.observability import tracing
 from geo_analyzer.settings import Settings, load_settings
@@ -88,6 +94,14 @@ conhecido, entao o que esta esperando precisa reperguntar. Trinta segundos
 custam duas consultas por minuto por job em espera e nao atrasam de forma
 perceptivel uma analise que leva minutos.
 """
+SIMULATION_LEASE_RENEW_NOTE = SIMULATION_LEASE_SECS
+"""Prazo do lease de uma simulacao, renovado pelo mesmo tique de 30s do job.
+
+Referenciado aqui so para deixar explicito que a fila de simulacoes usa o prazo
+da SPEC-022 (15 min), e nao o do job: quem grava o vencimento e o repositorio,
+com o relogio do banco.
+"""
+
 DEAD_WORKER_RETENTION_SECS = 24 * 3600.0
 """Registro de worker morto ha mais que isto e apagado na subida de outro."""
 CLEANUP_TICK_INTERVAL_SECS = 300.0
@@ -109,6 +123,12 @@ quando nao ha o que enviar.
 
 class JobRunner(Protocol):
     async def run(self, job_id: str) -> None: ...
+
+
+class SimulationJobRunner(Protocol):
+    """O que o laco de simulacoes precisa saber fazer (`SimulationRunner`)."""
+
+    async def run(self, simulation_id: str) -> None: ...
 
 
 class ScheduleTicker(Protocol):
@@ -141,6 +161,8 @@ class Worker:
         concurrency: int,
         max_attempts: int | None = None,
         domain_locks: DomainLocks | None = None,
+        simulations: SimulationRepository | None = None,
+        simulation_runner: SimulationJobRunner | None = None,
         max_crawls_per_domain: int = 1,
         domain_retry_secs: float = DOMAIN_RETRY_SECS,
         scheduler: ScheduleTicker | None = None,
@@ -172,6 +194,9 @@ class Worker:
         """`MAX_JOB_ATTEMPTS`; None desliga o limite (CA-011.5)."""
         self._domain_locks = domain_locks
         """Slots de crawl por dominio; None desliga o limite (SPEC-012)."""
+        self._simulations = simulations
+        self._simulation_runner = simulation_runner
+        """Fila das simulacoes de visibilidade (SPEC-022); None desliga o laco."""
         self._max_crawls_per_domain = max(1, max_crawls_per_domain)
         self._domain_retry_secs = domain_retry_secs
         self.worker_id = worker_id or default_worker_id()
@@ -220,6 +245,14 @@ class Worker:
             asyncio.create_task(self._consume(), name=f"worker-consumer-{n}")
             for n in range(self._concurrency)
         ]
+        if self._simulations is not None and self._simulation_runner is not None:
+            # Um consumidor so, qualquer que seja `WORKER_CONCURRENCY`: uma
+            # simulacao sao dezenas de chamadas de LLM em serie (SPEC-022), e
+            # duas em paralelo estourariam o rate limit da chave do usuario sem
+            # entregar resultado mais cedo.
+            consumers.append(
+                asyncio.create_task(self._consume_simulations(), name="worker-simulations")
+            )
         try:
             await self._stopping.wait()
         finally:
@@ -246,6 +279,7 @@ class Worker:
         # interrompido por uma queda de maquina, em que ninguem chegou a
         # devolve-lo para a fila (CA-011.5).
         await self.reap_expired_leases()
+        await self.reap_expired_simulation_leases()
         self._announced = True
 
     async def process_next(self) -> bool:
@@ -315,6 +349,124 @@ class Worker:
                 await self._safely(self._jobs.release_lease(job.id, token=job.lock_token))
             self.in_flight.discard(job.id)
         return True
+
+    async def process_next_simulation(self) -> bool:
+        """Assume e roda a proxima simulacao. False com a fila vazia (SPEC-022).
+
+        Mesmo desenho do `process_next`: a execucao roda em task propria para
+        que o heartbeat possa aborta-la quando o lease passar para outro worker,
+        e o encerramento devolve a simulacao para a fila. O que nao existe aqui
+        e slot de dominio — a simulacao baixa no maximo cinco paginas e o que
+        ela consome de verdade sao chamadas de LLM.
+        """
+        if self._simulations is None or self._simulation_runner is None:
+            return False
+        simulation = await self._simulations.claim_next_pending(max_attempts=self._max_attempts)
+        if simulation is None:
+            return False
+        logger.info(
+            "worker %s: assumiu a simulacao %s (%s)",
+            self.worker_id,
+            simulation.id,
+            simulation.pending_variant.value,
+        )
+        lost = asyncio.Event()
+        work = asyncio.create_task(
+            self._simulation_runner.run(simulation.id), name=f"simulation-{simulation.id}"
+        )
+        lease = asyncio.create_task(
+            self._keep_simulation_lease(simulation.id, simulation.lock_token, work, lost),
+            name=f"simulation-lease-{simulation.id}",
+        )
+        try:
+            await work
+        except asyncio.CancelledError:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            if lost.is_set():
+                logger.warning(
+                    "worker %s: simulacao %s foi reassumida por outro worker; abortada aqui",
+                    self.worker_id,
+                    simulation.id,
+                )
+                return True
+            if await self._safely(self._simulations.return_to_queue(simulation.id)):
+                logger.warning(
+                    "worker %s: simulacao %s interrompida pelo encerramento e devolvida",
+                    self.worker_id,
+                    simulation.id,
+                )
+            raise
+        finally:
+            lease.cancel()
+            await asyncio.gather(lease, return_exceptions=True)
+            if simulation.lock_token is not None:
+                await self._safely(
+                    self._simulations.release_lease(simulation.id, token=simulation.lock_token)
+                )
+        return True
+
+    async def reap_expired_simulation_leases(self) -> int:
+        """Devolve a fila as simulacoes de worker morto; quantas voltaram."""
+        if self._simulations is None:
+            return 0
+        requeued = await self._safely(self._simulations.requeue_expired()) or 0
+        if requeued:
+            logger.warning(
+                "worker %s: %s simulacao(oes) com lease vencido devolvidas para a fila",
+                self.worker_id,
+                requeued,
+            )
+            self.notify()
+        return requeued
+
+    async def _keep_simulation_lease(
+        self,
+        simulation_id: str,
+        token: str | None,
+        work: asyncio.Task[None],
+        lost: asyncio.Event,
+    ) -> None:
+        """Renova o lease da simulacao; aborta se ele passou para outro worker."""
+        if token is None or self._simulations is None:
+            return
+        while True:
+            await asyncio.sleep(self._job_heartbeat_interval)
+            try:
+                alive = await self._simulations.renew_lease(simulation_id, token=token)
+            except Exception:  # noqa: BLE001 - banco fora nao tira a simulacao do worker
+                logger.exception(
+                    "worker %s: falha ao renovar o lease da simulacao %s",
+                    self.worker_id,
+                    simulation_id,
+                )
+                continue
+            if alive:
+                continue
+            if work.done():
+                return
+            # Lease recusado tambem acontece quando a simulacao **concluiu**
+            # entre duas renovacoes: ao terminar ela solta o proprio lease.
+            # Abortar ai cancelaria a finalizacao e anunciaria uma reassuncao
+            # que nao houve.
+            terminada = await self._safely(self._simulations.get(simulation_id))
+            if terminada is not None and terminada.status.is_terminal:
+                return
+            lost.set()
+            work.cancel()
+            return
+
+    async def _consume_simulations(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                processed = await self.process_next_simulation()
+            except Exception:  # noqa: BLE001 - banco fora nao derruba o worker
+                logger.exception(
+                    "worker %s: falha ao consultar a fila de simulacoes", self.worker_id
+                )
+                processed = False
+            if not processed:
+                await self._idle()
 
     async def _hold_domain_slot(self, job: Job) -> bool:
         """Toma um slot de crawl do dominio do job (CA-012.1).
@@ -406,6 +558,7 @@ class Worker:
             if self._stopping.is_set():
                 return
             await self.reap_expired_leases()
+            await self.reap_expired_simulation_leases()
 
     async def _consume(self) -> None:
         while not self._stopping.is_set():
@@ -547,6 +700,8 @@ async def serve(settings: Settings, *, install_signals: Callable[[Worker], None]
             ),
             dispatcher=runtime.dispatcher,
             maintenance=MaintenanceScheduler(runtime.session_factory, settings=settings),
+            simulations=runtime.simulations,
+            simulation_runner=runtime.simulation_runner,
         )
         install_signals(worker)
         await worker.run()

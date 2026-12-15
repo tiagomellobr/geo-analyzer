@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Simulações de visibilidade{% endblock %}
+{% block content %}
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <div class="flex flex-wrap items-start justify-between gap-4">
+    <div>
+      <h1 class="text-xl font-semibold">Simulações de visibilidade</h1>
+      <p class="mt-1 max-w-2xl text-sm text-slate-600">
+        A métrica do estudo GEO: um motor generativo responde à pergunta com as suas páginas e as
+        dos concorrentes como fontes, e a simulação mede <strong>quanto da resposta veio de cada
+        uma</strong> (PAWC e Subjective Impression).
+      </p>
+    </div>
+    {% if available %}
+    <a id="new-simulation" class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white" href="/simulations/new">
+      🔬 Nova simulação
+    </a>
+    {% endif %}
+  </div>
+
+  {% if not available %}
+  <p id="simulation-unavailable" class="mt-4 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+    ⚠️ {{ unavailable_notice }}
+  </p>
+  {% endif %}
+
+  <form method="get" action="/simulations" class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+    <label class="flex-1">
+      <span class="text-xs font-medium text-slate-700">Filtrar por pergunta</span>
+      <input name="query" type="text" value="{{ query }}" placeholder="parte da pergunta"
+             class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+    </label>
+    <label class="flex-1">
+      <span class="text-xs font-medium text-slate-700">Filtrar por URL alvo</span>
+      <input name="target" type="text" value="{{ target }}" placeholder="https://exemplo.com/pagina"
+             class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+    </label>
+    <button type="submit" class="rounded-md border border-slate-300 px-4 py-2 text-sm text-slate-700">
+      Filtrar
+    </button>
+  </form>
+</section>
+
+<section class="mt-8">
+  <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
+    Simulações ({{ simulations | length }})
+  </h2>
+  <table id="simulations-table" class="mt-3 w-full overflow-hidden rounded-lg border border-slate-200 bg-white text-sm">
+    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr>
+        <th class="px-4 py-2">Pergunta</th>
+        <th class="px-4 py-2">Engine simulada</th>
+        <th class="px-4 py-2">Status</th>
+        <th class="px-4 py-2">Criada em</th>
+        <th class="px-4 py-2"></th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-200">
+      {% for simulation in simulations %}
+      <tr data-simulation="{{ simulation.id }}">
+        <td class="max-w-md truncate px-4 py-2">
+          <a class="font-medium underline" href="/simulations/{{ simulation.id }}" title="{{ simulation.query }}">{{ simulation.query }}</a>
+        </td>
+        <td class="whitespace-nowrap px-4 py-2 text-slate-600">{{ simulation.model }}</td>
+        <td class="whitespace-nowrap px-4 py-2">
+          {{ status_labels.get(simulation.status.value, simulation.status.value) }}
+          {% if simulation.status.is_active %}
+          <span class="text-xs text-slate-500">({{ simulation.processed_answers }}/{{ simulation.total_answers }})</span>
+          {% endif %}
+        </td>
+        <td class="whitespace-nowrap px-4 py-2">{{ format_moment(simulation.created_at) }}</td>
+        <td class="whitespace-nowrap px-4 py-2 text-xs">
+          <form method="post" action="/simulations/{{ simulation.id }}/delete" class="inline">
+            <button class="text-rose-700 underline" type="submit">excluir</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td class="px-4 py-6 text-slate-500" colspan="5">Nenhuma simulação ainda.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

@@ -34,6 +34,14 @@ from geo_analyzer.domain.entities.job import (
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import ScheduledAnalysis
+from geo_analyzer.domain.entities.simulation import (
+    SIMULATION_LEASE_SECS,
+    Simulation,
+    SimulationRun,
+    SimulationScore,
+    SimulationSource,
+    SimulationStatus,
+)
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl
 from geo_analyzer.domain.entities.webhook import (
     Webhook,
@@ -42,6 +50,7 @@ from geo_analyzer.domain.entities.webhook import (
     WebhookStatus,
 )
 from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
+from geo_analyzer.domain.metrics.comparison import VariantLabel
 from geo_analyzer.domain.ports.stats import WorkerBeat
 from geo_analyzer.infrastructure.db import mappers
 from geo_analyzer.infrastructure.db.models import (
@@ -59,6 +68,10 @@ from geo_analyzer.infrastructure.db.models import (
     RecommendationStatusRow,
     RewriteSuggestionRow,
     ScheduledAnalysisRow,
+    SimulationRow,
+    SimulationRunRow,
+    SimulationScoreRow,
+    SimulationSourceRow,
     WebhookDeliveryRow,
     WebhookRow,
     WorkerHeartbeatRow,
@@ -165,6 +178,23 @@ def host_filter(site: str) -> str:
         bruto = bruto.split("//", 1)[1]
     bruto = bruto.split("/", 1)[0]
     return bruto.split(":", 1)[0]
+
+
+SIMULATION_ATTEMPTS_EXHAUSTED = (
+    "Simulação esgotou as {max_attempts} tentativas (MAX_JOB_ATTEMPTS) sem concluir. "
+    "Nenhum worker vai assumi-la de novo."
+)
+"""Razao escrita da simulacao reprovada por esgotamento, espelhando a CA-011.5."""
+
+
+def _like_pattern(text: str) -> str:
+    """`%texto%` para ILIKE, com os curingas do usuario escapados.
+
+    O filtro do historico casa por trecho; um `%` digitado na busca nao pode
+    virar curinga por acidente, ou "100%" casaria com qualquer coisa.
+    """
+    escapado = text.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escapado}%"
 
 
 def _lease_deadline() -> Any:
@@ -1532,3 +1562,303 @@ class SqlSystemStats:
             raw = (await session.execute(select(func.version()))).scalar_one()
         match = re.search(r"\d+(?:\.\d+)*", str(raw))
         return match.group(0) if match else str(raw)
+
+
+class SqlSimulationRepository:
+    """Simulacoes de visibilidade em PostgreSQL (SPEC-022).
+
+    Fila propria, com a mesma mecanica de lease da fila de jobs: `FOR UPDATE
+    SKIP LOCKED` para assumir, token para renovar e varredura por lease vencido
+    para devolver. O que muda e so o prazo (`SIMULATION_LEASE_SECS`): uma
+    simulacao sao dezenas de chamadas de LLM em serie, e um lease de 5 minutos a
+    faria parecer abandonada no meio de uma engine lenta.
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def add(self, simulation: Simulation) -> Simulation:
+        async with self._session_factory() as session, session.begin():
+            row = mappers.simulation_to_row(simulation)
+            session.add(row)
+            await session.flush()
+            return mappers.simulation_to_entity(row)
+
+    async def get(self, simulation_id: str) -> Simulation | None:
+        async with self._session_factory() as session:
+            row = await session.get(SimulationRow, simulation_id)
+            return mappers.simulation_to_entity(row) if row else None
+
+    async def save(self, simulation: Simulation) -> Simulation:
+        """Grava o estado. O lease so e tocado quando a simulacao termina."""
+        async with self._session_factory() as session, session.begin():
+            row = await session.get(SimulationRow, simulation.id)
+            if row is None:
+                row = mappers.simulation_to_row(simulation)
+                session.add(row)
+            else:
+                mappers.apply_simulation_to_row(simulation, row)
+            if simulation.status.is_terminal:
+                row.locked_until = None
+                row.lock_token = None
+            await session.flush()
+            return mappers.simulation_to_entity(row)
+
+    async def delete(self, simulation_id: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(
+                    delete(SimulationRow).where(SimulationRow.id == simulation_id)
+                ),
+            )
+            return bool(result.rowcount)
+
+    async def list_recent(
+        self,
+        *,
+        limit: int = 50,
+        query: str | None = None,
+        target_url: str | None = None,
+    ) -> Sequence[Simulation]:
+        """Historico da CA-022.9, mais recente primeiro.
+
+        Os dois filtros casam por **trecho**: quem procura "academia" quer achar
+        a simulacao da pergunta "melhor academia da cidade", e exigir a pergunta
+        inteira de memoria tornaria o filtro inutil. O filtro por URL alvo passa
+        pelas fontes (`is_target`), e nao por uma coluna denormalizada em
+        `simulations`: a fonte alvo da variante pode ser outra URL, e duplicar o
+        dado deixaria as duas leituras divergirem.
+        """
+        async with self._session_factory() as session:
+            stmt = select(SimulationRow)
+            if query:
+                stmt = stmt.where(SimulationRow.query.ilike(_like_pattern(query)))
+            if target_url:
+                alvos = select(SimulationSourceRow.simulation_id).where(
+                    SimulationSourceRow.is_target.is_(True),
+                    SimulationSourceRow.url.ilike(_like_pattern(target_url)),
+                )
+                stmt = stmt.where(SimulationRow.id.in_(alvos))
+            stmt = stmt.order_by(SimulationRow.created_at.desc(), SimulationRow.id.desc())
+            rows = (await session.execute(stmt.limit(limit))).scalars().all()
+            return [mappers.simulation_to_entity(row) for row in rows]
+
+    async def find_cached(self, cache_key: str) -> Simulation | None:
+        """Simulacao **concluida** com a mesma chave (CA-022.9).
+
+        So concluida: reaproveitar uma que falhou devolveria um resultado que
+        nao existe, e uma em andamento ainda nao tem numero nenhum.
+        """
+        if not cache_key:
+            return None
+        async with self._session_factory() as session:
+            stmt = (
+                select(SimulationRow)
+                .where(
+                    SimulationRow.cache_key == cache_key,
+                    SimulationRow.status == SimulationStatus.COMPLETED.value,
+                )
+                .order_by(SimulationRow.created_at.desc())
+                .limit(1)
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            return mappers.simulation_to_entity(row) if row else None
+
+    async def set_sources(self, sources: Sequence[SimulationSource]) -> None:
+        """Grava ou atualiza as fontes, uma por `(simulacao, rodada, idx)`.
+
+        Atualizar em vez de inserir de novo e o que torna a execucao repetivel:
+        uma simulacao reassumida por outro worker rebaixa as fontes e reescreve
+        o mesmo slot, sem duplicar a lista nem violar a constraint.
+        """
+        if not sources:
+            return
+        async with self._session_factory() as session, session.begin():
+            for source in sources:
+                stmt = select(SimulationSourceRow).where(
+                    SimulationSourceRow.simulation_id == source.simulation_id,
+                    SimulationSourceRow.variant_label == source.variant_label.value,
+                    SimulationSourceRow.idx == source.idx,
+                )
+                row = (await session.execute(stmt)).scalar_one_or_none()
+                if row is None:
+                    session.add(mappers.simulation_source_to_row(source))
+                else:
+                    mappers.apply_source_to_row(source, row)
+            await session.flush()
+
+    async def list_sources(
+        self, simulation_id: str, *, variant: VariantLabel | None = None
+    ) -> Sequence[SimulationSource]:
+        async with self._session_factory() as session:
+            stmt = select(SimulationSourceRow).where(
+                SimulationSourceRow.simulation_id == simulation_id,
+                SimulationSourceRow.variant_label == (variant or VariantLabel.ORIGINAL).value,
+            )
+            rows = (await session.execute(stmt.order_by(SimulationSourceRow.idx))).scalars().all()
+            return [mappers.simulation_source_to_entity(row) for row in rows]
+
+    async def add_run(self, run: SimulationRun, scores: Sequence[SimulationScore]) -> SimulationRun:
+        """Grava a resposta e as notas dela no mesmo commit."""
+        async with self._session_factory() as session, session.begin():
+            row = mappers.simulation_run_to_row(run)
+            session.add(row)
+            await session.flush()
+            for score in scores:
+                session.add(
+                    SimulationScoreRow(
+                        simulation_run_id=row.id,
+                        source_idx=score.source_idx,
+                        metric=score.metric,
+                        value=score.value,
+                    )
+                )
+            await session.flush()
+            return mappers.simulation_run_to_entity(row)
+
+    async def list_runs(
+        self, simulation_id: str, *, variant: VariantLabel | None = None
+    ) -> Sequence[SimulationRun]:
+        async with self._session_factory() as session:
+            stmt = select(SimulationRunRow).where(SimulationRunRow.simulation_id == simulation_id)
+            if variant is not None:
+                stmt = stmt.where(SimulationRunRow.variant_label == variant.value)
+            stmt = stmt.order_by(SimulationRunRow.variant_label, SimulationRunRow.answer_index)
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.simulation_run_to_entity(row) for row in rows]
+
+    async def scores_for(self, simulation_id: str) -> Mapping[str, Sequence[SimulationScore]]:
+        """Notas agrupadas por `run_id`, em uma consulta so."""
+        async with self._session_factory() as session:
+            stmt = (
+                select(SimulationScoreRow)
+                .join(SimulationRunRow, SimulationRunRow.id == SimulationScoreRow.simulation_run_id)
+                .where(SimulationRunRow.simulation_id == simulation_id)
+                .order_by(SimulationScoreRow.source_idx, SimulationScoreRow.metric)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            grouped: dict[str, list[SimulationScore]] = {}
+            for row in rows:
+                grouped.setdefault(row.simulation_run_id, []).append(
+                    mappers.simulation_score_to_entity(row)
+                )
+            return grouped
+
+    async def claim_next_pending(self, *, max_attempts: int | None = None) -> Simulation | None:
+        """Assume a simulacao `pending` mais antiga sem lease em vigor.
+
+        Mesmo desenho do `claim_next_ready` dos jobs: a que esgotou as
+        tentativas e reprovada com a razao escrita e a varredura segue para a
+        proxima, em vez de o worker dormir com fila cheia.
+        """
+        async with self._session_factory() as session, session.begin():
+            while True:
+                stmt = (
+                    select(SimulationRow)
+                    .where(
+                        SimulationRow.status == SimulationStatus.PENDING.value,
+                        or_(
+                            SimulationRow.locked_until.is_(None),
+                            SimulationRow.locked_until < func.now(),
+                        ),
+                    )
+                    .order_by(SimulationRow.created_at, SimulationRow.id)
+                    .limit(1)
+                    .with_for_update(skip_locked=True)
+                )
+                row = (await session.execute(stmt)).scalar_one_or_none()
+                if row is None:
+                    return None
+                simulation = mappers.simulation_to_entity(row)
+                now = (await session.execute(select(func.now()))).scalar_one()
+                if max_attempts is not None and simulation.attempts_exhausted(max_attempts):
+                    exhausted = simulation.transition_to(
+                        SimulationStatus.FAILED,
+                        now=now,
+                        error_message=SIMULATION_ATTEMPTS_EXHAUSTED.format(
+                            max_attempts=max_attempts
+                        ),
+                    )
+                    mappers.apply_simulation_to_row(exhausted, row)
+                    row.locked_until = None
+                    row.lock_token = None
+                    await session.flush()
+                    logger.warning(
+                        "simulacao %s reprovada: esgotou %s tentativa(s)",
+                        simulation.id,
+                        max_attempts,
+                    )
+                    continue
+                claimed = simulation.claimed(now=now).leased(
+                    token=str(uuid.uuid4()),
+                    until=now + timedelta(seconds=SIMULATION_LEASE_SECS),
+                )
+                mappers.apply_simulation_to_row(claimed, row)
+                row.lock_token = claimed.lock_token
+                row.locked_until = claimed.locked_until
+                await session.flush()
+                return mappers.simulation_to_entity(row)
+
+    async def renew_lease(self, simulation_id: str, *, token: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            stmt = (
+                update(SimulationRow)
+                .where(SimulationRow.id == simulation_id, SimulationRow.lock_token == token)
+                .values(locked_until=_in_seconds(SIMULATION_LEASE_SECS))
+            )
+            result = cast(CursorResult[Any], await session.execute(stmt))
+            return result.rowcount == 1
+
+    async def release_lease(self, simulation_id: str, *, token: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            stmt = (
+                update(SimulationRow)
+                .where(SimulationRow.id == simulation_id, SimulationRow.lock_token == token)
+                .values(locked_until=None, lock_token=None)
+            )
+            result = cast(CursorResult[Any], await session.execute(stmt))
+            return result.rowcount == 1
+
+    async def requeue_expired(self) -> int:
+        """Devolve para a fila as simulacoes de worker morto; quantas voltaram."""
+        async with self._session_factory() as session, session.begin():
+            stmt = (
+                select(SimulationRow)
+                .where(
+                    SimulationRow.status == SimulationStatus.RUNNING.value,
+                    SimulationRow.locked_until.is_not(None),
+                    SimulationRow.locked_until < func.now(),
+                )
+                .order_by(SimulationRow.created_at, SimulationRow.id)
+                .with_for_update(skip_locked=True)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            for row in rows:
+                row.status = SimulationStatus.PENDING.value
+                row.processed_answers = 0
+                row.locked_until = None
+                row.lock_token = None
+                logger.warning(
+                    "simulacao %s: lease vencido, devolvida para a fila",
+                    row.id,
+                )
+            return len(rows)
+
+    async def return_to_queue(self, simulation_id: str) -> bool:
+        """Devolve a simulacao em andamento para `pending` (encerramento do worker).
+
+        O progresso volta a zero: a rodada e indivisivel — as `N` respostas
+        precisam sair da mesma entrada para que o desvio entre elas seja o ruido
+        da engine (CA-022.2), e retomar pela metade misturaria duas passadas.
+        """
+        async with self._session_factory() as session, session.begin():
+            stmt = select(SimulationRow).where(SimulationRow.id == simulation_id).with_for_update()
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            if row is None or SimulationStatus(row.status).is_terminal:
+                return False
+            row.status = SimulationStatus.PENDING.value
+            row.processed_answers = 0
+            row.locked_until = None
+            row.lock_token = None
+            return True

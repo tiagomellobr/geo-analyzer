@@ -17,12 +17,19 @@ from typing import Any, Final
 import httpx
 
 from geo_analyzer.domain.entities.criterion import CriterionName
-from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable, RewriteDraft
+from geo_analyzer.domain.entities.simulation import SubjectiveMetric
+from geo_analyzer.domain.ports.llm import (
+    LlmEvaluation,
+    LlmUnavailable,
+    RewriteDraft,
+    RubricScore,
+)
 from geo_analyzer.infrastructure import metrics
-from geo_analyzer.infrastructure.llm import prompts
+from geo_analyzer.infrastructure.llm import prompts, sim_prompts
 from geo_analyzer.infrastructure.llm.parsing import (
     parse_evaluation,
     parse_rewrite,
+    parse_rubric,
     parse_summary,
 )
 from geo_analyzer.settings import Settings
@@ -142,6 +149,70 @@ class OpenRouterGateway:
         raw = await self._chat(messages, json_object=True)
         return parse_rewrite(raw)
 
+    # ------------------------------------------------- simulacao (SPEC-022)
+
+    @property
+    def engine_model(self) -> str:
+        """Modelo que responde como motor generativo (rotulo da CA-022.8)."""
+        return self._model
+
+    @property
+    def judge_model(self) -> str:
+        """Modelo juiz das rubricas; `SIM_JUDGE_MODEL` ou o principal (CA-022.5)."""
+        return self._settings.judge_model
+
+    async def generate_answer(
+        self,
+        *,
+        query: str,
+        sources: Sequence[str],
+        temperature: float,
+    ) -> str:
+        """Uma resposta do motor simulado sobre as fontes numeradas (CA-022.2).
+
+        Texto livre, nao JSON: a resposta e o objeto de medida, e pedir JSON
+        mudaria a forma do que o estudo mede. A temperatura vem da simulacao
+        (`SIM_TEMPERATURE`, 0,7 no paper) e nao da configuracao de avaliacao —
+        a variancia entre as respostas **e** o dado da CA-022.2.
+        """
+        if not sources:
+            raise LlmUnavailable("simulacao sem fontes nao tem o que responder")
+        messages = sim_prompts.build_answer_messages(
+            query=query,
+            sources=sources,
+            max_chars=self._settings.SIM_MAX_SOURCE_CHARS,
+        )
+        raw = await self._chat(messages, json_object=False, temperature=temperature)
+        text = raw.strip()
+        if not text:
+            raise LlmUnavailable("motor simulado respondeu vazio")
+        return text
+
+    async def judge_rubric(
+        self,
+        *,
+        metric: str,
+        query: str,
+        answer: str,
+        source_text: str,
+        source_marker: str,
+    ) -> RubricScore:
+        """Pontua uma rubrica de Subjective Impression, de 1 a 5 (CA-022.5)."""
+        try:
+            rubric = SubjectiveMetric(metric)
+        except ValueError as exc:
+            raise LlmUnavailable(f"rubrica desconhecida: {metric}") from exc
+        messages = sim_prompts.build_judge_messages(
+            metric=rubric,
+            query=query,
+            answer=answer,
+            source_text=source_text,
+            source_marker=source_marker,
+            max_chars=self._settings.SIM_MAX_SOURCE_CHARS,
+        )
+        raw = await self._chat(messages, json_object=True, model=self._settings.judge_model)
+        return parse_rubric(raw)
+
     # ---------------------------------------------------------------- extras
 
     async def list_models(self) -> tuple[str, ...]:
@@ -175,7 +246,14 @@ class OpenRouterGateway:
             "X-Title": APP_TITLE,
         }
 
-    async def _chat(self, messages: Sequence[prompts.Message], *, json_object: bool) -> str:
+    async def _chat(
+        self,
+        messages: Sequence[prompts.Message],
+        *,
+        json_object: bool,
+        temperature: float | None = None,
+        model: str | None = None,
+    ) -> str:
         """Uma inferencia: semaforo, retry e extracao do texto da resposta.
 
         Aqui tambem e onde a inferencia vira metrica (CA-018.2): uma chamada
@@ -185,7 +263,9 @@ class OpenRouterGateway:
         """
         try:
             async with self._semaphore:
-                response = await self._post_chat(messages, json_object=json_object)
+                response = await self._post_chat(
+                    messages, json_object=json_object, temperature=temperature, model=model
+                )
             content = _first_message_content(response)
         except LlmUnavailable:
             metrics.observe_llm("error")
@@ -209,9 +289,16 @@ class OpenRouterGateway:
         metrics.observe_tokens(prompt=prompt_tokens, completion=completion_tokens)
 
     async def _post_chat(
-        self, messages: Sequence[prompts.Message], *, json_object: bool
+        self,
+        messages: Sequence[prompts.Message],
+        *,
+        json_object: bool,
+        temperature: float | None = None,
+        model: str | None = None,
     ) -> httpx.Response:
-        payload = self._payload(messages, json_object=json_object)
+        payload = self._payload(
+            messages, json_object=json_object, temperature=temperature, model=model
+        )
         last_error = "nenhuma tentativa concluida"
 
         for attempt in range(len(RETRY_BACKOFF_SECONDS) + 1):
@@ -240,7 +327,9 @@ class OpenRouterGateway:
                     self._model,
                 )
                 self._json_mode = False
-                payload = self._payload(messages, json_object=False)
+                payload = self._payload(
+                    messages, json_object=False, temperature=temperature, model=model
+                )
                 continue
 
             if response.status_code not in RETRYABLE_STATUS:
@@ -261,11 +350,28 @@ class OpenRouterGateway:
 
         raise LlmUnavailable(f"LLM indisponivel apos as retentativas ({last_error})")
 
-    def _payload(self, messages: Sequence[prompts.Message], *, json_object: bool) -> dict[str, Any]:
+    def _payload(
+        self,
+        messages: Sequence[prompts.Message],
+        *,
+        json_object: bool,
+        temperature: float | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Corpo da chamada. `model` e `temperature` so viajam quando pedidos.
+
+        A avaliacao de criterio continua sem `temperature` no payload, como
+        sempre esteve: quem define o default e o modelo, e manda-lo agora
+        mudaria o `prompt_hash` de nada e invalidaria o cache de inferencia ja
+        pago (CA-002.5). A simulacao, ao contrario, **precisa** da temperatura
+        explicita: 0,7 e parte da definicao da medida (CA-022.2).
+        """
         payload: dict[str, Any] = {
-            "model": self._model,
+            "model": model or self._model,
             "messages": [dict(message) for message in messages],
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
         if json_object and self._json_mode:
             payload["response_format"] = {"type": "json_object"}
         return payload

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import platform
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -30,6 +31,7 @@ from geo_analyzer.application.queries.benchmark import GapAnalysis, host_label
 from geo_analyzer.application.queries.dashboard import build_dashboard
 from geo_analyzer.application.queries.history import build_history
 from geo_analyzer.application.queries.select_pages import build_select_pages
+from geo_analyzer.application.queries.simulation import SimulationReport, build_simulation_report
 from geo_analyzer.application.queries.static_report import (
     STATUS_ORDER,
     build_static_report,
@@ -55,6 +57,13 @@ from geo_analyzer.application.use_cases.generate_rewrite import (
 )
 from geo_analyzer.application.use_cases.schedules import CreateScheduleUseCase
 from geo_analyzer.application.use_cases.select_pages import SelectPagesUseCase
+from geo_analyzer.application.use_cases.simulations import (
+    AddVariantUseCase,
+    ConfirmSimulationUseCase,
+    CreateSimulationUseCase,
+    SimulationNotFound,
+    active_metrics,
+)
 from geo_analyzer.domain import url_policy
 from geo_analyzer.domain.criteria.catalog import (
     PAPER_DELTA_SUM,
@@ -69,6 +78,17 @@ from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.entities.job import Job, JobStatus
 from geo_analyzer.domain.entities.page import Page
 from geo_analyzer.domain.entities.schedule import Frequency, parse_frequency
+from geo_analyzer.domain.entities.simulation import (
+    MAX_COMPETITORS,
+    MAX_SOURCES,
+    NO_API_KEY_NOTICE,
+    SUBJECTIVE_LABELS,
+    WORD_COUNT_NOTE,
+    Simulation,
+    SimulationStatus,
+    estimate_cost,
+    honesty_notice,
+)
 from geo_analyzer.domain.entities.webhook import (
     DELIVERY_HISTORY,
     EVENT_LABELS,
@@ -83,12 +103,16 @@ from geo_analyzer.domain.errors import (
     CompetitorAlreadyExists,
     CompetitorIsReference,
     EmptySelection,
+    InvalidSimulationSources,
     NoWebhookEvents,
     ScheduleAlreadyExists,
+    SimulationNotConfirmed,
+    SimulationUnavailable,
     UnknownFrequency,
     UnknownWebhookEvent,
     UrlPolicyError,
 )
+from geo_analyzer.domain.metrics.comparison import WITHIN_NOISE_LABEL, VariantLabel
 from geo_analyzer.domain.rank_advice import parse_rank, rank_options
 from geo_analyzer.infrastructure.http.fetcher import HttpxHtmlFetcher
 from geo_analyzer.infrastructure.pdf import benchmark as pdf_benchmark
@@ -109,6 +133,8 @@ from geo_analyzer.interface.deps import (
     RewriteRepositoryDep,
     ScheduleRepositoryDep,
     SettingsDep,
+    SimulationQueueDep,
+    SimulationRepositoryDep,
     SystemStatsDep,
     WebhookDispatcherDep,
     WebhookRepositoryDep,
@@ -200,6 +226,19 @@ FREQUENCY_LABELS: tuple[tuple[str, str], ...] = tuple(
 ANALYZED_SITES_LIMIT = 50
 """Sites ja analisados oferecidos nas telas de benchmark (CA-009.1). Alem disso a
 lista deixa de ser escolhivel e vira rolagem."""
+
+SIMULATIONS_LIMIT = 50
+"""Simulacoes no historico de `GET /simulations` (CA-022.9). Mesmo criterio do
+`ANALYZED_SITES_LIMIT`: alem disso a tabela deixa de ser escaneavel."""
+
+SIMULATION_STATUS_LABELS: dict[str, str] = {
+    SimulationStatus.DRAFT.value: "aguardando confirmação de custo",
+    SimulationStatus.PENDING.value: "na fila",
+    SimulationStatus.RUNNING.value: "gerando respostas",
+    SimulationStatus.COMPLETED.value: "concluída",
+    SimulationStatus.FAILED.value: "falhou",
+}
+"""Rotulo legivel de cada status de simulacao, nas telas e no SSE (SPEC-022)."""
 
 ACTIVITY_LIMIT = 200
 """Acoes listadas em `GET /activity` (CA-010.4). O log nao e paginado: ele
@@ -1772,3 +1811,313 @@ async def _require_webhook(webhooks: WebhookRepositoryDep, webhook_id: str) -> W
     if webhook is None:
         raise HTTPException(status_code=404, detail="webhook nao encontrado")
     return webhook
+
+
+# ---------------------------------------------- SPEC-022: simulacao de visibilidade
+
+
+@router.get("/simulations")
+async def simulations_page(
+    request: Request,
+    simulations: SimulationRepositoryDep,
+    settings: SettingsDep,
+    query: Annotated[str | None, Query()] = None,
+    target: Annotated[str | None, Query()] = None,
+) -> HTMLResponse:
+    """Historico de simulacoes, filtravel por pergunta e por URL alvo (CA-022.9)."""
+    return templates.TemplateResponse(
+        request,
+        "simulations.html",
+        {
+            "simulations": await simulations.list_recent(
+                limit=SIMULATIONS_LIMIT, query=query, target_url=target
+            ),
+            "query": query or "",
+            "target": target or "",
+            "available": settings.llm_enabled,
+            "unavailable_notice": NO_API_KEY_NOTICE,
+            "status_labels": SIMULATION_STATUS_LABELS,
+        },
+    )
+
+
+@router.get("/simulations/new")
+async def new_simulation_form(
+    request: Request, settings: SettingsDep, jobs: JobRepositoryDep
+) -> HTMLResponse:
+    """Formulario da simulacao, com o custo estimado **antes** de executar (CA-022.7)."""
+    return templates.TemplateResponse(
+        request, "simulation_new.html", await _simulation_form_context(settings, jobs)
+    )
+
+
+@router.post("/simulations", response_model=None)
+async def create_simulation(
+    request: Request,
+    simulations: SimulationRepositoryDep,
+    jobs: JobRepositoryDep,
+    activity: ActivityLogDep,
+    queue: SimulationQueueDep,
+    settings: SettingsDep,
+    resolver: HostResolverDep,
+    query: Annotated[str, Form()],
+    target_url: Annotated[str, Form()],
+    competitor_urls: Annotated[list[str] | None, Form()] = None,
+    confirm_cost: Annotated[bool, Form()] = False,
+) -> HTMLResponse | RedirectResponse:
+    """Monta a simulacao e a enfileira, se o custo foi confirmado (CA-022.1, CA-022.7).
+
+    A validacao de SSRF da CA-001.2 vale aqui tambem: as fontes sao baixadas
+    pelo mesmo crawler, e uma simulacao e um jeito de pedir ao servidor que
+    busque cinco URLs. Host privado derruba o formulario inteiro, sem criar nada.
+
+    `confirm_cost` ausente **nao** dispara nada: a CA-022.7 exige o ato
+    explicito, e a tela volta com a estimativa e o erro inline.
+    """
+    informadas = [url for url in (competitor_urls or []) if url.strip()]
+    try:
+        alvo = await _validate(target_url, resolver=resolver, settings=settings)
+        concorrentes = [
+            await _validate(url, resolver=resolver, settings=settings) for url in informadas
+        ]
+    except UrlPolicyError as exc:
+        return await _simulation_form_error(
+            request, settings, jobs, str(exc), query, target_url, informadas
+        )
+
+    use_case = CreateSimulationUseCase(
+        simulations=simulations, settings=settings, engine_enabled=settings.llm_enabled
+    )
+    try:
+        simulation = await use_case.execute(
+            query=query, target_url=alvo, competitor_urls=concorrentes
+        )
+    except SimulationUnavailable as exc:
+        return await _simulation_form_error(
+            request, settings, jobs, str(exc), query, target_url, informadas, status_code=409
+        )
+    except InvalidSimulationSources as exc:
+        return await _simulation_form_error(
+            request, settings, jobs, str(exc), query, target_url, informadas
+        )
+
+    if not confirm_cost:
+        # Rascunho gravado, nada disparado: a tela da simulacao mostra o
+        # orcamento e o botao de confirmar (CA-022.7).
+        return RedirectResponse(f"/simulations/{simulation.id}", status_code=303)
+
+    confirm = ConfirmSimulationUseCase(simulations=simulations, engine_enabled=settings.llm_enabled)
+    await confirm.execute(simulation.id, confirmed=True)
+    await activity.record(
+        ActivityAction.SIMULATION_CREATED,
+        ActivityEntity.SIMULATION,
+        simulation.id,
+        details={"query": simulation.query, "url": alvo, "model": simulation.model},
+    )
+    if queue is not None:
+        queue.notify()
+    return RedirectResponse(f"/simulations/{simulation.id}", status_code=303)
+
+
+@router.post("/simulations/{simulation_id}/run", response_model=None)
+async def run_simulation(
+    simulation_id: str,
+    simulations: SimulationRepositoryDep,
+    activity: ActivityLogDep,
+    queue: SimulationQueueDep,
+    settings: SettingsDep,
+    confirm_cost: Annotated[bool, Form()] = False,
+) -> RedirectResponse:
+    """Confirma o custo de um rascunho e o enfileira (CA-022.7)."""
+    use_case = ConfirmSimulationUseCase(
+        simulations=simulations, engine_enabled=settings.llm_enabled
+    )
+    try:
+        simulation = await use_case.execute(simulation_id, confirmed=confirm_cost)
+    except SimulationNotFound as exc:
+        raise HTTPException(status_code=404, detail="simulacao nao encontrada") from exc
+    except SimulationNotConfirmed as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SimulationUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await activity.record(
+        ActivityAction.SIMULATION_CREATED,
+        ActivityEntity.SIMULATION,
+        simulation.id,
+        details={"query": simulation.query, "model": simulation.model},
+    )
+    if queue is not None:
+        queue.notify()
+    return RedirectResponse(f"/simulations/{simulation_id}", status_code=303)
+
+
+@router.get("/simulations/{simulation_id}")
+async def simulation_report(
+    request: Request,
+    simulation_id: str,
+    simulations: SimulationRepositoryDep,
+    settings: SettingsDep,
+) -> HTMLResponse:
+    """Resultado da simulacao, com o rotulo de honestidade (CA-022.8)."""
+    report = await _simulation_report(simulations, simulation_id, settings)
+    return templates.TemplateResponse(
+        request,
+        "simulation_report.html",
+        {
+            "report": report,
+            "simulation": report.simulation,
+            "status_labels": SIMULATION_STATUS_LABELS,
+            "subjective_labels": SUBJECTIVE_LABELS,
+            "word_count_note": WORD_COUNT_NOTE,
+            "available": settings.llm_enabled,
+            "unavailable_notice": NO_API_KEY_NOTICE,
+            "within_noise_label": WITHIN_NOISE_LABEL,
+        },
+    )
+
+
+@router.post("/simulations/{simulation_id}/variant", response_model=None)
+async def add_simulation_variant(
+    simulation_id: str,
+    simulations: SimulationRepositoryDep,
+    queue: SimulationQueueDep,
+    settings: SettingsDep,
+    resolver: HostResolverDep,
+    content: Annotated[str | None, Form()] = None,
+    url: Annotated[str | None, Form()] = None,
+    control: Annotated[bool, Form()] = False,
+) -> RedirectResponse:
+    """Roda a comparacao antes/depois, ou o controle `identity` (CA-022.6)."""
+    endereco: str | None = None
+    if url and url.strip():
+        try:
+            endereco = await _validate(url, resolver=resolver, settings=settings)
+        except UrlPolicyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    use_case = AddVariantUseCase(
+        simulations=simulations, settings=settings, engine_enabled=settings.llm_enabled
+    )
+    try:
+        await use_case.execute(
+            simulation_id,
+            variant=VariantLabel.IDENTITY if control else VariantLabel.VARIANT,
+            content=content,
+            url=endereco,
+        )
+    except SimulationNotFound as exc:
+        raise HTTPException(status_code=404, detail="simulacao nao encontrada") from exc
+    except InvalidSimulationSources as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SimulationUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if queue is not None:
+        queue.notify()
+    return RedirectResponse(f"/simulations/{simulation_id}", status_code=303)
+
+
+@router.post("/simulations/{simulation_id}/delete")
+async def delete_simulation(
+    simulation_id: str,
+    simulations: SimulationRepositoryDep,
+    activity: ActivityLogDep,
+) -> RedirectResponse:
+    """Apaga a simulacao e, em cascata, fontes, respostas e notas."""
+    if not await simulations.delete(simulation_id):
+        raise HTTPException(status_code=404, detail="simulacao nao encontrada")
+    await activity.record(
+        ActivityAction.SIMULATION_DELETED, ActivityEntity.SIMULATION, simulation_id, details={}
+    )
+    return RedirectResponse("/simulations", status_code=303)
+
+
+async def _simulation_report(
+    simulations: SimulationRepositoryDep, simulation_id: str, settings: SettingsDep
+) -> SimulationReport:
+    """O relatorio da simulacao, ou 404."""
+    simulation = await simulations.get(simulation_id)
+    if simulation is None:
+        raise HTTPException(status_code=404, detail="simulacao nao encontrada")
+    fontes = {
+        variant: await simulations.list_sources(simulation_id, variant=variant)
+        for variant in VariantLabel
+    }
+    return build_simulation_report(
+        simulation,
+        fontes,
+        await simulations.list_runs(simulation_id),
+        await simulations.scores_for(simulation_id),
+        max_source_chars=settings.SIM_MAX_SOURCE_CHARS,
+    )
+
+
+async def _simulation_form_context(
+    settings: SettingsDep,
+    jobs: JobRepositoryDep,
+    *,
+    error: str | None = None,
+    query: str = "",
+    target_url: str = "",
+    competitor_urls: Sequence[str] = (),
+) -> dict[str, object]:
+    """Contexto do formulario, com a estimativa de custo da CA-022.7.
+
+    A estimativa e calculada com o numero **maximo** de fontes: ela aparece
+    antes de o usuario terminar de preencher, e um orcamento que cresce
+    enquanto se digita seria pior que o teto desde o inicio.
+    """
+    rascunho = Simulation(
+        id="",
+        query=query,
+        model=settings.OPENROUTER_MODEL,
+        judge_model=settings.judge_model,
+        temperature=settings.SIM_TEMPERATURE,
+        num_answers=settings.SIM_NUM_ANSWERS,
+        subjective_metrics=active_metrics(settings),
+    )
+    return {
+        "estimate": estimate_cost(
+            rascunho,
+            num_sources=MAX_SOURCES,
+            max_source_chars=settings.SIM_MAX_SOURCE_CHARS,
+        ),
+        "notice": honesty_notice(settings.OPENROUTER_MODEL),
+        "available": settings.llm_enabled,
+        "unavailable_notice": NO_API_KEY_NOTICE,
+        "subjective_labels": SUBJECTIVE_LABELS,
+        "active_metrics": active_metrics(settings),
+        "max_competitors": MAX_COMPETITORS,
+        "competitor_slots": range(MAX_COMPETITORS),
+        "analyzed_sites": await jobs.list_analyzed_sites(limit=ANALYZED_SITES_LIMIT),
+        "error": error,
+        "query": query,
+        "target_url": target_url,
+        "competitor_urls": list(competitor_urls),
+    }
+
+
+async def _simulation_form_error(
+    request: Request,
+    settings: SettingsDep,
+    jobs: JobRepositoryDep,
+    error: str,
+    query: str,
+    target_url: str,
+    competitor_urls: Sequence[str],
+    *,
+    status_code: int = 400,
+) -> HTMLResponse:
+    """Reexibe o formulario com a mensagem inline, preservando o que foi digitado."""
+    return templates.TemplateResponse(
+        request,
+        "simulation_new.html",
+        await _simulation_form_context(
+            settings,
+            jobs,
+            error=error,
+            query=query,
+            target_url=target_url,
+            competitor_urls=competitor_urls,
+        ),
+        status_code=status_code,
+    )

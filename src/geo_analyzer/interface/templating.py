@@ -145,6 +145,18 @@ def format_delta(delta: float | None) -> str:
     return f"{delta:+.1f}"
 
 
+def format_impression(value: float | None) -> str:
+    """Fracao de visibilidade (0-1) como percentual sem sinal (`12,3%`).
+
+    PAWC e Word Count normalizados somam 1 entre as fontes (CA-022.4), entao a
+    leitura natural e "que parte da resposta veio desta fonte" — percentual,
+    nao a fracao crua. Sem sinal, ao contrario do ganho da Eq. 4.
+    """
+    if value is None:
+        return "—"
+    return f"{value * 100:.1f}%".replace(".", ",")
+
+
 def build_templates() -> Jinja2Templates:
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.globals.update(
@@ -160,6 +172,7 @@ def build_templates() -> Jinja2Templates:
         format_delta=format_delta,
         format_points=format_points,
         format_percent=format_percent,
+        format_impression=format_impression,
         EFFORT_CLASSES=EFFORT_CLASSES,
         EFFORT_LABELS=EFFORT_LABELS,
         RANK_ADVICE_CLASSES=RANK_ADVICE_CLASSES,

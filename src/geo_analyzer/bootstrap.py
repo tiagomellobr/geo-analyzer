@@ -31,6 +31,7 @@ from geo_analyzer.infrastructure.db.repositories import (
     SqlRecommendationStatusRepository,
     SqlRewriteSuggestionRepository,
     SqlScheduleRepository,
+    SqlSimulationRepository,
     SqlSystemStats,
     SqlWebhookRepository,
     SqlWorkerHeartbeats,
@@ -41,6 +42,7 @@ from geo_analyzer.infrastructure.llm.openrouter import OpenRouterGateway
 from geo_analyzer.infrastructure.webhooks.dispatcher import WebhookDispatcher
 from geo_analyzer.infrastructure.webhooks.poster import HttpxWebhookPoster
 from geo_analyzer.interface.runner import AnalysisRunner
+from geo_analyzer.interface.simulation_runner import SimulationRunner
 from geo_analyzer.observability import tracing
 from geo_analyzer.observability.logging_setup import configure_logging as _configure_logging
 from geo_analyzer.settings import Settings
@@ -82,9 +84,15 @@ class Runtime:
     """Quem enfileira e entrega os eventos dos webhooks (CA-016.2)."""
     stats: SqlSystemStats
     """Leituras agregadas para as metricas e o painel de saude (SPEC-018, SPEC-020)."""
+    simulations: SqlSimulationRepository
+    """Simulacoes de visibilidade e a fila delas (SPEC-022)."""
     llm_gateway: LlmGateway
     model_check: ModelCheck
     runner: AnalysisRunner
+    simulation_runner: SimulationRunner
+    """Executor da fila de simulacoes; usa o gateway HTTP, nunca o cache de
+    inferencia — a resposta de uma engine a temperatura 0,7 nao se repete, e
+    cachea-la por criterio nao faria sentido nenhum."""
 
 
 @asynccontextmanager
@@ -98,6 +106,7 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
         model_check = await check_model_on_boot(http_gateway)
         jobs = SqlJobRepository(session_factory)
         pages = SqlPageRepository(session_factory)
+        simulations = SqlSimulationRepository(session_factory)
         webhooks = SqlWebhookRepository(session_factory)
         dispatcher = WebhookDispatcher(webhooks=webhooks, poster=poster)
         # CA-002.3: modelo inutilizavel significa modo heuristico de verdade.
@@ -109,6 +118,11 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
             llm=llm_gateway,
             llm_disabled_warning=llm_disabled_warning(model_check),
             notify=NotifyJobWebhooksUseCase(sink=dispatcher, pages=pages),
+        )
+        simulation_runner = SimulationRunner(
+            settings=settings,
+            simulations=simulations,
+            engine=http_gateway,
         )
         yield Runtime(
             settings=settings,
@@ -128,9 +142,11 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
             webhooks=webhooks,
             dispatcher=dispatcher,
             stats=SqlSystemStats(session_factory),
+            simulations=simulations,
             llm_gateway=llm_gateway,
             model_check=model_check,
             runner=runner,
+            simulation_runner=simulation_runner,
         )
     finally:
         # O exportador de spans tem fila propria: sem o shutdown, os ultimos

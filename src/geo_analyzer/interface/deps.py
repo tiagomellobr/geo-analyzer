@@ -25,6 +25,7 @@ from geo_analyzer.domain.ports.repositories import (
     RecommendationStatusRepository,
     RewriteSuggestionRepository,
     ScheduleRepository,
+    SimulationRepository,
     WebhookRepository,
     WorkerHeartbeats,
 )
@@ -149,6 +150,23 @@ def get_system_stats(request: Request) -> SystemStats | None:
     return stats
 
 
+def get_simulation_repository(request: Request) -> SimulationRepository:
+    """Simulacoes de visibilidade (SPEC-022)."""
+    repository: SimulationRepository = request.app.state.simulation_repository
+    return repository
+
+
+def get_simulation_queue(request: Request) -> QueueNotifier | None:
+    """Worker embutido, para acordar a fila de simulacoes ao confirmar uma.
+
+    E o mesmo objeto do `get_queue_notifier`: o worker tem um laco por fila, mas
+    um unico sinal de "ha trabalho novo" — um consumidor ocioso de simulacoes
+    acordado por um job apenas reconsulta a propria fila e volta a dormir.
+    """
+    worker: QueueNotifier | None = request.app.state.worker
+    return worker
+
+
 def get_rate_limiter(request: Request) -> SlidingWindowLimiter:
     """Contador de requisicoes da API por IP (CA-015.9).
 
@@ -187,3 +205,5 @@ WebhookRepositoryDep = Annotated[WebhookRepository, Depends(get_webhook_reposito
 WebhookDispatcherDep = Annotated[WebhookDispatcherLike | None, Depends(get_webhook_dispatcher)]
 RateLimiterDep = Annotated[SlidingWindowLimiter, Depends(get_rate_limiter)]
 SystemStatsDep = Annotated[SystemStats | None, Depends(get_system_stats)]
+SimulationRepositoryDep = Annotated[SimulationRepository, Depends(get_simulation_repository)]
+SimulationQueueDep = Annotated[QueueNotifier | None, Depends(get_simulation_queue)]

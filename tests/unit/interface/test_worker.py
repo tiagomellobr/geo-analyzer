@@ -14,11 +14,14 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from geo_analyzer.domain.entities.job import Job, JobStatus
+from geo_analyzer.domain.entities.simulation import SimulationStatus
 from geo_analyzer.worker import DeliveryPump, ScheduleTicker, Worker
 from tests.doubles import (
     InMemoryDomainLocks,
     InMemoryJobRepository,
+    InMemorySimulationRepository,
     InMemoryWorkerHeartbeats,
+    simulation_fixture,
 )
 
 BASE = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
@@ -1028,3 +1031,208 @@ async def test_falha_na_entrega_nao_derruba_o_worker() -> None:
     await asyncio.wait_for(task, timeout=TIMEOUT)
 
     assert runner.started, "o consumo da fila seguiu apesar da falha na entrega"
+
+
+# --------------------------------------------------------------- simulacoes (SPEC-022)
+
+
+class GatedSimulationRunner:
+    """Conclui a rodada quando `gate` abre; registra as simulacoes assumidas."""
+
+    def __init__(self, simulations: InMemorySimulationRepository) -> None:
+        self._simulations = simulations
+        self.gate = asyncio.Event()
+        self.started: list[str] = []
+        self.cancelled: list[str] = []
+        self.running = 0
+
+    async def run(self, simulation_id: str) -> None:
+        self.started.append(simulation_id)
+        self.running += 1
+        try:
+            await self.gate.wait()
+            simulacao = await self._simulations.get(simulation_id)
+            assert simulacao is not None
+            await self._simulations.save(replace(simulacao, status=SimulationStatus.COMPLETED))
+        except asyncio.CancelledError:
+            self.cancelled.append(simulation_id)
+            raise
+        finally:
+            self.running -= 1
+
+
+def _worker_com_simulacoes(
+    jobs: InMemoryJobRepository,
+    simulations: InMemorySimulationRepository,
+    runner: GatedSimulationRunner,
+    **kwargs: float,
+) -> Worker:
+    return Worker(
+        jobs=jobs,
+        runner=GatedRunner(jobs),
+        heartbeats=InMemoryWorkerHeartbeats(),
+        worker_id="teste:1:sim",
+        concurrency=1,
+        poll_interval=kwargs.get("poll_interval", 0.01),
+        heartbeat_interval=30.0,
+        job_heartbeat_interval=kwargs.get("job_heartbeat_interval", 30.0),
+        lease_reap_interval=kwargs.get("lease_reap_interval", 30.0),
+        shutdown_grace=kwargs.get("shutdown_grace", 1.0),
+        scheduler_interval=30.0,
+        webhook_flush_interval=30.0,
+        simulations=simulations,
+        simulation_runner=runner,
+    )
+
+
+async def _enfileirar_simulacao(
+    simulations: InMemorySimulationRepository, simulation_id: str = "sim1"
+) -> None:
+    await simulations.add(simulation_fixture(simulation_id=simulation_id))
+    atual = await simulations.get(simulation_id)
+    assert atual is not None
+    await simulations.save(atual.confirmed(now=BASE))
+
+
+async def test_fila_de_simulacoes_vazia_nao_processa_nada() -> None:
+    simulations = InMemorySimulationRepository()
+    runner = GatedSimulationRunner(simulations)
+
+    assert (
+        await _worker_com_simulacoes(
+            InMemoryJobRepository(), simulations, runner
+        ).process_next_simulation()
+        is False
+    )
+    assert runner.started == []
+
+
+async def test_worker_sem_a_fila_de_simulacoes_nao_processa_nada() -> None:
+    """`simulations=None` desliga o laco: instalações antigas seguem iguais."""
+    assert (
+        await _worker(
+            InMemoryJobRepository(), GatedRunner(InMemoryJobRepository())
+        ).process_next_simulation()
+        is False
+    )
+
+
+async def test_assume_a_simulacao_com_lease_e_o_solta_no_fim() -> None:
+    """T-022.6: a simulacao roda como job na fila, com lease proprio."""
+    simulations = InMemorySimulationRepository()
+    await _enfileirar_simulacao(simulations)
+    runner = GatedSimulationRunner(simulations)
+    runner.gate.set()
+
+    assert (
+        await _worker_com_simulacoes(
+            InMemoryJobRepository(), simulations, runner
+        ).process_next_simulation()
+        is True
+    )
+
+    simulacao = await simulations.get("sim1")
+    assert simulacao is not None
+    assert simulacao.status is SimulationStatus.COMPLETED
+    assert simulacao.attempts == 1
+    assert simulacao.lock_token is None
+
+
+async def test_heartbeat_da_simulacao_renova_o_lease_enquanto_ela_roda() -> None:
+    """15 min de lease, renovado pelo mesmo tique do job (SPEC-022)."""
+    simulations = InMemorySimulationRepository()
+    await _enfileirar_simulacao(simulations)
+    runner = GatedSimulationRunner(simulations)
+    worker = _worker_com_simulacoes(
+        InMemoryJobRepository(), simulations, runner, job_heartbeat_interval=0.01
+    )
+
+    task = asyncio.create_task(worker.process_next_simulation())
+    await _until(lambda: runner.running == 1)
+    renovado = (await simulations.get("sim1")).locked_until  # type: ignore[union-attr]
+    await _until(
+        lambda: (
+            (s := simulations.simulations["sim1"]).locked_until != renovado
+            and s.lock_token is not None
+        )
+    )
+    runner.gate.set()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+    assert runner.cancelled == []
+
+
+async def test_simulacao_interrompida_no_encerramento_volta_para_a_fila() -> None:
+    """Shutdown com a rodada em voo: ela ressurge para o proximo worker."""
+    simulations = InMemorySimulationRepository()
+    await _enfileirar_simulacao(simulations)
+    runner = GatedSimulationRunner(simulations)  # gate nunca abre
+    worker = _worker_com_simulacoes(
+        InMemoryJobRepository(), simulations, runner, shutdown_grace=0.05
+    )
+
+    task = asyncio.create_task(worker.run())
+    await _until(lambda: runner.running == 1)
+    worker.stop()
+    await asyncio.wait_for(task, timeout=TIMEOUT)
+
+    assert runner.cancelled == ["sim1"]
+    simulacao = await simulations.get("sim1")
+    assert simulacao is not None
+    assert simulacao.status is SimulationStatus.PENDING
+
+
+async def test_varredura_devolve_para_a_fila_a_simulacao_de_worker_morto() -> None:
+    """O lease vencido devolve a simulacao: queda de maquina nao a perde."""
+    simulations = InMemorySimulationRepository()
+    await _enfileirar_simulacao(simulations)
+    assumida = await simulations.claim_next_pending(max_attempts=3)
+    assert assumida is not None
+    # Forca o vencimento no dublê.
+    simulations.simulations["sim1"] = replace(
+        assumida, locked_until=datetime.now(UTC) - timedelta(seconds=1)
+    )
+
+    worker = _worker_com_simulacoes(
+        InMemoryJobRepository(), simulations, GatedSimulationRunner(simulations)
+    )
+    assert await worker.reap_expired_simulation_leases() == 1
+
+    simulacao = await simulations.get("sim1")
+    assert simulacao is not None
+    assert simulacao.status is SimulationStatus.PENDING
+    assert simulacao.lock_token is None
+
+
+async def test_o_laco_da_subida_varre_simulacoes_de_worker_morto() -> None:
+    """`announce` retoma o que uma queda de maquina deixou `running`."""
+    simulations = InMemorySimulationRepository()
+    await _enfileirar_simulacao(simulations)
+    assumida = await simulations.claim_next_pending(max_attempts=3)
+    assert assumida is not None
+    simulations.simulations["sim1"] = replace(
+        assumida, locked_until=datetime.now(UTC) - timedelta(seconds=1)
+    )
+
+    worker = _worker_com_simulacoes(
+        InMemoryJobRepository(), simulations, GatedSimulationRunner(simulations)
+    )
+    await worker.announce()
+
+    assert (await simulations.get("sim1")).status is SimulationStatus.PENDING  # type: ignore[union-attr]
+
+
+async def test_simulacao_que_esgotou_as_tentativas_e_reprovada_e_nao_assumida() -> None:
+    """Mesma regra de esgotamento da fila de jobs (CA-011.5)."""
+    simulations = InMemorySimulationRepository()
+    await _enfileirar_simulacao(simulations)
+    await simulations.save(replace(await simulations.get("sim1"), attempts=3))  # type: ignore[arg-type]
+    runner = GatedSimulationRunner(simulations)
+    worker = _worker_com_simulacoes(InMemoryJobRepository(), simulations, runner)
+    worker._max_attempts = 3
+
+    assert await worker.process_next_simulation() is False
+    assert runner.started == []
+    simulacao = await simulations.get("sim1")
+    assert simulacao is not None
+    assert simulacao.status is SimulationStatus.FAILED

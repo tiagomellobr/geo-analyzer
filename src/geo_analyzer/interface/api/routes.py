@@ -16,12 +16,14 @@ from geo_analyzer.application.queries.export import build_csv, build_json
 from geo_analyzer.application.queries.report import build_report
 from geo_analyzer.domain.entities.activity import ActivityAction, ActivityEntity
 from geo_analyzer.domain.entities.job import Job
+from geo_analyzer.domain.entities.simulation import Simulation
 from geo_analyzer.infrastructure.pdf import report as pdf_report
 from geo_analyzer.interface.deps import (
     ActivityLogDep,
     JobRepositoryDep,
     PageRepositoryDep,
     PdfCacheDep,
+    SimulationRepositoryDep,
 )
 
 router = APIRouter(include_in_schema=False)
@@ -78,6 +80,47 @@ async def job_status(request: Request, job_id: str, jobs: JobRepositoryDep) -> E
                     "retry": RETRY_MS,
                 }
                 return
+
+            if current.status.is_terminal:
+                return
+            if await request.is_disconnected():
+                return
+            await asyncio.sleep(POLL_INTERVAL_SECS)
+
+    return EventSourceResponse(events())
+
+
+@router.get("/simulations/{simulation_id}/status")
+async def simulation_status(
+    request: Request, simulation_id: str, simulations: SimulationRepositoryDep
+) -> EventSourceResponse:
+    """Stream SSE do progresso da simulacao (T-022.6).
+
+    Mesmo desenho do stream de job: o cliente reconecta sozinho, o servidor
+    encerra em estado terminal e o payload so e emitido quando muda. Nao ha
+    estado de espera intermediario — a simulacao confirmada entra na fila e
+    roda ate o fim, ou falha.
+    """
+    simulation = await simulations.get(simulation_id)
+    if simulation is None:
+        raise HTTPException(status_code=404, detail="simulacao nao encontrada")
+
+    async def events() -> AsyncIterator[dict[str, object]]:
+        last: str | None = None
+        while True:
+            current = await simulations.get(simulation_id)
+            if current is None:
+                yield {
+                    "event": "error",
+                    "data": json.dumps({"error": "simulacao removida"}),
+                    "retry": RETRY_MS,
+                }
+                return
+
+            payload = json.dumps(_simulation_snapshot(current))
+            if payload != last:
+                last = payload
+                yield {"data": payload, "retry": RETRY_MS}
 
             if current.status.is_terminal:
                 return
@@ -201,4 +244,16 @@ def _snapshot(job: Job) -> dict[str, Any]:
         "progress_percent": job.progress_percent,
         "warning_message": job.warning_message,
         "error_message": job.error_message,
+    }
+
+
+def _simulation_snapshot(simulation: Simulation) -> dict[str, Any]:
+    """Payload de progresso da simulacao: respostas geradas de N (SPEC-022)."""
+    return {
+        "status": simulation.status.value,
+        "variant": simulation.pending_variant.value,
+        "total_answers": simulation.total_answers,
+        "processed_answers": simulation.processed_answers,
+        "progress_percent": simulation.progress_percent,
+        "error_message": simulation.error_message,
     }

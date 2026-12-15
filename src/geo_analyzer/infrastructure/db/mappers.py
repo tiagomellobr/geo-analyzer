@@ -19,6 +19,14 @@ from geo_analyzer.domain.entities.page import Badge, Page
 from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.entities.rewrite import RewriteSuggestion
 from geo_analyzer.domain.entities.schedule import Frequency, ScheduledAnalysis
+from geo_analyzer.domain.entities.simulation import (
+    Simulation,
+    SimulationRun,
+    SimulationScore,
+    SimulationSource,
+    SimulationStatus,
+    SubjectiveMetric,
+)
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.domain.entities.webhook import (
     Webhook,
@@ -27,6 +35,7 @@ from geo_analyzer.domain.entities.webhook import (
     WebhookStatus,
     events_to_values,
 )
+from geo_analyzer.domain.metrics.comparison import VariantLabel
 from geo_analyzer.infrastructure.db.models import (
     ActivityLogRow,
     BenchmarkCompetitorRow,
@@ -39,6 +48,10 @@ from geo_analyzer.infrastructure.db.models import (
     RecommendationStatusRow,
     RewriteSuggestionRow,
     ScheduledAnalysisRow,
+    SimulationRow,
+    SimulationRunRow,
+    SimulationScoreRow,
+    SimulationSourceRow,
     WebhookDeliveryRow,
     WebhookRow,
 )
@@ -442,3 +455,174 @@ def _known_events(raw: list[str] | None) -> list[WebhookEvent]:
         except ValueError:
             continue
     return known
+
+
+def simulation_to_entity(row: SimulationRow) -> Simulation:
+    return Simulation(
+        id=row.id,
+        query=row.query,
+        model=row.model,
+        judge_model=row.judge_model,
+        temperature=row.temperature,
+        num_answers=row.num_answers,
+        weight_profile=row.weight_profile,
+        subjective_metrics=_known_metrics(row.subjective_metrics),
+        status=SimulationStatus(row.status),
+        pending_variant=VariantLabel(row.pending_variant),
+        processed_answers=row.processed_answers,
+        total_answers=row.total_answers,
+        attempts=row.attempts,
+        locked_until=row.locked_until,
+        lock_token=row.lock_token,
+        cache_key=row.cache_key,
+        error_message=row.error_message,
+        created_at=row.created_at,
+        started_at=row.started_at,
+        finished_at=row.finished_at,
+    )
+
+
+def simulation_to_row(simulation: Simulation) -> SimulationRow:
+    return SimulationRow(
+        id=simulation.id,
+        query=simulation.query,
+        model=simulation.model,
+        judge_model=simulation.judge_model,
+        temperature=simulation.temperature,
+        num_answers=simulation.num_answers,
+        weight_profile=simulation.weight_profile,
+        subjective_metrics=[metric.value for metric in simulation.subjective_metrics],
+        status=simulation.status.value,
+        pending_variant=simulation.pending_variant.value,
+        processed_answers=simulation.processed_answers,
+        total_answers=simulation.total_answers,
+        attempts=simulation.attempts,
+        cache_key=simulation.cache_key,
+        error_message=simulation.error_message,
+        started_at=simulation.started_at,
+        finished_at=simulation.finished_at,
+    )
+
+
+def apply_simulation_to_row(simulation: Simulation, row: SimulationRow) -> SimulationRow:
+    """Copia o estado da simulacao para a linha.
+
+    `locked_until` e `lock_token` ficam de fora pela mesma razao do `save` dos
+    jobs: quem escreve o lease sao as instrucoes da fila, e copiar aqui um lease
+    lido antes do ultimo heartbeat o empurraria para o passado no meio da
+    execucao. `query`, `model`, `temperature` e `num_answers` tambem nao mudam —
+    eles definem *qual* medicao e esta, e alterar um deles seria outra simulacao.
+    """
+    row.status = simulation.status.value
+    row.pending_variant = simulation.pending_variant.value
+    row.processed_answers = simulation.processed_answers
+    row.total_answers = simulation.total_answers
+    row.attempts = simulation.attempts
+    row.cache_key = simulation.cache_key
+    row.error_message = simulation.error_message
+    row.started_at = simulation.started_at
+    row.finished_at = simulation.finished_at
+    return row
+
+
+def simulation_source_to_entity(row: SimulationSourceRow) -> SimulationSource:
+    return SimulationSource(
+        id=row.id,
+        simulation_id=row.simulation_id,
+        idx=row.idx,
+        url=row.url,
+        content=row.content,
+        content_hash=row.content_hash,
+        is_target=row.is_target,
+        variant_label=VariantLabel(row.variant_label),
+        fetch_error=row.fetch_error,
+        created_at=row.created_at,
+    )
+
+
+def simulation_source_to_row(source: SimulationSource) -> SimulationSourceRow:
+    return SimulationSourceRow(
+        id=source.id,
+        simulation_id=source.simulation_id,
+        idx=source.idx,
+        url=source.url,
+        content=source.content,
+        content_hash=source.content_hash,
+        is_target=source.is_target,
+        variant_label=source.variant_label.value,
+        fetch_error=source.fetch_error,
+    )
+
+
+def apply_source_to_row(source: SimulationSource, row: SimulationSourceRow) -> SimulationSourceRow:
+    """Atualiza a fonte daquele slot: o conteudo baixado e o erro de busca.
+
+    `idx`, `variant_label` e `simulation_id` sao a identidade do slot e nao
+    mudam; a URL muda quando o usuario troca a fonte alvo da variante por outra.
+    """
+    row.url = source.url
+    row.content = source.content
+    row.content_hash = source.content_hash
+    row.is_target = source.is_target
+    row.fetch_error = source.fetch_error
+    return row
+
+
+def simulation_run_to_entity(row: SimulationRunRow) -> SimulationRun:
+    return SimulationRun(
+        id=row.id,
+        simulation_id=row.simulation_id,
+        variant_label=VariantLabel(row.variant_label),
+        answer_index=row.answer_index,
+        raw_answer=row.raw_answer,
+        hallucinated=tuple(int(value) for value in row.hallucinated or []),
+        created_at=row.created_at,
+    )
+
+
+def simulation_run_to_row(run: SimulationRun) -> SimulationRunRow:
+    return SimulationRunRow(
+        id=run.id,
+        simulation_id=run.simulation_id,
+        variant_label=run.variant_label.value,
+        answer_index=run.answer_index,
+        raw_answer=run.raw_answer,
+        hallucinated=list(run.hallucinated),
+    )
+
+
+def simulation_score_to_entity(row: SimulationScoreRow) -> SimulationScore:
+    return SimulationScore(
+        id=row.id,
+        run_id=row.simulation_run_id,
+        source_idx=row.source_idx,
+        metric=row.metric,
+        value=row.value,
+    )
+
+
+def simulation_score_to_row(score: SimulationScoreRow | SimulationScore) -> SimulationScoreRow:
+    if isinstance(score, SimulationScoreRow):  # pragma: no cover - conveniencia de tipo
+        return score
+    return SimulationScoreRow(
+        id=score.id or None,
+        simulation_run_id=score.run_id,
+        source_idx=score.source_idx,
+        metric=score.metric,
+        value=score.value,
+    )
+
+
+def _known_metrics(raw: list[str] | None) -> tuple[SubjectiveMetric, ...]:
+    """Rubricas reconhecidas da linha, na ordem gravada.
+
+    Valor desconhecido e ignorado em vez de levantar: uma rubrica removida do
+    produto nao pode impedir a leitura de uma simulacao antiga que a usou.
+    """
+    known: list[SubjectiveMetric] = []
+    for value in raw or []:
+        try:
+            known.append(SubjectiveMetric(value))
+        except ValueError:
+            continue
+    return tuple(known)

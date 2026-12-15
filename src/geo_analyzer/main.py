@@ -85,6 +85,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.webhook_dispatcher = runtime.dispatcher
         app.state.analysis_runner = runtime.runner
         app.state.system_stats = runtime.stats
+        app.state.simulation_repository = runtime.simulations
         app.state.host_resolver = SystemHostResolver()
 
         worker_task: asyncio.Task[None] | None = None
@@ -105,6 +106,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 ),
                 dispatcher=runtime.dispatcher,
                 maintenance=MaintenanceScheduler(runtime.session_factory, settings=settings),
+                simulations=runtime.simulations,
+                simulation_runner=runtime.simulation_runner,
             )
             app.state.worker = worker
             await worker.announce()
@@ -156,6 +159,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.llm_gateway = None
     app.state.webhook_repository = None
     app.state.webhook_dispatcher = None
+    app.state.simulation_repository = None
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> JSONResponse:

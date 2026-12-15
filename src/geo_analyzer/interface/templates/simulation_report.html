@@ -1,0 +1,250 @@
+{% extends "base.html" %}
+{% block title %}Simulação — {{ simulation.query[:60] }}{% endblock %}
+{% block content %}
+{% set round_labels = {"original": "Rodada original", "variant": "Rodada variante (depois)", "identity": "Rodada de controle (identity)"} %}
+
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <div class="flex flex-wrap items-start justify-between gap-4">
+    <div class="max-w-3xl">
+      <h1 class="text-xl font-semibold">{{ simulation.query }}</h1>
+      <p class="mt-1 text-sm text-slate-600">
+        {{ simulation.num_answers }} respostas por rodada · temperatura {{ simulation.temperature }} ·
+        criada em {{ format_moment(simulation.created_at) }}
+      </p>
+    </div>
+    <a class="text-sm underline" href="/simulations">← Todas as simulações</a>
+  </div>
+
+  {# CA-022.8: o rotulo de honestidade acompanha TODO resultado de simulacao. #}
+  <p id="honesty-notice" class="mt-4 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+    ⚠️ {{ report.notice }}
+  </p>
+
+  {% if not available %}
+  <p id="simulation-unavailable" class="mt-4 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-900">
+    {{ unavailable_notice }}
+  </p>
+  {% endif %}
+
+  {% if simulation.error_message %}
+  <p id="simulation-error" role="alert" class="mt-4 rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-800">
+    {{ simulation.error_message }}
+  </p>
+  {% endif %}
+
+  {# ---------------------------------------------------------- rascunho: confirmar custo (CA-022.7) #}
+  {% if simulation.awaiting_confirmation %}
+  <div id="cost-confirmation" class="mt-6 rounded-md border border-slate-200 bg-slate-50 px-4 py-3">
+    <h2 class="text-sm font-semibold">Esta simulação é um rascunho — nada foi gasto ainda.</h2>
+    <p class="mt-1 text-sm text-slate-700">
+      Uma rodada custa <strong>{{ report.estimate.total_calls }} chamadas de LLM</strong>
+      ({{ report.estimate.generation_calls }} respostas{% if report.estimate.judge_calls %} +
+      {{ report.estimate.judge_calls }} de juiz{% endif %}), no máximo ≈ {{ report.estimate.max_tokens }} tokens,
+      na engine <code>{{ report.estimate.model }}</code>.
+    </p>
+    <form method="post" action="/simulations/{{ simulation.id }}/run" class="mt-3">
+      <label class="flex items-start gap-2 text-xs text-slate-600">
+        <input id="confirm-cost" type="checkbox" name="confirm_cost" value="true" class="mt-0.5" {% if not available %}disabled{% endif %}>
+        <span>Confirmo o custo estimado e autorizo a execução.</span>
+      </label>
+      <button id="confirm-run" type="submit"
+              class="mt-3 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white"
+              {% if not available %}disabled{% endif %}>
+        Executar simulação
+      </button>
+    </form>
+  </div>
+  {% endif %}
+
+  {# ---------------------------------------------------------- em andamento: progresso por SSE (T-022.6) #}
+  {% if simulation.status.is_active %}
+  <div id="simulation-progress" class="mt-6">
+    <p class="text-sm text-slate-700">
+      <span id="status">{{ status_labels.get(simulation.status.value, simulation.status.value) }}</span>
+      {% if simulation.pending_variant.value != "original" %}
+      — rodada <strong>{{ round_labels.get(simulation.pending_variant.value, simulation.pending_variant.value) | lower }}</strong>
+      {% endif %}
+    </p>
+    <div class="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+      <div id="bar" class="h-2 bg-slate-900" style="width: {{ simulation.progress_percent }}%"></div>
+    </div>
+    <p class="mt-2 text-sm text-slate-600">
+      <span id="counts">{{ simulation.processed_answers }}/{{ simulation.total_answers }}</span> respostas geradas
+    </p>
+    <p id="error" role="alert" class="mt-4 rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-800" hidden></p>
+  </div>
+  {% endif %}
+</section>
+
+{# ---------------------------------------------------------- resultado por rodada #}
+{% for round in report.rounds %}
+<section class="mt-8 rounded-lg border border-slate-200 bg-white p-6" data-round="{{ round.variant.value }}">
+  <div class="flex flex-wrap items-baseline justify-between gap-2">
+    <h2 class="text-lg font-semibold">{{ round_labels.get(round.variant.value, round.variant.value) }}</h2>
+    <p class="text-xs text-slate-500">
+      {{ round.answers }} respostas
+      {% if round.hallucinations %}
+      · <span class="text-amber-800">{{ round.hallucinations }} citação(ões) alucinada(s) descartada(s)</span>
+      {% endif %}
+    </p>
+  </div>
+
+  <table class="mt-3 w-full text-sm">
+    <thead class="text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr>
+        <th class="py-1 pr-4">Fonte</th>
+        <th class="py-1 pr-4" title="Position-Adjusted Word Count (Eq. 3) — métrica principal">PAWC</th>
+        <th class="py-1 pr-4" title="Word Count (Eq. 2) — sem desconto de posição">Word Count</th>
+        {% for metric in simulation.subjective_metrics %}
+        <th class="py-1 pr-2 text-center" title="{{ subjective_labels[metric] }}">{{ metric.value }}</th>
+        {% endfor %}
+        {% if simulation.subjective_metrics %}
+        <th class="py-1 pr-2 text-center" title="Média bruta 1–5 das rubricas">média 1–5</th>
+        <th class="py-1 text-center" title="Média das rubricas calibrada para a escala do PAWC (§3.4 do paper)">média calibrada</th>
+        {% endif %}
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-100">
+      {% for source in round.sources %}
+      <tr data-source="{{ source.idx }}" {% if source.is_target %}class="bg-emerald-50/40"{% endif %}>
+        <td class="max-w-md truncate py-2 pr-4">
+          <code class="text-xs">{{ source.marker }}</code>
+          <span class="ml-1" title="{{ source.url }}">{{ source.url }}</span>
+          {% if source.is_target %}
+          <span class="ml-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-800">alvo</span>
+          {% endif %}
+          {% if source.fetch_error %}
+          <span class="ml-1 text-xs text-rose-700" title="{{ source.fetch_error }}">(não baixou)</span>
+          {% endif %}
+        </td>
+        <td class="whitespace-nowrap py-2 pr-4 font-medium">
+          {{ format_impression(source.pawc.mean) }}
+          {% if source.pawc.has_spread %}<span class="text-xs font-normal text-slate-500">± {{ format_impression(source.pawc.stdev) }}</span>{% endif %}
+        </td>
+        <td class="whitespace-nowrap py-2 pr-4 text-slate-600">{{ format_impression(source.word_count.mean) }}</td>
+        {% for metric in simulation.subjective_metrics %}
+        <td class="py-2 pr-2 text-center text-slate-700">
+          {% set nota = source.rubrics.get(metric) %}
+          {{ '%.1f'|format(nota) if nota is not none else "—" }}
+        </td>
+        {% endfor %}
+        {% if simulation.subjective_metrics %}
+        <td class="py-2 pr-2 text-center text-slate-700">
+          {{ '%.1f'|format(source.rubric_mean) if source.rubric_mean is not none else "—" }}
+        </td>
+        <td class="py-2 text-center text-slate-700">{{ format_impression(source.calibrated_mean) }}</td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="mt-2 text-xs text-slate-500">
+    PAWC e Word Count normalizados somam 100% entre as fontes de cada resposta. {{ word_count_note }}
+  </p>
+
+  {% if round.runs %}
+  <details class="mt-4 text-xs text-slate-600">
+    <summary class="cursor-pointer font-medium text-slate-700">Respostas geradas ({{ round.answers }})</summary>
+    <div class="mt-2 space-y-3">
+      {% for run in round.runs %}
+      <div class="rounded-md border border-slate-200 bg-slate-50 p-3">
+        <p class="whitespace-pre-wrap">{{ run.raw_answer }}</p>
+        {% if run.hallucinated %}
+        <p class="mt-1 text-amber-800">Citações descartadas por apontarem fonte inexistente: {{ run.hallucinated | join(", ") }}</p>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </details>
+  {% endif %}
+</section>
+{% endfor %}
+
+{# ---------------------------------------------------------- comparacao antes/depois (CA-022.6) #}
+{% if report.gain %}
+<section id="gain" class="mt-8 rounded-lg border border-slate-200 bg-white p-6">
+  <h2 class="text-lg font-semibold">Antes × depois da página alvo</h2>
+  <p class="mt-2 text-sm text-slate-700">
+    PAWC: {{ format_impression(report.gain.before) }} → {{ format_impression(report.gain.after) }}
+    {% if report.gain.percent is not none %}
+    · ganho relativo <strong>{{ format_percent(report.gain.percent) }}</strong> (Eq. 4)
+    {% else %}
+    · sem ganho relativo: a rodada original não citou a página alvo
+    {% endif %}
+  </p>
+  {% if report.gain.within_noise %}
+  <p class="mt-2 rounded-md border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-700">
+    📉 <strong>{{ within_noise_label }}</strong> — a diferença é menor que a variação da própria engine
+    (± {{ format_impression(report.gain.noise) }}){% if report.control_noise is not none %}, medida pela rodada de controle{% endif %}.
+  </p>
+  {% else %}
+  <p class="mt-2 rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">
+    📈 Ganho acima da margem de variação da engine (± {{ format_impression(report.gain.noise) }}).
+  </p>
+  {% endif %}
+</section>
+{% endif %}
+
+{# ---------------------------------------------------------- nova rodada: variante ou controle #}
+{% if simulation.status.value == "completed" and available %}
+<section id="variant-form" class="mt-8 rounded-lg border border-slate-200 bg-white p-6">
+  <h2 class="text-lg font-semibold">Comparar com uma versão otimizada</h2>
+  <p class="mt-1 text-sm text-slate-600">
+    Cole o texto reescrito da página alvo <strong>ou</strong> aponte a URL da versão nova.
+    As outras fontes continuam idênticas — é o desenho experimental do paper.
+    O custo de uma rodada nova é o mesmo estimado acima.
+  </p>
+  <form method="post" action="/simulations/{{ simulation.id }}/variant" class="mt-3">
+    <label class="block">
+      <span class="text-xs font-medium text-slate-700">Texto reescrito da página alvo</span>
+      <textarea name="content" rows="5" placeholder="Cole aqui o conteúdo otimizado da página"
+                    class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm"></textarea>
+    </label>
+    <label class="mt-3 block">
+      <span class="text-xs font-medium text-slate-700">…ou a URL da versão nova</span>
+      <input name="url" type="text" placeholder="https://exemplo.com/pagina-v2"
+             class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+    </label>
+    <div class="mt-3 flex flex-wrap items-center gap-4">
+      <button type="submit" class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white">
+        Rodar comparação
+      </button>
+      <label class="flex items-start gap-2 text-xs text-slate-600">
+        <input type="checkbox" name="control" value="true" class="mt-0.5">
+        <span>
+          Rodar só o <strong>controle identity</strong> (mesmo conteúdo de novo) para medir o ruído
+          da engine — sem texto nem URL nova.
+        </span>
+      </label>
+    </div>
+  </form>
+</section>
+{% endif %}
+
+{% if simulation.status.is_active %}
+<script>
+  // T-022.6: progresso por SSE; o navegador reconecta sozinho (retry: 3000).
+  const source = new EventSource("/simulations/{{ simulation.id }}/status");
+  const rotulos = {{ status_labels | tojson }};
+
+  source.onmessage = (evento) => {
+    const dados = JSON.parse(evento.data);
+    document.getElementById("status").textContent = rotulos[dados.status] || dados.status;
+    document.getElementById("counts").textContent =
+      dados.processed_answers + "/" + dados.total_answers;
+    document.getElementById("bar").style.width = dados.progress_percent + "%";
+
+    const erro = document.getElementById("error");
+    erro.textContent = dados.error_message || "";
+    erro.hidden = !dados.error_message;
+
+    if (["completed", "failed"].includes(dados.status)) {
+      source.close();
+      // Recarrega para desenhar o resultado (ou a falha) com dados do servidor.
+      window.location.reload();
+    }
+  };
+  source.addEventListener("error", () => source.close());
+</script>
+{% endif %}
+{% endblock %}

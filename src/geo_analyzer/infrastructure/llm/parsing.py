@@ -13,7 +13,13 @@ import json
 import re
 from typing import Any
 
-from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable, RewriteDraft
+from geo_analyzer.domain.metrics.subjective import clamp_rubric
+from geo_analyzer.domain.ports.llm import (
+    LlmEvaluation,
+    LlmUnavailable,
+    RewriteDraft,
+    RubricScore,
+)
 
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
@@ -22,6 +28,8 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 MAX_RECOMMENDATION_CHARS = 1200
 MAX_SUMMARY_CHARS = 1500
+MAX_RATIONALE_CHARS = 400
+"""Justificativa do juiz: uma frase. O que vale e a nota."""
 MAX_REWRITE_CHARS = 2000
 """Teto de cada lado do antes/depois: o trecho e um paragrafo, nao a pagina."""
 
@@ -62,6 +70,34 @@ def parse_rewrite(raw: str) -> RewriteDraft:
     before = _coerce_excerpt(data.get("before"), field="before")
     after = _coerce_excerpt(data.get("after"), field="after")
     return RewriteDraft(before=before, after=after)
+
+
+def parse_rubric(raw: str) -> RubricScore:
+    """Converte a resposta do juiz em `RubricScore` (CA-022.5).
+
+    A nota fora de 1-5 e **truncada**, nao recusada: a CA-022.5 pede o
+    truncamento, e um juiz que respondeu `0` ou `7` ainda informou a direcao da
+    avaliacao. O que continua sendo indisponibilidade e nao haver nota alguma:
+    sem numero nao ha rubrica, e inventar 3 (o meio da escala) seria fabricar
+    medicao.
+    """
+    data = _load_object(raw)
+    value = data.get("score")
+    if isinstance(value, bool) or value is None:
+        raise LlmUnavailable(f"nota ausente ou invalida na resposta do juiz: {value!r}")
+    if isinstance(value, int | float):
+        score = float(value)
+    elif isinstance(value, str):
+        try:
+            score = float(value.strip().replace(",", "."))
+        except ValueError as exc:
+            raise LlmUnavailable(f"nota nao numerica na resposta do juiz: {value!r}") from exc
+    else:
+        raise LlmUnavailable(f"nota de tipo inesperado na resposta do juiz: {value!r}")
+
+    rationale = data.get("rationale")
+    text = _WHITESPACE_RE.sub(" ", rationale).strip() if isinstance(rationale, str) else ""
+    return RubricScore(value=clamp_rubric(score), rationale=text[:MAX_RATIONALE_CHARS])
 
 
 def _coerce_excerpt(value: object, *, field: str) -> str:

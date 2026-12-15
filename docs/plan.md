@@ -362,7 +362,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-14):** Fases 0 a 14 concluídas (138/147 tasks); resta a Fase 15, `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-14):** Fases 0 a 15 concluídas (147/147 tasks). O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
 **Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Na Fase 1 o job rodava em `BackgroundTasks`; desde a Fase 5 a rota só enfileira e o worker (embutido ou separado) processa
@@ -513,7 +513,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Specs:** [SPEC-017](specs.md#spec-017--logs-estruturados) a [SPEC-021](specs.md#spec-021--rotinas-de-limpeza-automática)
 
 ### Fase 15 — Simulação de Visibilidade (métrica do paper)
-**Status:** `não iniciada`
+**Status:** `concluída` ✔
 **Objetivo:** implementar a medição real do estudo — rodar uma engine generativa sobre queries com as fontes concorrentes e calcular **Position-Adjusted Word Count** e **Subjective Impression** (7 rubricas G-Eval), comparando conteúdo original vs. otimizado.
 **Specs:** [SPEC-022](specs.md#spec-022--simulação-de-visibilidade-pawc-e-subjective-impression)
 
