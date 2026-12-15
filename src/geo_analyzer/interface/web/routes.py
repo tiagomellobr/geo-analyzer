@@ -83,6 +83,7 @@ from geo_analyzer.domain.entities.simulation import (
     MAX_SOURCES,
     NO_API_KEY_NOTICE,
     SUBJECTIVE_LABELS,
+    SUBJECTIVE_SHORT_LABELS,
     WORD_COUNT_NOTE,
     Simulation,
     SimulationStatus,
@@ -1825,13 +1826,17 @@ async def simulations_page(
     target: Annotated[str | None, Query()] = None,
 ) -> HTMLResponse:
     """Historico de simulacoes, filtravel por pergunta e por URL alvo (CA-022.9)."""
+    encontradas = await simulations.list_recent(
+        limit=SIMULATIONS_LIMIT, query=query, target_url=target
+    )
     return templates.TemplateResponse(
         request,
         "simulations.html",
         {
-            "simulations": await simulations.list_recent(
-                limit=SIMULATIONS_LIMIT, query=query, target_url=target
-            ),
+            "simulations": encontradas,
+            # A URL medida e o que distingue duas execucoes da mesma pergunta;
+            # sem ela a lista obriga a abrir cada linha para saber qual e qual.
+            "targets": await simulations.targets_for([item.id for item in encontradas]),
             "query": query or "",
             "target": target or "",
             "available": settings.llm_enabled,
@@ -1968,6 +1973,7 @@ async def simulation_report(
             "simulation": report.simulation,
             "status_labels": SIMULATION_STATUS_LABELS,
             "subjective_labels": SUBJECTIVE_LABELS,
+            "subjective_short": SUBJECTIVE_SHORT_LABELS,
             "word_count_note": WORD_COUNT_NOTE,
             "available": settings.llm_enabled,
             "unavailable_notice": NO_API_KEY_NOTICE,

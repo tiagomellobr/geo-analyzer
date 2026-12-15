@@ -1644,6 +1644,22 @@ class SqlSimulationRepository:
             rows = (await session.execute(stmt.limit(limit))).scalars().all()
             return [mappers.simulation_to_entity(row) for row in rows]
 
+    async def targets_for(self, simulation_ids: Sequence[str]) -> Mapping[str, str]:
+        """URL alvo de cada simulacao, em uma consulta so.
+
+        A rodada original e a referencia: a variante pode apontar para outra
+        URL, e a lista descreve a simulacao, nao a ultima rodada dela.
+        """
+        if not simulation_ids:
+            return {}
+        async with self._session_factory() as session:
+            stmt = select(SimulationSourceRow.simulation_id, SimulationSourceRow.url).where(
+                SimulationSourceRow.simulation_id.in_(list(simulation_ids)),
+                SimulationSourceRow.is_target.is_(True),
+                SimulationSourceRow.variant_label == VariantLabel.ORIGINAL.value,
+            )
+            return {row.simulation_id: row.url for row in (await session.execute(stmt)).all()}
+
     async def find_cached(self, cache_key: str) -> Simulation | None:
         """Simulacao **concluida** com a mesma chave (CA-022.9).
 

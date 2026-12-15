@@ -128,6 +128,23 @@ async def test_historico_lista_e_filtra(
     assert "plano de saude MEI" not in filtrada.text
 
 
+async def test_historico_mostra_a_pagina_medida(
+    web: AsyncClient, simulations: InMemorySimulationRepository
+) -> None:
+    """A URL alvo distingue duas execuções da mesma pergunta (CA-022.9)."""
+    await simulations.add(simulation_fixture())
+    await simulations.set_sources(
+        [source_fixture("sim1", 0, is_target=True), source_fixture("sim1", 1)]
+    )
+
+    response = await web.get("/simulations")
+
+    alvo = (await simulations.list_sources("sim1"))[0]
+    concorrente = (await simulations.list_sources("sim1"))[1]
+    assert alvo.url in response.text
+    assert concorrente.url not in response.text
+
+
 async def test_historico_sem_chave_mostra_o_aviso(tmp_path: Path) -> None:
     """CA-022.7: sem `OPENROUTER_API_KEY` a funcionalidade inteira se explica."""
     app = _app(
@@ -153,6 +170,10 @@ async def test_formulario_mostra_o_custo_antes_de_executar(web: AsyncClient) -> 
     assert 'name="confirm_cost"' in response.text
     # CA-022.8: o rotulo de honestidade ja aparece no orcamento.
     assert "engine simulada" in response.text
+    # Teto de tokens legivel: sem separador, 98100 e 981000 sao a mesma mancha.
+    import re
+
+    assert re.search(r"\d{1,3}(\.\d{3})+ tokens", response.text), response.text
 
 
 async def test_criar_sem_confirmar_guarda_rascunho_e_nao_dispara(
@@ -355,9 +376,119 @@ async def test_resultado_renderiza_a_tabela_da_rodada_com_as_metricas(
     assert response.status_code == 200
     assert "65,0%" in response.text and "35,0%" in response.text
     assert "alvo" in response.text
-    assert "relevance" in response.text
+    # O cabecalho da rubrica e texto de tela, nao o valor do enum.
+    assert "relevância" in response.text
+    assert ">relevance<" not in response.text
     assert "alucinada" in response.text  # CA-022.3: a citacao descartada aparece
     assert "A resposta cita [1] e [2]." in response.text
+
+
+async def _rodada_cheia(
+    simulations: InMemorySimulationRepository, *, fontes: int, rubricas: tuple
+) -> None:
+    """Simulacao concluida com `fontes` fontes e todas as `rubricas` pontuadas."""
+    from geo_analyzer.domain.entities.simulation import (
+        PAWC_METRIC,
+        WORD_COUNT_METRIC,
+        SimulationRun,
+        SimulationScore,
+    )
+
+    await simulations.add(
+        replace(
+            simulation_fixture(status=SimulationStatus.COMPLETED, subjective_metrics=rubricas),
+            processed_answers=3,
+            total_answers=3,
+        )
+    )
+    await simulations.set_sources(
+        [
+            source_fixture("sim1", idx, is_target=idx == 0, content=f"fonte {idx}")
+            for idx in range(fontes)
+        ]
+    )
+    for resposta in range(3):
+        notas: list[SimulationScore] = []
+        for idx in range(fontes):
+            parte = (fontes - idx) / sum(range(1, fontes + 1))
+            notas += [
+                SimulationScore(run_id="", source_idx=idx, metric=PAWC_METRIC, value=parte),
+                SimulationScore(run_id="", source_idx=idx, metric=WORD_COUNT_METRIC, value=parte),
+            ]
+            if resposta == 0:
+                notas += [
+                    SimulationScore(
+                        run_id="", source_idx=idx, metric=metric.value, value=5.0 - idx * 0.5
+                    )
+                    for metric in rubricas
+                ]
+        await simulations.add_run(
+            SimulationRun(
+                id=f"sim1-r{resposta}",
+                simulation_id="sim1",
+                variant_label=VariantLabel.ORIGINAL,
+                answer_index=resposta,
+                raw_answer="A resposta cita [1].",
+            ),
+            notas,
+        )
+
+
+def _linhas_da_tabela(html: str) -> list[list[str]]:
+    """Celulas por linha do corpo da tabela da rodada, na ordem do HTML."""
+    import re
+
+    corpo = html.split("<tbody", 1)[1].split("</tbody>", 1)[0]
+    return [re.findall(r"<td[ >]", linha) for linha in corpo.split("<tr")[1:]]
+
+
+async def test_tabela_da_rodada_tem_uma_celula_por_cabecalho(
+    web: AsyncClient, simulations: InMemorySimulationRepository
+) -> None:
+    """Com as 7 rubricas ligadas, cabeçalho e linhas continuam alinhados.
+
+    E o caso que estoura a largura do cartao: 5 fontes e 12 colunas. Uma coluna
+    condicional a mais no `thead` que no `tbody` desalinha a tabela inteira, e o
+    navegador nao reclama — a tabela so fica errada.
+    """
+    import re
+
+    from geo_analyzer.domain.entities.simulation import SubjectiveMetric
+
+    await _rodada_cheia(simulations, fontes=5, rubricas=tuple(SubjectiveMetric))
+
+    response = await web.get("/simulations/sim1")
+
+    assert response.status_code == 200
+    cabecalhos = re.findall(r"<th[ >]", response.text.split("<thead", 1)[1].split("</thead>", 1)[0])
+    linhas = _linhas_da_tabela(response.text)
+    assert len(linhas) == 5
+    assert all(len(celulas) == len(cabecalhos) for celulas in linhas)
+    # 7 rubricas + fonte + PAWC + word count + media + media calibrada
+    assert len(cabecalhos) == 12
+    # A tabela larga rola dentro do cartao em vez de vazar para fora dele.
+    assert "overflow-x-auto" in response.text
+
+
+async def test_media_calibrada_some_quando_nao_acrescenta_nada(
+    web: AsyncClient, simulations: InMemorySimulationRepository
+) -> None:
+    """CA-022.5: com 2 fontes a calibração reproduz o PAWC por construção.
+
+    Mostrar a coluna faria o usuário ler como confirmação das rubricas o que é
+    só um efeito de ter duas amostras.
+    """
+    from geo_analyzer.domain.entities.simulation import SubjectiveMetric
+
+    await _rodada_cheia(simulations, fontes=2, rubricas=(SubjectiveMetric.RELEVANCE,))
+
+    response = await web.get("/simulations/sim1")
+
+    cabecalhos = response.text.split("<thead", 1)[1].split("</thead>", 1)[0]
+    assert "média calibrada" not in cabecalhos
+    assert "média 1–5" in cabecalhos
+    # ... e a tela explica a ausência, em vez de apenas omitir a coluna.
+    assert "menos de 3 fontes julgadas" in response.text
 
 
 async def test_resultado_mostra_o_que_reproduz_a_medicao(

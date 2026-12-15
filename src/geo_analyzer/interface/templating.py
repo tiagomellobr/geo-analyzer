@@ -157,6 +157,17 @@ def format_impression(value: float | None) -> str:
     return f"{value * 100:.1f}%".replace(".", ",")
 
 
+def format_tokens(value: int | None) -> str:
+    """Contagem de tokens com separador de milhar (`73.000`).
+
+    Um teto de custo e numero que o usuario le para decidir se executa; sem o
+    separador, `73000` e `730000` sao a mesma mancha na tela.
+    """
+    if value is None:
+        return "—"
+    return f"{value:,}".replace(",", ".")
+
+
 def build_templates() -> Jinja2Templates:
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.globals.update(
@@ -173,6 +184,7 @@ def build_templates() -> Jinja2Templates:
         format_points=format_points,
         format_percent=format_percent,
         format_impression=format_impression,
+        format_tokens=format_tokens,
         EFFORT_CLASSES=EFFORT_CLASSES,
         EFFORT_LABELS=EFFORT_LABELS,
         RANK_ADVICE_CLASSES=RANK_ADVICE_CLASSES,

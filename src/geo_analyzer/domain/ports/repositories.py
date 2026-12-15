@@ -654,6 +654,15 @@ class SimulationRepository(Protocol):
         """Historico, mais recente primeiro, filtravel por query e alvo (CA-022.9)."""
         ...
 
+    async def targets_for(self, simulation_ids: Sequence[str]) -> Mapping[str, str]:
+        """URL alvo de cada simulacao, para a lista (CA-022.9).
+
+        Em uma consulta so, e nao uma por linha: a lista mostra ate 50
+        simulacoes, e a URL medida e justamente o que distingue duas execucoes
+        da mesma pergunta.
+        """
+        ...
+
     async def find_cached(self, cache_key: str) -> Simulation | None:
         """Simulacao concluida com a mesma chave de cache (CA-022.9)."""
         ...

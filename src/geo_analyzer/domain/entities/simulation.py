@@ -97,6 +97,33 @@ SUBJECTIVE_LABELS: Mapping[SubjectiveMetric, str] = MappingProxyType(
 )
 """Nome de cada rubrica na UI, traduzido do nome do estudo (tabela da CA-022.5)."""
 
+SUBJECTIVE_SHORT_LABELS: Mapping[SubjectiveMetric, str] = MappingProxyType(
+    {
+        SubjectiveMetric.RELEVANCE: "relevância",
+        SubjectiveMetric.INFLUENCE: "influência",
+        SubjectiveMetric.UNIQUENESS: "unicidade",
+        SubjectiveMetric.DIVERSITY: "diversidade",
+        SubjectiveMetric.FOLLOW_UP: "clique",
+        SubjectiveMetric.SUBJ_POSITION: "posição",
+        SubjectiveMetric.SUBJ_COUNT: "quantidade",
+    }
+)
+"""Rotulo curto para o cabecalho da tabela, onde o nome inteiro nao cabe.
+
+Existe porque a tabela tem uma coluna por rubrica: sem ele o cabecalho mostraria
+o valor do enum (`subj_position`), que e nome de dado, nao texto de tela. O nome
+completo continua no `title` de cada coluna.
+"""
+
+MIN_SOURCES_FOR_CALIBRATION = 3
+"""Abaixo disto a calibracao da CA-022.5 nao acrescenta informacao nenhuma.
+
+Levar duas notas para a media e a variancia do PAWC devolve, por construcao, os
+**proprios** valores de PAWC: com duas amostras os escores z sao sempre `-1` e
+`+1`. A coluna existiria repetindo a primeira, e quem a lesse concluiria que as
+rubricas confirmam o PAWC quando elas apenas nao tinham como discordar.
+"""
+
 OBJECTIVE_METRICS: tuple[str, ...] = ("pawc", "word_count")
 """Metricas calculadas, nao pontuadas: Eq. 3 (principal) e Eq. 2 (secundaria)."""
 

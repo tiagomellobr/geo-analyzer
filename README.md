@@ -530,9 +530,11 @@ toda afirmação, e sobre cada resposta calcula:
   citação na primeira frase vale mais que a mesma citação na última;
 - **Word Count** (Eq. 2) — a mesma fração, sem o desconto de posição, como métrica secundária;
 - **Subjective Impression** — as 7 rubricas G-Eval do estudo (relevância, influência, unicidade,
-  diversidade, aprofundamento, posição e quantidade percebidas), de 1 a 5 por fonte. Você desliga as
-  que não quiser pagar em `SIM_SUBJECTIVE_METRICS`. A média aparece crua (1–5) e também calibrada
-  para a escala do PAWC, porque o próprio paper registra que escores G-Eval são mal calibrados.
+  diversidade, clique, posição e quantidade percebidas), de 1 a 5 por fonte. Você desliga as que não
+  quiser pagar em `SIM_SUBJECTIVE_METRICS`. A média aparece crua (1–5) e, quando há **3 ou mais
+  fontes julgadas**, também calibrada para a escala da participação — o próprio paper registra que
+  escores G-Eval são mal calibrados. Com menos de 3 fontes a coluna calibrada não é exibida: ali ela
+  reproduziria a participação por construção, e pareceria uma confirmação que não houve.
 
 Cada resultado traz a **média e o desvio-padrão** entre as respostas: a mesma pergunta com as mesmas
 fontes não gera a mesma resposta duas vezes, e essa variação é o ruído da engine.
@@ -545,9 +547,9 @@ fontes não gera a mesma resposta duas vezes, e essa variação é o ruído da e
 página (ou a URL da versão nova) e roda tudo de novo mantendo as **outras quatro fontes idênticas** —
 exatamente como o paper, que otimiza uma fonte por vez. O ganho sai pela Eq. 4
 (`(depois − antes) / antes × 100`), ao lado do ruído. **Ganho menor que o ruído é rotulado "dentro da
-margem de variação"**, em vez de ser apresentado como resultado. No mesmo formulário, a opção
-**rodar só o controle `identity`** repete o conteúdo atual sem trocar nada e mede o ruído
-diretamente — é a linha `identity` do repositório do estudo.
+margem de variação"**, em vez de ser apresentado como resultado. Ao lado da comparação há a ação
+**Rodar controle**, que repete o conteúdo atual sem trocar nada e mede o ruído diretamente — é a
+linha `identity` do repositório do estudo.
 
 **Honestidade do resultado.** Todo resultado diz, com todas as letras: *engine simulada: `<modelo>`.
 Não é medição do Perplexity, ChatGPT Search ou Google AI Overviews.* O relatório guarda modelo,

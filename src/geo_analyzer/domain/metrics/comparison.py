@@ -53,6 +53,16 @@ class Aggregate:
     def has_spread(self) -> bool:
         return self.samples > 1
 
+    @property
+    def varies(self) -> bool:
+        """Houve variacao de fato entre as amostras?
+
+        Diferente de `has_spread`, que so diz que havia mais de uma: `± 0,0%`
+        repetido em toda linha e ruido visual, e nao informacao — quando as
+        respostas concordam, o numero sozinho ja diz isso.
+        """
+        return self.has_spread and self.stdev > 0
+
 
 def aggregate(values: Sequence[float]) -> Aggregate:
     """Media e desvio-padrao populacional de uma metrica.

@@ -35,6 +35,13 @@ def test_aggregate_desvio_populacional() -> None:
     assert agg.has_spread
 
 
+def test_varies_distingue_amostra_unica_de_respostas_que_concordam() -> None:
+    """`± 0,0%` em toda linha e ruido visual; `varies` e o que a tela consulta."""
+    assert not aggregate([0.4]).varies
+    assert not aggregate([0.4, 0.4, 0.4]).varies
+    assert aggregate([0.4, 0.5]).varies
+
+
 def test_ganho_real_se_destaca_do_ruido() -> None:
     """Delta muito maior que o desvio: ganho significativo, sem rotulo."""
     ganho = relative_gain(

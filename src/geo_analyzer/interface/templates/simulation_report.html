@@ -6,7 +6,16 @@
 <section class="rounded-lg border border-slate-200 bg-white p-6">
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div class="max-w-3xl">
-      <h1 class="text-xl font-semibold">{{ simulation.query }}</h1>
+      <p class="text-xs font-medium uppercase tracking-wide text-slate-500">Pergunta simulada</p>
+      <h1 class="mt-0.5 text-xl font-semibold">{{ simulation.query }}</h1>
+      {% set alvo = report.original.target if report.original else None %}
+      {% if alvo %}
+      <p class="mt-1 text-sm text-slate-700">
+        Página medida:
+        <a class="underline" href="{{ alvo.url }}" target="_blank" rel="noopener noreferrer"
+           title="{{ alvo.url }}">{{ alvo.host }}{{ alvo.path if alvo.path != "/" else "" }}</a>
+      </p>
+      {% endif %}
       <p class="mt-1 text-sm text-slate-600">
         {{ simulation.num_answers }} respostas por rodada · temperatura {{ simulation.temperature }} ·
         criada em {{ format_moment(simulation.created_at) }}
@@ -39,7 +48,7 @@
     <p class="mt-1 text-sm text-slate-700">
       Uma rodada custa <strong>{{ report.estimate.total_calls }} chamadas de LLM</strong>
       ({{ report.estimate.generation_calls }} respostas{% if report.estimate.judge_calls %} +
-      {{ report.estimate.judge_calls }} de juiz{% endif %}), no máximo ≈ {{ report.estimate.max_tokens }} tokens,
+      {{ report.estimate.judge_calls }} de juiz{% endif %}), no máximo ≈ {{ format_tokens(report.estimate.max_tokens) }} tokens,
       na engine <code>{{ report.estimate.model }}</code>.
     </p>
     <form method="post" action="/simulations/{{ simulation.id }}/run" class="mt-3">
@@ -82,65 +91,124 @@
   <div class="flex flex-wrap items-baseline justify-between gap-2">
     <h2 class="text-lg font-semibold">{{ round_labels.get(round.variant.value, round.variant.value) }}</h2>
     <p class="text-xs text-slate-500">
+      {% if round.missing_answers %}
+      {{ round.answers }} de {{ round.expected_answers }} respostas ·
+      <span class="text-amber-800" title="O motor não devolveu resposta utilizável nessas tentativas; as que vieram foram medidas normalmente">{{ round.missing_answers }} não vieram do motor</span>
+      {% else %}
       {{ round.answers }} respostas
+      {% endif %}
       {% if round.hallucinations %}
-      · <span class="text-amber-800">{{ round.hallucinations }} citação(ões) alucinada(s) descartada(s)</span>
+      · <span class="text-amber-800">{{ round.hallucinations }} citação alucinada descartada</span>
       {% endif %}
     </p>
   </div>
 
-  <table class="mt-3 w-full text-sm">
-    <thead class="text-left text-xs uppercase tracking-wide text-slate-500">
-      <tr>
-        <th class="py-1 pr-4">Fonte</th>
-        <th class="py-1 pr-4" title="Position-Adjusted Word Count (Eq. 3) — métrica principal">PAWC</th>
-        <th class="py-1 pr-4" title="Word Count (Eq. 2) — sem desconto de posição">Word Count</th>
-        {% for metric in simulation.subjective_metrics %}
-        <th class="py-1 pr-2 text-center" title="{{ subjective_labels[metric] }}">{{ metric.value }}</th>
-        {% endfor %}
-        {% if simulation.subjective_metrics %}
-        <th class="py-1 pr-2 text-center" title="Média bruta 1–5 das rubricas">média 1–5</th>
-        <th class="py-1 text-center" title="Média das rubricas calibrada para a escala do PAWC (§3.4 do paper)">média calibrada</th>
-        {% endif %}
-      </tr>
-    </thead>
-    <tbody class="divide-y divide-slate-100">
-      {% for source in round.sources %}
-      <tr data-source="{{ source.idx }}" {% if source.is_target %}class="bg-emerald-50/40"{% endif %}>
-        <td class="max-w-md truncate py-2 pr-4">
-          <code class="text-xs">{{ source.marker }}</code>
-          <span class="ml-1" title="{{ source.url }}">{{ source.url }}</span>
-          {% if source.is_target %}
-          <span class="ml-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-800">alvo</span>
+  {# A tabela tem uma coluna por rubrica ativa: com as 7 ligadas ela passa da
+     largura do cartao, entao quem rola e o proprio bloco, e nao a pagina. #}
+  <div class="mt-3 overflow-x-auto">
+    <table class="w-full min-w-[44rem] text-sm">
+      <thead class="text-left text-xs uppercase tracking-wide text-slate-500">
+        <tr>
+          <th class="py-1 pr-4">Fonte</th>
+          <th class="py-1 pr-4" title="Position-Adjusted Word Count (Eq. 3 do paper): a parte da resposta atribuída a esta fonte, descontada pela posição em que a citação aparece">
+            Participação <span class="normal-case">(PAWC)</span>
+          </th>
+          <th class="py-1 pr-4" title="Word Count (Eq. 2 do paper): a mesma parte da resposta, sem desconto de posição">
+            Sem desconto <span class="normal-case">(Word Count)</span>
+          </th>
+          {% for metric in simulation.subjective_metrics %}
+          <th class="py-1 pr-2 text-center" title="{{ subjective_labels[metric] }} (nota de 1 a 5)">
+            {{ subjective_short.get(metric, metric.value) }}
+          </th>
+          {% endfor %}
+          {% if simulation.subjective_metrics %}
+          <th class="py-1 pr-2 text-center" title="Média das rubricas, na escala original de 1 a 5">média 1–5</th>
+          {% if round.calibration_is_informative %}
+          <th class="py-1 text-center" title="Média das rubricas reescalada para a média e a variância do PAWC (§3.4 do paper), para poder ser comparada com ele">
+            média calibrada
+          </th>
           {% endif %}
-          {% if source.fetch_error %}
-          <span class="ml-1 text-xs text-rose-700" title="{{ source.fetch_error }}">(não baixou)</span>
           {% endif %}
-        </td>
-        <td class="whitespace-nowrap py-2 pr-4 font-medium">
-          {{ format_impression(source.pawc.mean) }}
-          {% if source.pawc.has_spread %}<span class="text-xs font-normal text-slate-500">± {{ format_impression(source.pawc.stdev) }}</span>{% endif %}
-        </td>
-        <td class="whitespace-nowrap py-2 pr-4 text-slate-600">{{ format_impression(source.word_count.mean) }}</td>
-        {% for metric in simulation.subjective_metrics %}
-        <td class="py-2 pr-2 text-center text-slate-700">
-          {% set nota = source.rubrics.get(metric) %}
-          {{ '%.1f'|format(nota) if nota is not none else "—" }}
-        </td>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-100">
+        {% for source in round.sources %}
+        <tr data-source="{{ source.idx }}" {% if source.is_target %}class="bg-emerald-50/40"{% endif %}>
+          <td class="py-2 pr-4">
+            <div class="flex max-w-[20rem] items-baseline gap-1.5">
+              <code class="shrink-0 text-xs text-slate-500">{{ source.marker }}</code>
+              <span class="min-w-0">
+                <a class="block truncate font-medium underline" href="{{ source.url }}"
+                   target="_blank" rel="noopener noreferrer" title="{{ source.url }}">{{ source.host }}</a>
+                <span class="block truncate text-xs text-slate-500" title="{{ source.url }}">{{ source.path }}</span>
+              </span>
+              {% if source.is_target %}
+              <span class="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-800">alvo</span>
+              {% endif %}
+            </div>
+            {% if source.fetch_error %}
+            <p class="mt-1 text-xs text-rose-700">não baixou: {{ source.fetch_error }}</p>
+            {% endif %}
+          </td>
+          <td class="py-2 pr-4 align-middle">
+            <div class="flex items-center gap-2">
+              <div class="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-slate-200" aria-hidden="true">
+                <div class="h-1.5 {{ 'bg-emerald-600' if source.is_target else 'bg-slate-400' }}"
+                     style="width: {{ source.share_percent }}%"></div>
+              </div>
+              <span class="whitespace-nowrap font-medium">{{ format_impression(source.pawc.mean) }}</span>
+              {% if source.pawc.varies %}
+              <span class="whitespace-nowrap text-xs font-normal text-slate-500"
+                    title="desvio-padrão entre as {{ round.answers }} respostas">± {{ format_impression(source.pawc.stdev) }}</span>
+              {% endif %}
+            </div>
+          </td>
+          <td class="whitespace-nowrap py-2 pr-4 text-slate-600">{{ format_impression(source.word_count.mean) }}</td>
+          {% for metric in simulation.subjective_metrics %}
+          <td class="py-2 pr-2 text-center text-slate-700">
+            {% set nota = source.rubrics.get(metric) %}
+            {{ '%.1f'|format(nota) if nota is not none else "—" }}
+          </td>
+          {% endfor %}
+          {% if simulation.subjective_metrics %}
+          <td class="py-2 pr-2 text-center text-slate-700">
+            {{ '%.1f'|format(source.rubric_mean) if source.rubric_mean is not none else "—" }}
+          </td>
+          {% if round.calibration_is_informative %}
+          <td class="py-2 text-center text-slate-700">{{ format_impression(source.calibrated_mean) }}</td>
+          {% endif %}
+          {% endif %}
+        </tr>
         {% endfor %}
-        {% if simulation.subjective_metrics %}
-        <td class="py-2 pr-2 text-center text-slate-700">
-          {{ '%.1f'|format(source.rubric_mean) if source.rubric_mean is not none else "—" }}
-        </td>
-        <td class="py-2 text-center text-slate-700">{{ format_impression(source.calibrated_mean) }}</td>
-        {% endif %}
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  <p class="mt-2 text-xs text-slate-500">
-    PAWC e Word Count normalizados somam 100% entre as fontes de cada resposta. {{ word_count_note }}
-  </p>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="mt-3 space-y-1 text-xs text-slate-500">
+    <p>
+      <strong>Participação</strong> é quanto da resposta gerada o motor atribuiu a cada fonte: as
+      fontes somam 100% em cada resposta, e o valor mostrado é a média entre as respostas desta
+      rodada, com o desvio-padrão entre elas quando houve variação. Citação no início da resposta
+      pesa mais que a mesma citação no fim — é o desconto de posição da Eq. 3. A coluna
+      <strong>sem desconto</strong> é a mesma conta ignorando a posição (Eq. 2 do paper).
+    </p>
+    <p>{{ word_count_note }}</p>
+    {% if simulation.subjective_metrics and round.calibration_is_informative %}
+    <p>
+      A <strong>média calibrada</strong> é a nota das rubricas colocada na escala da participação
+      (mesma média e variância), que é o que o paper exige antes de comparar as duas (§3.4). Por ser
+      um reescalonamento, uma fonte bem abaixo da média das rubricas pode cair abaixo de 0% — o que
+      ela diz é a posição relativa, não uma participação.
+    </p>
+    {% endif %}
+    {% if simulation.subjective_metrics and not round.calibration_is_informative %}
+    <p class="text-slate-600">
+      A média calibrada não é exibida: com menos de 3 fontes julgadas, reescalar as notas para a
+      média e a variância do PAWC devolve os próprios valores do PAWC, por construção — a coluna
+      repetiria a participação em vez de dizer algo sobre as rubricas.
+    </p>
+    {% endif %}
+  </div>
 
   {# CA-022.8: modelo, juiz, temperatura, N, data e hash de cada fonte ficam a mao,
      porque e com eles que alguem repete esta medicao e confere se a fonte mudou. #}
@@ -212,36 +280,49 @@
 {# ---------------------------------------------------------- nova rodada: variante ou controle #}
 {% if simulation.status.value == "completed" and available %}
 <section id="variant-form" class="mt-8 rounded-lg border border-slate-200 bg-white p-6">
-  <h2 class="text-lg font-semibold">Comparar com uma versão otimizada</h2>
-  <p class="mt-1 text-sm text-slate-600">
-    Cole o texto reescrito da página alvo <strong>ou</strong> aponte a URL da versão nova.
-    As outras fontes continuam idênticas — é o desenho experimental do paper.
-    O custo de uma rodada nova é o mesmo estimado acima.
-  </p>
-  <form method="post" action="/simulations/{{ simulation.id }}/variant" class="mt-3">
-    <label class="block">
-      <span class="text-xs font-medium text-slate-700">Texto reescrito da página alvo</span>
-      <textarea name="content" rows="5" placeholder="Cole aqui o conteúdo otimizado da página"
-                    class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm"></textarea>
-    </label>
-    <label class="mt-3 block">
-      <span class="text-xs font-medium text-slate-700">…ou a URL da versão nova</span>
-      <input name="url" type="text" placeholder="https://exemplo.com/pagina-v2"
-             class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
-    </label>
-    <div class="mt-3 flex flex-wrap items-center gap-4">
-      <button type="submit" class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white">
+  <h2 class="text-lg font-semibold">Medir de novo</h2>
+
+  <div class="mt-4 rounded-md border border-slate-200 p-4">
+    <h3 class="text-sm font-semibold">Comparar com uma versão otimizada</h3>
+    <p class="mt-1 text-sm text-slate-600">
+      Cole o texto reescrito da página alvo <strong>ou</strong> aponte a URL da versão nova. As
+      outras fontes continuam idênticas — é o desenho experimental do paper. Custa uma rodada:
+      {{ report.estimate.total_calls }} chamadas de LLM.
+    </p>
+    <form method="post" action="/simulations/{{ simulation.id }}/variant" class="mt-3">
+      <label class="block">
+        <span class="text-xs font-medium text-slate-700">Texto reescrito da página alvo</span>
+        <textarea name="content" rows="5" placeholder="Cole aqui o conteúdo otimizado da página"
+                  class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm"></textarea>
+      </label>
+      <label class="mt-3 block">
+        <span class="text-xs font-medium text-slate-700">…ou a URL da versão nova</span>
+        <input name="url" type="text" placeholder="https://exemplo.com/pagina-v2"
+               class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm">
+      </label>
+      <button type="submit" class="mt-3 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white">
         Rodar comparação
       </button>
-      <label class="flex items-start gap-2 text-xs text-slate-600">
-        <input type="checkbox" name="control" value="true" class="mt-0.5">
-        <span>
-          Rodar só o <strong>controle identity</strong> (mesmo conteúdo de novo) para medir o ruído
-          da engine — sem texto nem URL nova.
-        </span>
-      </label>
-    </div>
-  </form>
+    </form>
+  </div>
+
+  {# Acao separada, com formulario proprio: marcar "controle" dentro do
+     formulario da variante tornava os dois campos acima irrelevantes sem que a
+     tela dissesse isso, e o botao continuava prometendo uma comparacao. #}
+  <div class="mt-4 rounded-md border border-slate-200 p-4">
+    <h3 class="text-sm font-semibold">Medir o ruído da engine (controle <code>identity</code>)</h3>
+    <p class="mt-1 text-sm text-slate-600">
+      Roda o <strong>mesmo conteúdo</strong> outra vez, sem mudar nada. A diferença entre as duas
+      rodadas é a variação da própria engine — é com ela que um ganho futuro passa a ser comparado.
+      Custa o mesmo que uma rodada normal.
+    </p>
+    <form method="post" action="/simulations/{{ simulation.id }}/variant" class="mt-3">
+      <input type="hidden" name="control" value="true">
+      <button type="submit" class="rounded-md border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700">
+        Rodar controle
+      </button>
+    </form>
+  </div>
 </section>
 {% endif %}
 

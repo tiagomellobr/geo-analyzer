@@ -45,40 +45,60 @@
   <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-500">
     Simulações ({{ simulations | length }})
   </h2>
-  <table id="simulations-table" class="mt-3 w-full overflow-hidden rounded-lg border border-slate-200 bg-white text-sm">
-    <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
-      <tr>
-        <th class="px-4 py-2">Pergunta</th>
-        <th class="px-4 py-2">Engine simulada</th>
-        <th class="px-4 py-2">Status</th>
-        <th class="px-4 py-2">Criada em</th>
-        <th class="px-4 py-2"></th>
-      </tr>
-    </thead>
-    <tbody class="divide-y divide-slate-200">
-      {% for simulation in simulations %}
-      <tr data-simulation="{{ simulation.id }}">
-        <td class="max-w-md truncate px-4 py-2">
-          <a class="font-medium underline" href="/simulations/{{ simulation.id }}" title="{{ simulation.query }}">{{ simulation.query }}</a>
-        </td>
-        <td class="whitespace-nowrap px-4 py-2 text-slate-600">{{ simulation.model }}</td>
-        <td class="whitespace-nowrap px-4 py-2">
-          {{ status_labels.get(simulation.status.value, simulation.status.value) }}
-          {% if simulation.status.is_active %}
-          <span class="text-xs text-slate-500">({{ simulation.processed_answers }}/{{ simulation.total_answers }})</span>
-          {% endif %}
-        </td>
-        <td class="whitespace-nowrap px-4 py-2">{{ format_moment(simulation.created_at) }}</td>
-        <td class="whitespace-nowrap px-4 py-2 text-xs">
-          <form method="post" action="/simulations/{{ simulation.id }}/delete" class="inline">
-            <button class="text-rose-700 underline" type="submit">excluir</button>
-          </form>
-        </td>
-      </tr>
-      {% else %}
-      <tr><td class="px-4 py-6 text-slate-500" colspan="5">Nenhuma simulação ainda.</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+    <table id="simulations-table" class="w-full min-w-[42rem] text-sm">
+      <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+        <tr>
+          <th class="px-4 py-2">Pergunta</th>
+          <th class="px-4 py-2">Página medida</th>
+          <th class="px-4 py-2">Status</th>
+          <th class="px-4 py-2">Criada em</th>
+          <th class="px-4 py-2"><span class="sr-only">Ações</span></th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-200">
+        {% for simulation in simulations %}
+        <tr data-simulation="{{ simulation.id }}">
+          <td class="px-4 py-2">
+            <a class="block max-w-[22rem] truncate font-medium underline"
+               href="/simulations/{{ simulation.id }}" title="{{ simulation.query }}">{{ simulation.query }}</a>
+            <span class="block text-xs text-slate-500" title="engine simulada">{{ simulation.model }}</span>
+          </td>
+          <td class="px-4 py-2">
+            {% set alvo = targets.get(simulation.id) %}
+            {% if alvo %}
+            <span class="block max-w-[18rem] truncate text-slate-700" title="{{ alvo }}">{{ alvo }}</span>
+            {% else %}
+            <span class="text-slate-400">—</span>
+            {% endif %}
+          </td>
+          <td class="whitespace-nowrap px-4 py-2">
+            {{ status_labels.get(simulation.status.value, simulation.status.value) }}
+            {% if simulation.status.is_active %}
+            <span class="text-xs text-slate-500">({{ simulation.processed_answers }}/{{ simulation.total_answers }})</span>
+            {% endif %}
+          </td>
+          <td class="whitespace-nowrap px-4 py-2">{{ format_moment(simulation.created_at) }}</td>
+          <td class="whitespace-nowrap px-4 py-2 text-right text-xs">
+            <form method="post" action="/simulations/{{ simulation.id }}/delete" class="inline">
+              <button class="text-rose-700 underline" type="submit">excluir</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr>
+          <td class="px-4 py-6 text-slate-500" colspan="5">
+            {% if query or target %}
+            Nenhuma simulação com esse filtro.
+            <a class="underline" href="/simulations">Limpar filtros</a>
+            {% else %}
+            Nenhuma simulação ainda.
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </section>
 {% endblock %}

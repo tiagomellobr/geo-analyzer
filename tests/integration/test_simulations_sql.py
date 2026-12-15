@@ -311,6 +311,37 @@ async def test_find_cached_so_devolve_concluida_com_a_mesma_chave(
     assert await repo.find_cached("outra-chave") is None
 
 
+async def test_targets_for_devolve_o_alvo_da_rodada_original(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A lista mostra a URL medida; a variante pode apontar para outra.
+
+    Quem descreve a simulacao e a rodada original: a variante e uma medicao
+    *dela*, e deixar a lista trocar de URL quando alguem compara uma reescrita
+    faria a mesma simulacao mudar de identidade na tela.
+    """
+    repo = _repo(session_factory)
+    await _montar(repo, "sql-sim-20")
+    await repo.set_sources(
+        [
+            source_fixture(
+                "sql-sim-20",
+                0,
+                is_target=True,
+                content="reescrita",
+                variant=VariantLabel.VARIANT,
+            )
+        ]
+    )
+    await _montar(repo, "sql-sim-21")
+
+    alvos = await repo.targets_for(["sql-sim-20", "sql-sim-21", "nao-existe"])
+
+    original = (await repo.list_sources("sql-sim-20"))[0]
+    assert alvos == {"sql-sim-20": original.url, "sql-sim-21": original.url}
+    assert await repo.targets_for([]) == {}
+
+
 async def test_historico_filtra_por_pergunta_e_por_url_alvo(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

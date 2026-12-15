@@ -15,8 +15,11 @@ from __future__ import annotations
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
+from geo_analyzer.application.queries.benchmark import host_label
 from geo_analyzer.domain.entities.simulation import (
+    MIN_SOURCES_FOR_CALIBRATION,
     PAWC_METRIC,
     WORD_COUNT_METRIC,
     CostEstimate,
@@ -69,6 +72,29 @@ class SourceView:
     def cited(self) -> bool:
         return self.pawc.mean > 0
 
+    @property
+    def host(self) -> str:
+        """Host da fonte, que e o que distingue uma das outras na tabela."""
+        return host_label(self.url)
+
+    @property
+    def path(self) -> str:
+        """Caminho da URL, exibido em segundo plano ao lado do host.
+
+        Separar os dois e o que permite a tabela encolher sem perder a
+        identificacao: o host cabe sempre, e o caminho e o que cede espaco.
+        """
+        parts = urlsplit(self.url)
+        caminho = parts.path or "/"
+        if parts.query:
+            caminho = f"{caminho}?{parts.query}"
+        return caminho
+
+    @property
+    def share_percent(self) -> float:
+        """PAWC em pontos percentuais, para a largura da barra da tabela."""
+        return max(0.0, min(100.0, self.pawc.mean * 100))
+
 
 @dataclass(frozen=True, slots=True)
 class RoundView:
@@ -77,12 +103,40 @@ class RoundView:
     variant: VariantLabel
     sources: tuple[SourceView, ...]
     runs: tuple[SimulationRun, ...]
+    expected_answers: int
+    """Quantas respostas a rodada pediu (`SIM_NUM_ANSWERS`).
+
+    Fica ao lado das que vieram porque geracao falha sem derrubar a rodada: sem
+    o esperado na tela, uma rodada de 2 respostas em 5 pareceria normal, e o
+    desvio-padrao dela seria lido como se tivesse a mesma base das outras.
+    """
     hallucinations: int
     """Citacoes descartadas por apontarem fonte inexistente (CA-022.3)."""
 
     @property
     def answers(self) -> int:
         return len(self.runs)
+
+    @property
+    def missing_answers(self) -> int:
+        """Respostas pedidas que o motor nao devolveu nesta rodada."""
+        return max(0, self.expected_answers - len(self.runs))
+
+    @property
+    def judged_sources(self) -> int:
+        """Fontes que receberam ao menos uma nota de rubrica."""
+        return sum(1 for source in self.sources if source.rubric_mean is not None)
+
+    @property
+    def calibration_is_informative(self) -> bool:
+        """A media calibrada diz algo que o PAWC ja nao diga? (CA-022.5)
+
+        Com menos de tres fontes julgadas ela **nao** diz: levar duas notas para
+        a media e a variancia do PAWC devolve os proprios valores do PAWC, e a
+        coluna apareceria repetindo a anterior como se as rubricas tivessem
+        confirmado a medicao. A tela mostra o aviso no lugar dos numeros.
+        """
+        return self.judged_sources >= MIN_SOURCES_FOR_CALIBRATION
 
     @property
     def target(self) -> SourceView | None:
@@ -150,7 +204,13 @@ def build_simulation_report(
     consequencia da mesma resposta ter mudado, nao resultado da reescrita.
     """
     rounds = tuple(
-        _build_round(variant, list(sources.get(variant, ())), runs, scores)
+        _build_round(
+            variant,
+            list(sources.get(variant, ())),
+            runs,
+            scores,
+            expected_answers=simulation.num_answers,
+        )
         for variant in VariantLabel
         if sources.get(variant)
     )
@@ -206,6 +266,8 @@ def _build_round(
     sources: Sequence[SimulationSource],
     runs: Sequence[SimulationRun],
     scores: Mapping[str, Sequence[SimulationScore]],
+    *,
+    expected_answers: int,
 ) -> RoundView:
     da_rodada = tuple(run for run in runs if run.variant_label is variant)
     por_fonte = _collect(da_rodada, scores)
@@ -248,6 +310,7 @@ def _build_round(
         variant=variant,
         sources=vistas,
         runs=da_rodada,
+        expected_answers=expected_answers,
         hallucinations=sum(len(run.hallucinated) for run in da_rodada),
     )
 

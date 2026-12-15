@@ -176,6 +176,41 @@ def test_rotulo_de_honestidade_e_o_estimativa_sempre_presentes() -> None:
     assert report.estimate.total_calls == simulacao.calls_per_round(num_sources=2)
 
 
+def test_rodada_diz_quantas_respostas_faltaram() -> None:
+    """Geracao que falha nao derruba a rodada, mas a tela nao pode esconder isso.
+
+    Sem o esperado ao lado do que veio, uma rodada de 1 resposta em 5 pareceria
+    igual as outras, e o desvio-padrao dela seria lido com a mesma base.
+    """
+    simulacao, fontes, runs, scores = _montar({VariantLabel.ORIGINAL: [(1.0, 0.0)]})
+
+    report = build_simulation_report(simulacao, fontes, runs, scores, max_source_chars=4000)
+
+    rodada = report.original
+    assert rodada is not None
+    assert rodada.answers == 1
+    assert rodada.expected_answers == simulacao.num_answers
+    assert rodada.missing_answers == simulacao.num_answers - 1
+
+
+def test_calibracao_so_e_informativa_com_tres_fontes_julgadas() -> None:
+    """CA-022.5: com 2 fontes o reescalonamento devolve o proprio PAWC."""
+    sem_rubricas, fontes, runs, scores = _montar({VariantLabel.ORIGINAL: [(0.7, 0.3)]})
+    report = build_simulation_report(sem_rubricas, fontes, runs, scores, max_source_chars=4000)
+    assert report.original is not None
+    assert report.original.judged_sources == 0
+    assert not report.original.calibration_is_informative
+
+    com_rubricas, fontes, runs, scores = _montar(
+        {VariantLabel.ORIGINAL: [(0.7, 0.3)]},
+        rubricas={0: [5.0] * 7, 1: [3.0] * 7},
+    )
+    duas = build_simulation_report(com_rubricas, fontes, runs, scores, max_source_chars=4000)
+    assert duas.original is not None
+    assert duas.original.judged_sources == 2
+    assert not duas.original.calibration_is_informative
+
+
 def test_hash_de_cada_fonte_vai_para_o_relatorio() -> None:
     """CA-022.8: o relatorio registra o hash das fontes, nao so o banco.
 

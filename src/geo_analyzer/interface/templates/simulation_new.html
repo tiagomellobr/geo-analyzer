@@ -60,7 +60,7 @@
         <strong>{{ estimate.total_calls }} chamadas de LLM</strong>:
         {{ estimate.generation_calls }} respostas geradas
         {% if estimate.judge_calls %}+ {{ estimate.judge_calls }} de juiz ({{ estimate.rubrics }} rubricas × {{ estimate.sources }} fontes){% endif %},
-        no máximo ≈ {{ estimate.max_tokens }} tokens.
+        no máximo ≈ {{ format_tokens(estimate.max_tokens) }} tokens.
       </p>
       <p class="mt-1 text-xs text-slate-500">
         Engine: <code>{{ estimate.model }}</code>{% if estimate.judge_model != estimate.model %} · juiz: <code>{{ estimate.judge_model }}</code>{% endif %}.

@@ -1071,6 +1071,16 @@ class InMemorySimulationRepository:
         )
         return ordenadas[:limit]
 
+    async def targets_for(self, simulation_ids: Sequence[str]) -> Mapping[str, str]:
+        pedidas = set(simulation_ids)
+        return {
+            source.simulation_id: source.url
+            for source in self.sources.values()
+            if source.is_target
+            and source.variant_label is VariantLabel.ORIGINAL
+            and source.simulation_id in pedidas
+        }
+
     async def find_cached(self, cache_key: str) -> Simulation | None:
         prontas = [
             s
