@@ -46,6 +46,14 @@ class SourceView:
     url: str
     is_target: bool
     marker: str
+    content_hash: str
+    """Hash do conteudo medido, exigido pela CA-022.8 para reprodutibilidade.
+
+    Vai para a tela, e nao so para o banco: e ele que diz se a fonte de hoje e a
+    mesma de uma simulacao de semanas atras — duas medicoes da "mesma" URL com
+    hashes diferentes mediram paginas diferentes, e sem o hash exibido nao ha
+    como saber disso olhando o relatorio.
+    """
     fetch_error: str | None
     pawc: Aggregate
     """Metrica principal (Eq. 3), media e desvio nas `N` respostas."""
@@ -226,6 +234,7 @@ def _build_round(
             url=source.url,
             is_target=source.is_target,
             marker=source.marker,
+            content_hash=source.content_hash,
             fetch_error=source.fetch_error,
             pawc=pawc,
             word_count=contagem,

@@ -137,15 +137,19 @@ geo-analyzer/
 │   ├── settings.py              # pydantic-settings (.env), carga com erro legível, máscara de segredos
 │   ├── domain/
 │   │   ├── entities/ · criteria/ · ports/ · errors.py
+│   │   └── metrics/             # citations · pawc (Eq. 2 e 3) · subjective · comparison (Eq. 4)
 │   ├── application/
 │   │   ├── use_cases/           # discover_urls · evaluate_page · run_analysis · generate_summary
 │   │   │                        # · select_pages · compare_jobs · detect_regression · schedules
 │   │   │                        # · notify_webhooks (eventos do job terminado)
+│   │   │                        # · simulations (montagem/confirmação/variante) · run_simulation
 │   │   └── queries/             # dashboard · export (CSV/JSON) · report (DTO do PDF) · worker_health
 │   │                            # · select_pages · history (delta + série) · compare
+│   │                            # · simulation (relatório da simulação)
 │   ├── infrastructure/
 │   │   ├── db/                  # base · engine · models (DBOs) · repositories
-│   │   ├── llm/                 # openrouter · prompts · parsing · cache · sql_cache
+│   │   ├── llm/                 # openrouter · prompts · sim_prompts (engine + 7 rubricas)
+│   │   │                        # · parsing · cache · sql_cache
 │   │   │                        # · availability (check do modelo) · factory (montagem)
 │   │   ├── pdf/                 # report (ReportLab) · cache (PDF_CACHE_DIR) · fonts/ (DejaVu + LICENSE)
 │   │   ├── svg/                 # sparkline (string SVG do histórico, sem JS)
@@ -157,6 +161,7 @@ geo-analyzer/
 │       ├── api/                 # routes.py (SSE + export) · v1.py (API REST) · schemas.py
 │       │                        # · security.py (API_KEY) · ratelimit.py · errors.py
 │       ├── runner.py · deps.py  # AnalysisRunner (monta o caso de uso) · injeção nas rotas
+│       ├── simulation_runner.py # SimulationRunner (monta a rodada de simulação)
 │       ├── url_check.py         # política de URL compartilhada pelo formulário e pela API
 │       ├── secret_reveal.py     # segredo de webhook exibido uma única vez
 │       └── deadline.py          # prazo duro das sondas (/healthz em 2s com banco travado)
@@ -171,6 +176,7 @@ geo-analyzer/
 |---|---|---|
 | **web** | `make dev` / `make run` (`uvicorn geo_analyzer.main:app`) | Serve HTML, SSE, export e a API `/api/v1`; só **enfileira** jobs (`pending`, e `selecting` ao receber a seleção de páginas) |
 | **worker** | `make worker` (`python -m geo_analyzer.worker`) | Assume jobs da fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`), faz crawl + análise; heartbeat de worker e de job a cada 30s |
+| **simulações** | embutido no worker | Consumidor único da fila de simulações (`simulations`), qualquer que seja `WORKER_CONCURRENCY`: uma rodada são dezenas de chamadas de LLM em série e duas em paralelo estouram o rate limit da chave (Fase 15). Lease de 15 min, renovado pelo mesmo tique de 30s |
 | **lease reaper** | embutido no worker | Laço paralelo: na subida e a cada 60s devolve para a fila os jobs cujo worker parou de renovar o lease (Fase 11) |
 | **scheduler** | embutido no worker | Laço paralelo ao de heartbeat: a cada 5 min (e na subida) enfileira as reanálises agendadas vencidas (Fase 7). Um segundo laço, no mesmo passo de 5 min, roda as rotinas de limpeza que venceram (Fase 14) |
 | **webhooks** | embutido no worker | Laço paralelo: na subida e a cada 15s envia as entregas de webhook vencidas, com a escada de reenvio gravada no banco (Fase 13) |
@@ -516,6 +522,14 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Status:** `concluída` ✔
 **Objetivo:** implementar a medição real do estudo — rodar uma engine generativa sobre queries com as fontes concorrentes e calcular **Position-Adjusted Word Count** e **Subjective Impression** (7 rubricas G-Eval), comparando conteúdo original vs. otimizado.
 **Specs:** [SPEC-022](specs.md#spec-022--simulação-de-visibilidade-pawc-e-subjective-impression)
+
+**Nota de fila própria:** as simulações não entram na tabela `jobs`. A unidade de trabalho é outra — não há descoberta, seleção de páginas nem slot de crawl por domínio, e o que a rodada consome são chamadas de LLM —, então um lote de simulações lentas seguraria as análises atrás dele. A mecânica é a mesma (claim com `FOR UPDATE SKIP LOCKED`, lease com token, devolução por lease vencido, esgotamento de tentativas); o que muda é o prazo, 15 min em vez de 5, e o consumidor único
+**Nota de decaimento que diverge da equação impressa:** a Eq. 3 do paper traz `e^(−pos/|S|)`, mas a implementação de referência normaliza a posição pelo **último índice**. O produto segue a implementação (`e^(−pos/(|S|−1))`, igual a 1 com uma sentença só): assim a primeira sentença pesa `e^0` e a última `e^(−1)` qualquer que seja o tamanho da resposta, que é o comportamento contra o qual os números do paper foram produzidos
+**Nota de citação que não pode creditar a fonte errada:** em `utils.py` do estudo, um `[0]` vira índice `-1` em Python e credita silenciosamente a última fonte. Aqui a citação fora de `1..n` é descartada e registrada como alucinada, em `simulation_runs.hallucinated` e no relatório: um erro de indexação que inverte o resultado de uma simulação inteira sem avisar ninguém é pior que uma citação a menos
+**Nota de conteúdo guardado:** `simulation_sources.content` não é cache de crawl. A comparação antes/depois do paper otimiza **uma** fonte e mantém as outras quatro idênticas; rebaixá-las na rodada da variante deixaria um concorrente que publicou algo no intervalo contaminar o ganho e atribuí-lo à reescrita
+**Nota de custo que o usuário aprova antes:** a confirmação da CA-022.7 é um estado (`draft`), não um parâmetro. A simulação nasce montada e orçada — nº de chamadas, teto de tokens e modelo — e só a confirmação explícita a enfileira. Sem `OPENROUTER_API_KEY` a funcionalidade recusa com explicação: é a única do produto sem fallback heurístico, porque não existe como medir a resposta de um motor generativo sem chamar um
+**Nota de juiz uma vez por rodada:** as `N` respostas são todas medidas em PAWC e Word Count, mas as 7 rubricas pontuam só a primeira resposta utilizável. É exatamente o que a CA-022.7 mostra ao usuário (`SIM_NUM_ANSWERS` + rubricas × fontes); julgar todas multiplicaria a conta por `N` e faria o orçamento exibido deixar de valer. Divergência declarada no Apêndice B.4 das specs
+**Nota de ganho que não se vende como resultado:** o ganho da Eq. 4 é comparado ao ruído — o desvio entre as respostas, ou o da rodada de controle `identity` quando ela existe — e, dentro dele, sai rotulado "dentro da margem de variação" em vez de virar um número a comemorar
 
 ---
 

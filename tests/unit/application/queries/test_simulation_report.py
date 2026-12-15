@@ -16,6 +16,7 @@ from geo_analyzer.domain.entities.simulation import (
     SimulationScore,
     SimulationStatus,
     SubjectiveMetric,
+    content_fingerprint,
     honesty_notice,
 )
 from geo_analyzer.domain.metrics.comparison import WITHIN_NOISE_LABEL, VariantLabel
@@ -173,6 +174,52 @@ def test_rotulo_de_honestidade_e_o_estimativa_sempre_presentes() -> None:
 
     assert report.notice == honesty_notice("engine/teste")
     assert report.estimate.total_calls == simulacao.calls_per_round(num_sources=2)
+
+
+def test_hash_de_cada_fonte_vai_para_o_relatorio() -> None:
+    """CA-022.8: o relatorio registra o hash das fontes, nao so o banco.
+
+    Sem ele na leitura, duas medicoes da mesma URL em semanas diferentes ficam
+    indistinguiveis de duas medicoes da mesma pagina.
+    """
+    simulacao = simulation_fixture(status=SimulationStatus.COMPLETED)
+    fontes = {
+        VariantLabel.ORIGINAL: [
+            source_fixture("sim1", 0, is_target=True, content="conteudo do alvo"),
+            source_fixture("sim1", 1, content="conteudo do concorrente"),
+        ]
+    }
+    run = _run("sim1", VariantLabel.ORIGINAL, 0)
+    scores = {run.id: [_score(run.id, 0, PAWC_METRIC, 1.0), _score(run.id, 1, PAWC_METRIC, 0.0)]}
+
+    report = build_simulation_report(simulacao, fontes, [run], scores, max_source_chars=4000)
+
+    rodada = report.original
+    assert rodada is not None
+    assert [source.content_hash for source in rodada.sources] == [
+        content_fingerprint("conteudo do alvo"),
+        content_fingerprint("conteudo do concorrente"),
+    ]
+
+
+def test_fonte_sem_conteudo_fica_com_hash_vazio() -> None:
+    """Fonte que nao baixou nao ganha hash inventado (CA-022.1)."""
+    simulacao = simulation_fixture(status=SimulationStatus.COMPLETED)
+    fontes = {
+        VariantLabel.ORIGINAL: [
+            source_fixture("sim1", 0, is_target=True, fetch_error="404"),
+            source_fixture("sim1", 1, content="conteudo"),
+        ]
+    }
+    run = _run("sim1", VariantLabel.ORIGINAL, 0)
+    scores = {run.id: [_score(run.id, 1, PAWC_METRIC, 1.0)]}
+
+    report = build_simulation_report(simulacao, fontes, [run], scores, max_source_chars=4000)
+
+    rodada = report.original
+    assert rodada is not None
+    assert rodada.sources[0].content_hash == ""
+    assert rodada.sources[0].fetch_error == "404"
 
 
 def test_alucinacoes_somadas_por_rodada() -> None:

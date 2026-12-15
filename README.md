@@ -15,6 +15,7 @@ Sem login, sem contas, sem planos — você instala e roda tudo.
 **Sumário:** [Pré-requisitos](#pré-requisitos) · [Instalação com Docker](#instalação-com-docker) ·
 [Instalação nativa](#instalação-nativa) · [Configuração](#configuração) ·
 [Escolhendo as páginas](#escolhendo-as-páginas) ·
+[Simulação de visibilidade](#simulação-de-visibilidade-a-métrica-do-paper) ·
 [Rodando em um servidor](#rodando-em-um-servidor) · [Expondo em um servidor](#expondo-em-um-servidor) ·
 [API local](#api-local-apiv1) · [Webhooks](#webhooks) ·
 [Usando a interface por curl](#usando-a-interface-pela-linha-de-comando-curl) ·
@@ -152,6 +153,9 @@ deve querer mexer:
 | `MAX_CONCURRENT_CRAWLS_PER_DOMAIN` | `1` | Análises que podem baixar páginas do **mesmo site** ao mesmo tempo. As demais esperam em "na fila do domínio" ([cancelando e esperando](#cancelando-uma-análise)) |
 | `REGRESSION_THRESHOLD` | `5` | Queda em pontos que dispara o alerta 📉 ([acompanhando a evolução](#acompanhando-a-evolução-de-um-site)). `0` desliga |
 | `APP_HOST` / `APP_PORT` | `127.0.0.1` / `8000` | Endereço do `make run` |
+| `SIM_NUM_ANSWERS` | `5` | Respostas geradas por rodada de [simulação](#simulação-de-visibilidade-a-métrica-do-paper). Cada uma é uma chamada paga |
+| `SIM_TEMPERATURE` | `0.7` | Temperatura da engine simulada. `0.7` é o valor do paper; a variação entre as respostas é o ruído reportado |
+| `SIM_JUDGE_MODEL` | vazio | Modelo que pontua as 7 rubricas subjetivas. Vazio = o mesmo de `OPENROUTER_MODEL` |
 | `API_KEY` | vazia | Chave exigida pela [API `/api/v1`](#api-local-apiv1). Vazia = API sem autenticação (uso em `localhost`) |
 | `API_RATE_LIMIT` | `120` | Requisições por minuto, por IP, na API |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warning` ou `error` |
@@ -501,6 +505,66 @@ fica sem os números daquele lado até o site ser analisado de novo.
 
 ---
 
+## Simulação de visibilidade (a métrica do paper)
+
+O GEO Score é um **proxy**: ele mede características do seu conteúdo. A métrica do estudo é outra
+coisa — mede quanto da **resposta que um motor generativo realmente produziu** veio da sua página, e
+em que posição. É isso que a simulação faz.
+
+**Simulações**, no topo de qualquer página, abre o histórico; **Nova simulação** monta uma:
+
+1. **A pergunta** que o seu público faria a um motor generativo ("qual o melhor plano de saúde para
+   autônomos?"), em linguagem natural.
+2. **A sua URL** (a fonte alvo) e **até 4 concorrentes** — cinco fontes no total, que é o desenho
+   experimental do paper. As URLs passam pela mesma política de segurança das análises.
+3. **O custo, antes de executar.** A tela mostra o número de chamadas (`SIM_NUM_ANSWERS` + rubricas ×
+   fontes), o teto de tokens e qual modelo vai responder. Nada dispara sem você marcar a confirmação:
+   uma simulação de algumas dezenas de chamadas não pode sair de um clique errado.
+
+A simulação roda na fila, como as análises, com progresso em tempo real. O app baixa as cinco fontes
+(truncadas em `SIM_MAX_SOURCE_CHARS`), pede `SIM_NUM_ANSWERS` respostas à engine citando `[n]` em
+toda afirmação, e sobre cada resposta calcula:
+
+- **PAWC (Position-Adjusted Word Count)** — a métrica principal (Eq. 3 do paper): a fração de
+  palavras da resposta atribuída a cada fonte, descontada pela posição em que a citação aparece. Uma
+  citação na primeira frase vale mais que a mesma citação na última;
+- **Word Count** (Eq. 2) — a mesma fração, sem o desconto de posição, como métrica secundária;
+- **Subjective Impression** — as 7 rubricas G-Eval do estudo (relevância, influência, unicidade,
+  diversidade, aprofundamento, posição e quantidade percebidas), de 1 a 5 por fonte. Você desliga as
+  que não quiser pagar em `SIM_SUBJECTIVE_METRICS`. A média aparece crua (1–5) e também calibrada
+  para a escala do PAWC, porque o próprio paper registra que escores G-Eval são mal calibrados.
+
+Cada resultado traz a **média e o desvio-padrão** entre as respostas: a mesma pergunta com as mesmas
+fontes não gera a mesma resposta duas vezes, e essa variação é o ruído da engine.
+
+> A contagem de palavras é a do estudo: só tokens com **mais de 2 caracteres** entram. É uma
+> peculiaridade da implementação de referência, mantida para que os números sejam comparáveis com os
+> do paper.
+
+**Medindo uma reescrita.** No resultado, o bloco de comparação aceita o texto reescrito da sua
+página (ou a URL da versão nova) e roda tudo de novo mantendo as **outras quatro fontes idênticas** —
+exatamente como o paper, que otimiza uma fonte por vez. O ganho sai pela Eq. 4
+(`(depois − antes) / antes × 100`), ao lado do ruído. **Ganho menor que o ruído é rotulado "dentro da
+margem de variação"**, em vez de ser apresentado como resultado. No mesmo formulário, a opção
+**rodar só o controle `identity`** repete o conteúdo atual sem trocar nada e mede o ruído
+diretamente — é a linha `identity` do repositório do estudo.
+
+**Honestidade do resultado.** Todo resultado diz, com todas as letras: *engine simulada: `<modelo>`.
+Não é medição do Perplexity, ChatGPT Search ou Google AI Overviews.* O relatório guarda modelo,
+temperatura, nº de respostas, data e o hash de cada fonte, para você poder reproduzir a medição.
+Citação a uma fonte que não existe (um `[7]` com cinco fontes, ou um `[0]`) é **descartada** e
+contada como citação alucinada no relatório — o produto não a credita a ninguém.
+
+Simulações idênticas — mesma pergunta, mesmo conteúdo das fontes, mesmo modelo, mesma temperatura e
+mesmo número de respostas — reaproveitam o resultado já medido em vez de pagar de novo. O histórico
+filtra por pergunta e por URL alvo, para acompanhar a evolução da mesma página ao longo do tempo.
+
+> **Sem `OPENROUTER_API_KEY` a simulação fica indisponível, com a explicação na tela.** É a única
+> funcionalidade do app sem fallback heurístico: não existe como medir a resposta de um motor
+> generativo sem chamar um.
+
+---
+
 ## Anotações, status e relatório
 
 O que esta parte guarda é **o seu trabalho sobre a análise**, não a análise.
@@ -528,7 +592,8 @@ servidor — quem o lê não tem acesso a ele.
 > endereço deste app, que não tem autenticação nenhuma.
 
 **Atividades**, no topo de qualquer página, lista as últimas 200 ações: análise criada e excluída,
-exportação, mudança de status e agendamento criado ou excluído — cada uma uma linha só. Reenviar o
+exportação, mudança de status, agendamento criado ou excluído e
+[simulação](#simulação-de-visibilidade-a-métrica-do-paper) criada ou excluída — cada uma uma linha só. Reenviar o
 mesmo status que já estava lá não entra: a lista guarda o que mudou, não cada clique. O registro de
 exclusão sobrevive ao job que ele descreve (é justamente o que ele existe para guardar) e guarda a
 URL do site, lida antes de apagar. Não há coluna de autor: a instalação é de uso próprio.

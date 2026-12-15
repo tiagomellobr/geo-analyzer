@@ -360,6 +360,42 @@ async def test_resultado_renderiza_a_tabela_da_rodada_com_as_metricas(
     assert "A resposta cita [1] e [2]." in response.text
 
 
+async def test_resultado_mostra_o_que_reproduz_a_medicao(
+    web: AsyncClient, simulations: InMemorySimulationRepository
+) -> None:
+    """CA-022.8: modelo, juiz, temperatura, N, data e hash das fontes na tela.
+
+    O hash e o que distingue duas medicoes da mesma URL feitas sobre conteudos
+    diferentes; sem ele exibido, o relatorio nao e reproduzivel por quem o le.
+    """
+    from geo_analyzer.domain.entities.simulation import (
+        PAWC_METRIC,
+        SimulationRun,
+        SimulationScore,
+        content_fingerprint,
+    )
+
+    await simulations.add(simulation_fixture(status=SimulationStatus.COMPLETED))
+    await simulations.set_sources([source_fixture("sim1", 0, is_target=True, content="alvo")])
+    await simulations.add_run(
+        SimulationRun(
+            id="sim1-r0",
+            simulation_id="sim1",
+            variant_label=VariantLabel.ORIGINAL,
+            answer_index=0,
+            raw_answer="Resposta [1].",
+        ),
+        [SimulationScore(run_id="", source_idx=0, metric=PAWC_METRIC, value=1.0)],
+    )
+
+    response = await web.get("/simulations/sim1")
+
+    assert response.status_code == 200
+    assert content_fingerprint("alvo")[:16] in response.text
+    assert "Reprodutibilidade desta rodada" in response.text
+    assert "juiz/teste" in response.text  # SIM_JUDGE_MODEL efetivo da simulacao
+
+
 # ------------------------------------------------------------------ variante (CA-022.6)
 
 

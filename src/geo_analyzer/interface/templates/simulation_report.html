@@ -142,6 +142,30 @@
     PAWC e Word Count normalizados somam 100% entre as fontes de cada resposta. {{ word_count_note }}
   </p>
 
+  {# CA-022.8: modelo, juiz, temperatura, N, data e hash de cada fonte ficam a mao,
+     porque e com eles que alguem repete esta medicao e confere se a fonte mudou. #}
+  <details class="mt-4 text-xs text-slate-600">
+    <summary class="cursor-pointer font-medium text-slate-700">Reprodutibilidade desta rodada</summary>
+    <dl class="mt-2 grid grid-cols-[auto,1fr] gap-x-3 gap-y-1">
+      <dt class="font-medium text-slate-700">Engine</dt><dd><code>{{ simulation.model }}</code></dd>
+      <dt class="font-medium text-slate-700">Juiz das rubricas</dt><dd><code>{{ simulation.judge_model }}</code></dd>
+      <dt class="font-medium text-slate-700">Temperatura</dt><dd>{{ simulation.temperature }}</dd>
+      <dt class="font-medium text-slate-700">Respostas</dt><dd>{{ simulation.num_answers }}</dd>
+      <dt class="font-medium text-slate-700">Data</dt><dd>{{ format_moment(simulation.created_at) }}</dd>
+      <dt class="font-medium text-slate-700">Hash das fontes</dt>
+      <dd>
+        <ul class="space-y-0.5">
+          {% for source in round.sources %}
+          <li>
+            <code>{{ source.marker }}</code>
+            <code class="simulation-source-hash" title="SHA-256 do conteúdo medido">{{ source.content_hash[:16] or "—" }}</code>
+          </li>
+          {% endfor %}
+        </ul>
+      </dd>
+    </dl>
+  </details>
+
   {% if round.runs %}
   <details class="mt-4 text-xs text-slate-600">
     <summary class="cursor-pointer font-medium text-slate-700">Respostas geradas ({{ round.answers }})</summary>

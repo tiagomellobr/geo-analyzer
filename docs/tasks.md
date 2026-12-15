@@ -1427,11 +1427,11 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 ### SPEC-022 — Simulação de Visibilidade (PAWC e Subjective Impression)
 
 - [x] **T-022.1** Criar migração `0014_visibility_simulation`
-  - `simulations(id, query, model, temperature, num_answers, weight_profile, created_at)`
-  - `simulation_sources(id, simulation_id FK CASCADE, idx, url, content_hash, is_target)`
-  - `simulation_runs(id, simulation_id FK CASCADE, variant_label, answer_index, raw_answer, created_at)`
-  - `simulation_scores(id, simulation_run_id FK CASCADE, source_idx, metric, value)`
-  - _Critério:_ migração sem erro
+  - `simulations(id, query, model, judge_model, temperature, num_answers, weight_profile, subjective_metrics, status, pending_variant, processed_answers, total_answers, attempts, locked_until, lock_token, cache_key, error_message, created_at, started_at, finished_at)` — as colunas de fila (`status`, `attempts`, `locked_until`, `lock_token`) são o que a T-022.6 exige ao pedir que a simulação rode como job; divergência 1 declarada na SPEC-022
+  - `simulation_sources(id, simulation_id FK CASCADE, idx, url, content, content_hash, is_target, variant_label, fetch_error, created_at)` — único por `(simulation_id, variant_label, idx)`; `content` guardado porque a CA-022.6 exige as outras 4 fontes idênticas na rodada da variante
+  - `simulation_runs(id, simulation_id FK CASCADE, variant_label, answer_index, raw_answer, hallucinated, created_at)` — único por `(simulation_id, variant_label, answer_index)`; `hallucinated` é o registro da CA-022.3 no relatório
+  - `simulation_scores(id, simulation_run_id FK CASCADE, source_idx, metric, value)` — único por `(simulation_run_id, source_idx, metric)`; formato longo porque o conjunto de rubricas é configurável
+  - _Critério:_ migração sem erro — `upgrade`, `downgrade` e `alembic check` verificados em banco limpo
 
 - [x] **T-022.2** Implementar extração de citações e segmentação em `domain/metrics/citations.py`
   - Regex do estudo `\[[^\w\s]*\d+[^\w\s]*\]`; segmentação em sentenças com posição absoluta preservada
@@ -1450,11 +1450,12 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - Juiz LLM pontua 1–5 por fonte em `relevance`, `influence`, `uniqueness`, `diversity`, `follow_up`, `subj_position`, `subj_count`, com os textos de rubrica do repositório do estudo
   - Normalização da média para a mesma média/variância do PAWC antes de qualquer comparação agregada; valor bruto 1–5 preservado
   - Rubricas desabilitáveis por `SIM_SUBJECTIVE_METRICS`
+  - O juiz roda **uma vez por rodada**, sobre a primeira resposta utilizável: é o que a CA-022.7 orça (`SIM_NUM_ANSWERS` + rubricas × fontes). Divergência 6 da SPEC-022 e B.4.8 do Apêndice B — o estudo julga por resposta
   - _Critério (TDD com respx):_ CA-022.5 — 7 notas por fonte; nota fora de 1–5 é truncada; métrica desabilitada não gera chamada
 
 - [x] **T-022.6** Implementar rotas e UI da simulação
-  - `GET /simulations`, `GET /simulations/new`, `POST /simulations`, `GET /simulations/{id}`, `POST /simulations/{id}/variant`
-  - Simulação roda como job na fila (SPEC-011); progresso por SSE
+  - `GET /simulations`, `GET /simulations/new`, `POST /simulations`, `GET /simulations/{id}`, `POST /simulations/{id}/run`, `POST /simulations/{id}/variant`, `POST /simulations/{id}/delete`
+  - Simulação roda como job na fila (SPEC-011), em **fila própria** com um consumidor só e lease de 15 min (divergência 4 da SPEC-022); progresso por SSE em `GET /simulations/{id}/status`
   - _Critério:_ CA-022.1 — 1 URL alvo + até 4 concorrentes; conteúdo truncado em `SIM_MAX_SOURCE_CHARS`
 
 - [x] **T-022.7** Implementar comparação antes/depois e controle de ruído
@@ -1538,10 +1539,10 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | ~~`0011_job_cancel`~~ | SPEC-013 | `jobs.cancelled_at` — **não criada**: a coluna existe desde a `0001_initial`. Número registrado como não usado; a cadeia vai da `0010` direto para a `0012` |
 | `0012_idempotency` | SPEC-014 | `idempotency_keys`, constraint única `uq_pages_job_url` em `pages(job_id,url)` — **criada** na Fase 12, encadeada após `0010_domain_locks`; apaga duplicatas anteriores antes de criar a constraint |
 | `0013_webhooks` | SPEC-016 | `webhooks`, `webhook_deliveries` |
-| `0014_visibility_simulation` | SPEC-022 | `simulations`, `simulation_sources`, `simulation_runs`, `simulation_scores` |
+| `0014_visibility_simulation` | SPEC-022 | `simulations`, `simulation_sources`, `simulation_runs`, `simulation_scores` — **criada** na Fase 15, encadeada após `0013_webhooks` (head); colunas de fila e `content` declarados como divergência na SPEC-022 |
 | `0015_skipped_urls` | SPEC-003 | `job_skipped_urls` — criada na Fase 3 com o próximo número livre, encadeada após `0001_initial` |
 | `0016_worker_heartbeats` | SPEC-005 | `worker_heartbeats` — criada na Fase 5 com o próximo número livre, encadeada após `0003_llm_summary` |
 
-Ordem real de aplicação hoje: `0002_llm_cache` → `0001_initial` → `0015_skipped_urls` → `0003_llm_summary` → `0016_worker_heartbeats` → `0004_discovered_pages` → `0005_history_schedules` (head). O número identifica a spec; quem define a ordem é o `down_revision`, e cada revisão reservada, ao ser criada, aponta para o head da vez.
+Ordem real de aplicação hoje: `0002_llm_cache` → `0001_initial` → `0015_skipped_urls` → `0003_llm_summary` → `0016_worker_heartbeats` → `0004_discovered_pages` → `0005_history_schedules` → `0006_action_plan` → `0007_benchmarks` → `0008_notes_status_activity` → `0009_job_queue` → `0010_domain_locks` → `0012_idempotency` → `0013_webhooks` → `0014_visibility_simulation` (head). O número identifica a spec; quem define a ordem é o `down_revision`, e cada revisão reservada, ao ser criada, aponta para o head da vez.
 
 Nenhuma migração cria tabelas de usuários, sessões, organizações, assinaturas, uso por plano ou tokens de API.

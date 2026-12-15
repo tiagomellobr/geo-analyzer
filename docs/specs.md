@@ -1390,13 +1390,29 @@ Imp_pwc(c_i, r) = Σ_{s ∈ S_ci} |s| · e^(−pos(s)/|S|)  /  Σ_{s ∈ S_r} |s
 - Histórico de simulações por query e por URL alvo, com evolução ao longo do tempo
 
 #### Restrições Técnicas
-- Migração `0014_visibility_simulation` — tabelas `simulations(id, query, model, temperature, num_answers, weight_profile, created_at)`, `simulation_sources(id, simulation_id, idx, url, content_hash, is_target)`, `simulation_runs(id, simulation_id, variant_label, answer_index, raw_answer, created_at)`, `simulation_scores(id, simulation_run_id, source_idx, metric, value)`
+- Migração `0014_visibility_simulation` — quatro tabelas, no schema que a Fase 15 implementou:
+  - `simulations(id, query, model, judge_model, temperature, num_answers, weight_profile, subjective_metrics, status, pending_variant, processed_answers, total_answers, attempts, locked_until, lock_token, cache_key, error_message, created_at, started_at, finished_at)`
+  - `simulation_sources(id, simulation_id FK CASCADE, idx, url, content, content_hash, is_target, variant_label, fetch_error, created_at)`, único por `(simulation_id, variant_label, idx)`
+  - `simulation_runs(id, simulation_id FK CASCADE, variant_label, answer_index, raw_answer, hallucinated, created_at)`, único por `(simulation_id, variant_label, answer_index)`
+  - `simulation_scores(id, simulation_run_id FK CASCADE, source_idx, metric, value)`, único por `(simulation_run_id, source_idx, metric)`
 - PAWC, Word Count, normalização e extração de citação são **funções puras de domínio** em `domain/metrics/`, testadas com respostas sintéticas de posição e citação conhecidas
 - Nenhuma dependência do dataset `geo-bench`; o usuário fornece as próprias queries (o benchmark pode ser importado por CSV em versão futura)
 - Variáveis novas: `SIM_NUM_ANSWERS` (5), `SIM_TEMPERATURE` (0.7), `SIM_MAX_SOURCE_CHARS` (4000), `SIM_SUBJECTIVE_METRICS` (lista, default todas), `SIM_JUDGE_MODEL` (default = `OPENROUTER_MODEL`)
 
+#### Divergências de implementação declaradas (Fase 15)
+
+As cinco primeiras são desta spec em relação ao que ela mesma previa; as duas últimas, do produto em relação ao estudo, e estão também no Apêndice B.4.
+
+1. **Colunas além das listadas acima.** A lista original desta spec (`id, query, model, temperature, num_answers, weight_profile, created_at`) não comportava o que a própria CA-022.6 pede. Rodar **como job na fila** exige estado de fila — `status`, `attempts`, `locked_until`, `lock_token`, a mesma mecânica de lease da CA-011.3; sem ela dois workers assumiriam a mesma simulação e cobrariam a conta duas vezes. `judge_model` e `subjective_metrics` guardam *quem julgou com quais rubricas naquela execução*, que é o que a CA-022.8 manda registrar e não se deduz da configuração de hoje; `pending_variant` diz qual rodada está na fila (CA-022.6), `cache_key` é a chave da CA-022.9 e `processed_answers`/`total_answers` alimentam o progresso por SSE.
+2. **`simulation_sources.content` guarda o texto da fonte.** Não é cache de crawl: a CA-022.6 exige que a rodada da variante use as outras quatro fontes **idênticas**, e sem o texto guardado só restaria baixá-las de novo — um concorrente que publicou algo no intervalo contaminaria o ganho medido e o atribuiria à reescrita.
+3. **`simulation_runs.hallucinated` guarda os números descartados.** A CA-022.3 pede a citação alucinada "no log e no relatório"; relatório exige coluna, porque o log não sobrevive à leitura de uma simulação de ontem.
+4. **Fila própria, com um consumidor só.** As simulações não entram na tabela `jobs`: a unidade de trabalho é outra (não há descoberta, seleção nem slot de crawl por domínio) e um lote de simulações lentas seguraria as análises atrás delas. O lease é de 15 min (`SIMULATION_LEASE_SECS`), não de 5, porque uma rodada são dezenas de chamadas de LLM em série; o consumidor é único qualquer que seja `WORKER_CONCURRENCY`, já que duas rodadas paralelas estouram o rate limit da chave sem entregar resultado mais cedo.
+5. **Status `draft` antes de `pending`.** A confirmação de custo da CA-022.7 é um estado, não um parâmetro: a simulação nasce montada e orçada, e só a confirmação explícita a enfileira. Cache reaproveitado é **copiado** para a simulação nova, não referenciado — assim apagar a simulação antiga não deixa a nova sem números.
+6. **O juiz roda uma vez por rodada, sobre a primeira resposta utilizável.** É exatamente o que a CA-022.7 orça (`SIM_NUM_ANSWERS` + rubricas × fontes): julgar as `N` respostas multiplicaria o custo por `N` e faria o orçamento mostrado ao usuário deixar de valer. O estudo julga por resposta.
+7. **A segmentação em sentenças é por regex, não por NLTK.** O estudo usa `sent_tokenize`; o produto não carrega um modelo de linguagem para cortar frases. O corte é após `.`, `!`, `?` ou quebra de linha, com uma lista de abreviações que não cortam.
+
 #### Dependências
-- SPEC-001 (crawler), SPEC-002 (OpenRouter), SPEC-011 (fila — a simulação roda como job)
+- SPEC-001 (crawler), SPEC-002 (OpenRouter), SPEC-011 (fila — a simulação roda como job, em fila própria; ver divergência 4)
 
 ---
 
@@ -1469,7 +1485,9 @@ Baseline "No Optimization": 19,5. Deltas calculados sobre esse baseline.
 5. **Contagem de palavras do estudo é peculiar.** `get_num_words` conta apenas tokens com mais de 2 caracteres. Mantida na SPEC-022 por compatibilidade, documentada na UI.
 6. **Bug da implementação de referência não é replicado.** Em `utils.py`, uma citação `[0]` cai em `scores[-1]` e credita a última fonte silenciosamente. A CA-022.3 exige descarte explícito e registro de citação alucinada.
 7. **GEO-bench não é usado.** As 10K queries do benchmark (8K/1K/1K) servem para reproduzir o paper, não para analisar o site de um usuário. A simulação usa queries do próprio usuário.
-8. **Engine simulada ≠ engine real.** O paper usou `gpt-3.5-turbo` e validou parte dos resultados no Perplexity.ai (Tabela 5: Quotation 29,1 vs. baseline 24,1 em PAWC). O produto mede na engine configurada no OpenRouter e rotula isso em todo resultado (CA-022.8).
+8. **O juiz G-Eval roda uma vez por rodada, não por resposta.** O `run_geo.py` pontua cada resposta gerada; o produto pontua a primeira resposta utilizável de cada rodada, porque é esse o custo que a CA-022.7 mostra ao usuário antes de executar. As `N` respostas continuam medidas em PAWC e Word Count — o que não se multiplica por `N` é a conta do juiz.
+9. **A segmentação em sentenças não usa NLTK.** O estudo usa `sent_tokenize`; o produto corta por regex após pontuação final ou quebra de linha, com lista de abreviações. Nenhum modelo de linguagem é baixado para dividir frases.
+10. **Engine simulada ≠ engine real.** O paper usou `gpt-3.5-turbo` e validou parte dos resultados no Perplexity.ai (Tabela 5: Quotation 29,1 vs. baseline 24,1 em PAWC). O produto mede na engine configurada no OpenRouter e rotula isso em todo resultado (CA-022.8).
 
 ### B.5 — Números do paper que o produto exibe ao usuário
 
