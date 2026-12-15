@@ -155,6 +155,9 @@ deve querer mexer:
 | `API_KEY` | vazia | Chave exigida pela [API `/api/v1`](#api-local-apiv1). Vazia = API sem autenticação (uso em `localhost`) |
 | `API_RATE_LIMIT` | `120` | Requisições por minuto, por IP, na API |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warning` ou `error` |
+| `LOG_FORMAT` | `pretty` | `pretty` (legível) ou `json` (uma linha JSON por evento, para coletores) |
+| `METRICS_ENABLED` | `false` | `true` expõe `GET /metrics` no formato Prometheus ([observabilidade](#observabilidade)) |
+| `OTLP_ENDPOINT` | vazio | Endpoint OTLP para traces. Vazio = sem tracing e sem nenhum custo |
 
 Variável ausente ou com valor inválido impede a subida, com uma mensagem que nomeia a variável:
 
@@ -894,6 +897,82 @@ A rota é pública e não depende da IA. É ela que o `healthcheck` do Docker Co
 
 ---
 
+## Observabilidade
+
+### Painel de saúde (`/system`)
+
+A página **Sistema**, no topo de qualquer tela, mostra em um lugar só o que normalmente exigiria
+abrir o banco ou ler os logs: latência do banco, estado da IA, workers com sinal de vida recente,
+análises das últimas 24 h (com taxa de erro), tamanho da fila, análises **presas** e as 10 últimas
+que falharam, com a mensagem de erro.
+
+Uma análise é dada como presa quando está em `crawling` ou `analyzing` sem nenhuma atualização há
+mais de uma hora; ao lado dela há um botão **Forçar cancelamento**.
+
+O rodapé da página traz o diagnóstico do ambiente — versão do app, do Python e do PostgreSQL,
+modelo de IA em uso e a configuração efetiva, com chaves e senhas como `***`.
+
+Tudo vem de consultas ao próprio banco: a página não faz nenhuma chamada de rede, porque ela
+precisa abrir justamente quando algo externo está fora do ar. Com o banco inacessível ela ainda
+abre e diz o que aconteceu.
+
+> A página não tem controle de acesso próprio, como nenhuma outra: quem protege é a rede
+> (veja [Expondo em um servidor](#expondo-em-um-servidor)).
+
+### Logs
+
+`LOG_FORMAT=json` troca o texto legível por uma linha JSON por evento, com `timestamp`, `level`,
+`logger` e `message` — mais `job_id`, `page_url` e `criterion` quando o log sai de dentro de uma
+análise, sem que nada no código precise passá-los. `LOG_LEVEL=debug` liga o detalhe.
+
+```bash
+LOG_FORMAT=json LOG_LEVEL=debug make run | jq 'select(.job_id)'
+```
+
+Chaves de API, a senha do `DATABASE_URL` e segredos de webhook **nunca** aparecem em log, em
+nenhum nível: eles são mascarados por valor e por formato (`secret=…`, `Bearer …`,
+`usuario:senha@host`), inclusive dentro de tracebacks. URLs analisadas são logadas normalmente —
+são dado seu.
+
+### Métricas Prometheus (`/metrics`)
+
+Com `METRICS_ENABLED=true`, `GET /metrics` responde no formato texto do Prometheus (sem a
+variável, a rota responde `404`):
+
+```
+geo_jobs_total{status="completed|failed|cancelled"}
+geo_job_duration_seconds           # histograma
+geo_pages_analyzed_total
+geo_llm_requests_total{outcome="success|cache_hit|error|fallback"}
+geo_llm_tokens_total{direction="prompt|completion"}
+geo_queue_pending_jobs
+geo_db_pool_in_use
+geo_http_requests_total{method,path,status}
+geo_http_request_duration_seconds{method,path}
+```
+
+Os números que existem no banco (análises, páginas, fila) são **recontados a cada raspagem**, e
+não mantidos em memória: reiniciar o app não zera o que o banco continua guardando. Nenhum rótulo
+carrega URL completa — `path` é o padrão da rota (`/jobs/{job_id}`), para não criar uma série nova
+por análise.
+
+### Tracing (opcional)
+
+O tracing é um extra: `make install` não baixa os pacotes do OpenTelemetry.
+
+```bash
+pip install -e ".[tracing]"       # dentro do .venv
+OTLP_ENDPOINT=http://localhost:4318/v1/traces make dev
+```
+
+Com o endpoint definido, cada análise vira um trace `analyze_job` com os sub-spans
+`discover_urls`, `crawl_page`, `analyze_page`, `llm_evaluate` e `save_results` — o suficiente para
+ver onde o tempo foi —, e os logs JSON passam a carregar `trace_id` e `span_id`. Sem o endpoint
+nada é montado e o custo é zero. Se o coletor estiver fora do ar, o app sobe e analisa do mesmo
+jeito; só não exporta.
+
+---
+
 ## Backup e restauração
 
 Todos os dados estão no PostgreSQL. Faça backup com `pg_dump` no formato custom (`-Fc`) e restaure
@@ -932,10 +1011,21 @@ container `app`, que migra sozinho).
 **Recomeçar do zero:** `make reset-db` apaga **todos** os dados e recria as tabelas. Ele mostra o
 banco que vai apagar e só continua se você digitar `apagar`.
 
-**Limpeza:** `make cleanup` remove o cache de IA mais velho que `LLM_CACHE_TTL_DAYS`, os PDFs
-expirados do cache e as URLs descobertas de análises **já terminadas** há mais de
-`DISCOVERED_URLS_TTL_DAYS` (a lista de páginas que você escolheu fica). Não toca em análises,
-páginas nem resultados.
+**Limpeza:** o worker roda as rotinas de limpeza sozinho, cada uma no seu intervalo, e
+`make cleanup` roda todas agora — útil para quem liga o app de vez em quando:
+
+| O que sai | Depois de | Com que frequência |
+|---|---|---|
+| Cache de IA (`llm_cache`) | `LLM_CACHE_TTL_DAYS` (90 dias) | semanal |
+| Histórico de entregas de webhook | 30 dias | diária |
+| Chaves `Idempotency-Key` já usadas | 24 horas | horária |
+| URLs descobertas de análises **já terminadas** | `DISCOVERED_URLS_TTL_DAYS` (30 dias) | diária |
+| Locks de crawl por domínio já vencidos | — | diária |
+| PDFs expirados do `PDF_CACHE_DIR` | 10 minutos | no `make cleanup` |
+
+Nenhuma delas toca análises, páginas, resultados, anotações, agendamentos ou benchmarks — e a
+lista de páginas que você escolheu fica, mesmo quando a lista descoberta sai. Cada rotina registra
+no log quantas linhas removeu.
 
 ---
 

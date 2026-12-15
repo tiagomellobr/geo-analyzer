@@ -9,6 +9,7 @@ enfileiram (CA-011.1).
 from __future__ import annotations
 
 import logging
+import time
 
 from geo_analyzer.application.use_cases.detect_regression import DetectRegressionUseCase
 from geo_analyzer.application.use_cases.discover_urls import DiscoverUrlsUseCase
@@ -19,9 +20,12 @@ from geo_analyzer.application.use_cases.run_analysis import RunAnalysisUseCase
 from geo_analyzer.domain.entities.job import Job
 from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository
+from geo_analyzer.infrastructure import metrics
 from geo_analyzer.infrastructure.http.fetcher import HttpxHtmlFetcher
 from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
 from geo_analyzer.infrastructure.http.sitemap import SitemapDiscovery
+from geo_analyzer.observability import tracing
+from geo_analyzer.observability.logging_setup import log_context
 from geo_analyzer.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -58,6 +62,12 @@ class AnalysisRunner:
         saber que existe notificacao, e o estado final que o evento descreve so
         existe depois que `execute` devolve.
         """
+        with log_context(job_id=job_id), tracing.span("analyze_job", job_id=job_id):
+            await self._run_instrumented(job_id)
+
+    async def _run_instrumented(self, job_id: str) -> None:
+        """O job em si, ja dentro do contexto de log e do span raiz."""
+        started = time.perf_counter()
         fetcher = HttpxHtmlFetcher(self._settings)
         sitemap = SitemapDiscovery(self._settings)
         try:
@@ -79,7 +89,13 @@ class AnalysisRunner:
                     threshold=self._settings.REGRESSION_THRESHOLD,
                 ),
             )
-            await self._announce(await use_case.execute(job_id))
+            job = await use_case.execute(job_id)
+            if job.status.is_terminal:
+                # So job terminado entra no histograma (CA-018.2). A passada que
+                # para em `selecting` esperando o usuario mediria o tempo de
+                # leitura dele, nao o do sistema.
+                metrics.METRICS.observe_job(duration_secs=time.perf_counter() - started)
+            await self._announce(job)
         except Exception:
             logger.exception("execucao do job %s terminou em erro nao tratado", job_id)
         finally:
@@ -108,5 +124,8 @@ class AnalysisRunner:
                 None,
                 profile=self._settings.WEIGHT_PROFILE,
                 disabled_warning=self._llm_disabled_warning,
+                metrics=metrics.METRICS,
             )
-        return EvaluatePageUseCase(self._llm, profile=self._settings.WEIGHT_PROFILE)
+        return EvaluatePageUseCase(
+            self._llm, profile=self._settings.WEIGHT_PROFILE, metrics=metrics.METRICS
+        )

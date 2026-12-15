@@ -57,6 +57,8 @@ from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
 from geo_analyzer.bootstrap import configure_logging, log_config, open_runtime
 from geo_analyzer.domain.entities.job import JOB_LEASE_SECS, Job
 from geo_analyzer.domain.ports.repositories import DomainLocks, JobRepository, WorkerHeartbeats
+from geo_analyzer.infrastructure.maintenance.cleanup import CleanupReport, MaintenanceScheduler
+from geo_analyzer.observability import tracing
 from geo_analyzer.settings import Settings, load_settings
 
 logger = logging.getLogger("geo_analyzer.worker")  # __name__ vira "__main__" com -m
@@ -88,6 +90,13 @@ perceptivel uma analise que leva minutos.
 """
 DEAD_WORKER_RETENTION_SECS = 24 * 3600.0
 """Registro de worker morto ha mais que isto e apagado na subida de outro."""
+CLEANUP_TICK_INTERVAL_SECS = 300.0
+"""Intervalo entre tiques do agendador de limpeza (T-021.5).
+
+O tique nao limpa nada por si: ele pergunta ao `MaintenanceScheduler` o que
+venceu. Cinco minutos e o passo mais curto que ainda honra a rotina horaria sem
+atraso perceptivel, e custa uma comparacao de relogio quando nada vence.
+"""
 WEBHOOK_FLUSH_INTERVAL_SECS = 15.0
 """Intervalo entre varreduras da fila de entregas de webhook (CA-016.4).
 
@@ -114,6 +123,12 @@ class DeliveryPump(Protocol):
     async def flush(self) -> int: ...
 
 
+class MaintenanceTicker(Protocol):
+    """O que o laco de limpeza precisa saber fazer (`MaintenanceScheduler`)."""
+
+    async def tick(self) -> CleanupReport: ...
+
+
 class Worker:
     """Laco de consumo da fila com `concurrency` tarefas paralelas."""
 
@@ -130,6 +145,7 @@ class Worker:
         domain_retry_secs: float = DOMAIN_RETRY_SECS,
         scheduler: ScheduleTicker | None = None,
         dispatcher: DeliveryPump | None = None,
+        maintenance: MaintenanceTicker | None = None,
         worker_id: str | None = None,
         poll_interval: float = POLL_INTERVAL_SECS,
         heartbeat_interval: float = HEARTBEAT_INTERVAL_SECS,
@@ -138,6 +154,7 @@ class Worker:
         shutdown_grace: float = SHUTDOWN_GRACE_SECS,
         scheduler_interval: float = SCHEDULER_INTERVAL_SECS,
         webhook_flush_interval: float = WEBHOOK_FLUSH_INTERVAL_SECS,
+        cleanup_interval: float = CLEANUP_TICK_INTERVAL_SECS,
     ) -> None:
         self._jobs = jobs
         self._runner = runner
@@ -147,6 +164,9 @@ class Worker:
         self._dispatcher = dispatcher
         """Entregas de webhook (SPEC-016); None desliga o laco."""
         self._webhook_flush_interval = webhook_flush_interval
+        self._maintenance = maintenance
+        """Rotinas de limpeza da SPEC-021; None desliga o laco."""
+        self._cleanup_interval = cleanup_interval
         self._concurrency = max(1, concurrency)
         self._max_attempts = max_attempts
         """`MAX_JOB_ATTEMPTS`; None desliga o limite (CA-011.5)."""
@@ -194,6 +214,8 @@ class Worker:
             background.append(asyncio.create_task(self._scheduler_loop(), name="worker-scheduler"))
         if self._dispatcher is not None:
             background.append(asyncio.create_task(self._webhook_loop(), name="worker-webhooks"))
+        if self._maintenance is not None:
+            background.append(asyncio.create_task(self._cleanup_loop(), name="worker-cleanup"))
         consumers = [
             asyncio.create_task(self._consume(), name=f"worker-consumer-{n}")
             for n in range(self._concurrency)
@@ -433,6 +455,32 @@ class Worker:
             return 0
         return await self._safely(self._dispatcher.flush()) or 0
 
+    async def run_cleanup(self) -> CleanupReport:
+        """Roda as rotinas de limpeza vencidas agora; o que saiu (CA-021.5).
+
+        Publico para que o teste exerca uma passada sem esperar o laco, e nunca
+        levanta: a limpeza e manutencao e nao pode derrubar o worker que
+        processa a fila.
+        """
+        if self._maintenance is None:
+            return CleanupReport()
+        report = await self._safely(self._maintenance.tick()) or CleanupReport()
+        if report.total:
+            logger.info(report.summary())
+        return report
+
+    async def _cleanup_loop(self) -> None:
+        """Verifica as rotinas vencidas na subida e a cada `cleanup_interval`.
+
+        Na subida pelo mesmo motivo do agendador: um app que fica dias
+        desligado volta com meses de cache vencido na tabela, e esperar o
+        primeiro intervalo so adiaria a limpeza que ele mais precisa.
+        """
+        while not self._stopping.is_set():
+            await self.run_cleanup()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stopping.wait(), timeout=self._cleanup_interval)
+
     async def _webhook_loop(self) -> None:
         """Varre a fila de entregas na subida e a cada `webhook_flush_interval`.
 
@@ -482,6 +530,7 @@ def default_worker_id() -> str:
 
 async def serve(settings: Settings, *, install_signals: Callable[[Worker], None]) -> None:
     async with open_runtime(settings) as runtime:
+        tracing.configure_tracing(settings, engine=runtime.engine)
         worker = Worker(
             jobs=runtime.jobs,
             runner=runtime.runner,
@@ -497,6 +546,7 @@ async def serve(settings: Settings, *, install_signals: Callable[[Worker], None]
                 activity=runtime.activity,
             ),
             dispatcher=runtime.dispatcher,
+            maintenance=MaintenanceScheduler(runtime.session_factory, settings=settings),
         )
         install_signals(worker)
         await worker.run()

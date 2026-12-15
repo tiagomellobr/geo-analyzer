@@ -18,6 +18,7 @@ import httpx
 
 from geo_analyzer.domain.entities.criterion import CriterionName
 from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmUnavailable, RewriteDraft
+from geo_analyzer.infrastructure import metrics
 from geo_analyzer.infrastructure.llm import prompts
 from geo_analyzer.infrastructure.llm.parsing import (
     parse_evaluation,
@@ -175,10 +176,37 @@ class OpenRouterGateway:
         }
 
     async def _chat(self, messages: Sequence[prompts.Message], *, json_object: bool) -> str:
-        """Uma inferencia: semaforo, retry e extracao do texto da resposta."""
-        async with self._semaphore:
-            response = await self._post_chat(messages, json_object=json_object)
-        return _first_message_content(response)
+        """Uma inferencia: semaforo, retry e extracao do texto da resposta.
+
+        Aqui tambem e onde a inferencia vira metrica (CA-018.2): uma chamada
+        contada por *inferencia*, nao por tentativa HTTP — as retentativas da
+        CA-002.6 sao a mesma inferencia, e conta-las separadamente faria o
+        total de requisicoes nao bater com o numero de criterios avaliados.
+        """
+        try:
+            async with self._semaphore:
+                response = await self._post_chat(messages, json_object=json_object)
+            content = _first_message_content(response)
+        except LlmUnavailable:
+            metrics.observe_llm("error")
+            raise
+        metrics.observe_llm("success")
+        self._count_tokens(response)
+        return content
+
+    @staticmethod
+    def _count_tokens(response: httpx.Response) -> None:
+        """`geo_llm_tokens_total` a partir do bloco `usage` (CA-018.2).
+
+        Corpo ilegivel aqui nao e erro: o texto da resposta ja foi extraido com
+        sucesso, e perder a contagem de tokens nao pode custar a inferencia.
+        """
+        try:
+            usage = response.json().get("usage")
+        except ValueError:
+            return
+        prompt_tokens, completion_tokens = metrics.tokens_from_usage(usage)
+        metrics.observe_tokens(prompt=prompt_tokens, completion=completion_tokens)
 
     async def _post_chat(
         self, messages: Sequence[prompts.Message], *, json_object: bool

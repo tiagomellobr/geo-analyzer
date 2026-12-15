@@ -11,6 +11,7 @@ pela `API_KEY`.
 from __future__ import annotations
 
 import asyncio
+import platform
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated
@@ -33,6 +34,11 @@ from geo_analyzer.application.queries.static_report import (
     STATUS_ORDER,
     build_static_report,
     status_of,
+)
+from geo_analyzer.application.queries.system_health import (
+    FAILED_LIMIT,
+    build_system_report,
+    describe_llm,
 )
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
 from geo_analyzer.application.use_cases.benchmarks import (
@@ -103,6 +109,7 @@ from geo_analyzer.interface.deps import (
     RewriteRepositoryDep,
     ScheduleRepositoryDep,
     SettingsDep,
+    SystemStatsDep,
     WebhookDispatcherDep,
     WebhookRepositoryDep,
     WorkerHeartbeatsDep,
@@ -110,6 +117,7 @@ from geo_analyzer.interface.deps import (
 from geo_analyzer.interface.secret_reveal import OneShotSecrets
 from geo_analyzer.interface.templating import build_templates
 from geo_analyzer.interface.url_check import validate_crawl_url
+from geo_analyzer.version import app_version
 
 WORKER_PROBE_TIMEOUT_SECS = 2.0
 
@@ -1246,6 +1254,36 @@ async def static_report(
         headers={
             "Content-Disposition": f'attachment; filename="geo-analyzer-relatorio-{job_id}.html"'
         },
+    )
+
+
+@router.get("/system")
+async def system_page(
+    request: Request, settings: SettingsDep, stats: SystemStatsDep
+) -> HTMLResponse:
+    """Painel de saude local (CA-020.1 a CA-020.5).
+
+    Sem controle de acesso proprio, como toda rota do app: a protecao e a da
+    rede (CA-005.8). O que a pagina mostra ja esta no `/healthz` e nos logs; o
+    que ela acrescenta e nao precisar abrir nem um nem outro.
+    """
+    check = getattr(request.app.state, "model_check", None)
+    report = await build_system_report(
+        stats,
+        llm=describe_llm(
+            configured=settings.llm_enabled,
+            model=getattr(check, "model", settings.OPENROUTER_MODEL),
+            available=getattr(check, "available", None),
+            checked=bool(getattr(check, "checked", False)),
+        ),
+        app_version=app_version(),
+        python_version=platform.python_version(),
+        # CA-020.5: `masked()` e a mesma funcao que o log de subida usa; a tela
+        # nao tem uma segunda lista de "o que e segredo".
+        config=settings.masked(),
+    )
+    return templates.TemplateResponse(
+        request, "system.html", {"report": report, "failed_limit": FAILED_LIMIT}
     )
 
 

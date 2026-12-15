@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block title %}Saúde do sistema{% endblock %}
+{% block content %}
+<section class="rounded-lg border border-slate-200 bg-white p-6">
+  <div class="flex items-baseline justify-between">
+    <h1 class="text-xl font-semibold">Saúde do sistema</h1>
+    <span id="system-overall" class="rounded px-2 py-0.5 text-xs font-medium ring-1 ring-inset {{ BADGE_CLASSES['green'] if report.healthy else BADGE_CLASSES['yellow'] }}">
+      {{ 'tudo normal' if report.healthy else 'requer atenção' }}
+    </span>
+  </div>
+  <p class="mt-1 text-xs text-slate-500">
+    Tudo nesta página vem de consultas ao próprio banco. Nenhuma chamada de rede é feita para montá-la:
+    ela precisa abrir justamente quando algo externo está fora do ar.
+  </p>
+
+  <div class="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    <div id="system-db" class="rounded border border-slate-200 p-3">
+      <p class="text-xs uppercase tracking-wide text-slate-500">Banco</p>
+      {% if report.db_ok %}
+      <p class="mt-1 text-lg font-semibold">{{ '%.1f'|format(report.db_latency_ms) }} ms</p>
+      <p class="text-xs text-slate-500">PostgreSQL {{ report.postgres_version }}</p>
+      {% else %}
+      <p class="mt-1 text-lg font-semibold text-rose-700">inacessível</p>
+      <p class="text-xs text-rose-700">{{ report.db_error }}</p>
+      {% endif %}
+    </div>
+
+    <div id="system-workers" class="rounded border border-slate-200 p-3">
+      <p class="text-xs uppercase tracking-wide text-slate-500">Workers</p>
+      <p class="mt-1 text-lg font-semibold" data-health="{{ report.worker_health.value }}">
+        {{ report.workers|length }} ativo(s)
+      </p>
+      <p class="text-xs text-slate-500">heartbeat: {{ WORKER_HEALTH_LABELS[report.worker_health.value] }}</p>
+    </div>
+
+    <div id="system-queue" class="rounded border border-slate-200 p-3">
+      <p class="text-xs uppercase tracking-wide text-slate-500">Fila</p>
+      <p class="mt-1 text-lg font-semibold">{{ report.queue_pending }}</p>
+      <p class="text-xs text-slate-500">job(s) esperando um worker</p>
+    </div>
+
+    <div id="system-llm" class="rounded border border-slate-200 p-3">
+      <p class="text-xs uppercase tracking-wide text-slate-500">IA</p>
+      <p class="mt-1 text-lg font-semibold">{{ 'ligada' if report.llm.healthy else 'indisponível' }}</p>
+      <p class="text-xs text-slate-500">{{ report.llm.model }} — {{ report.llm.detail }}</p>
+    </div>
+  </div>
+
+  <div id="system-jobs-24h" class="mt-5 rounded border border-slate-200 p-3">
+    <p class="text-xs uppercase tracking-wide text-slate-500">Últimas 24 horas</p>
+    <p class="mt-1 text-sm">
+      <strong>{{ report.jobs_24h.total }}</strong> análise(s) criada(s) ·
+      <span data-field="completed">{{ report.jobs_24h.completed }} concluída(s)</span> ·
+      <span data-field="failed">{{ report.jobs_24h.failed }} com falha</span> ·
+      <span data-field="cancelled">{{ report.jobs_24h.cancelled }} cancelada(s)</span> ·
+      <span data-field="running">{{ report.jobs_24h.running }} em andamento</span>
+    </p>
+    <p class="text-xs text-slate-500">
+      Taxa de erro: <span data-field="error-rate">{{ '%.1f'|format(report.jobs_24h.error_rate) }}%</span>
+      (sobre as análises que terminaram)
+    </p>
+  </div>
+</section>
+
+<section class="mt-6 rounded-lg border border-slate-200 bg-white p-6">
+  <h2 class="text-lg font-semibold">Análises presas</h2>
+  <p class="mt-1 text-xs text-slate-500">
+    Em <code>crawling</code> ou <code>analyzing</code> sem nenhuma atualização há mais de uma hora.
+  </p>
+  {% if report.stuck %}
+  <table class="mt-3 w-full text-sm">
+    <thead class="text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr><th class="py-1 pr-4">Desde</th><th class="py-1 pr-4">Status</th><th class="py-1 pr-4">URL</th><th class="py-1"></th></tr>
+    </thead>
+    <tbody id="system-stuck-rows" class="divide-y divide-slate-200">
+      {% for job in report.stuck %}
+      <tr data-job-id="{{ job.id }}">
+        <td class="whitespace-nowrap py-1 pr-4 text-xs text-slate-500">{{ format_moment(job.updated_at) }}</td>
+        <td class="py-1 pr-4 text-xs">{{ job.status.value }}</td>
+        <td class="max-w-md truncate py-1 pr-4"><a class="underline" href="/jobs/{{ job.id }}">{{ job.url }}</a></td>
+        <td class="py-1 text-right">
+          <form method="post" action="/jobs/{{ job.id }}/cancel">
+            <button type="submit" class="rounded bg-rose-600 px-2 py-1 text-xs font-medium text-white hover:bg-rose-700">
+              Forçar cancelamento
+            </button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p id="system-stuck-empty" class="mt-3 text-sm text-slate-500">Nenhuma análise presa.</p>
+  {% endif %}
+</section>
+
+<section class="mt-6 rounded-lg border border-slate-200 bg-white p-6">
+  <h2 class="text-lg font-semibold">Últimas falhas</h2>
+  <p class="mt-1 text-xs text-slate-500">As {{ failed_limit }} análises mais recentes que terminaram em erro.</p>
+  {% if report.failed %}
+  <table class="mt-3 w-full text-sm">
+    <thead class="text-left text-xs uppercase tracking-wide text-slate-500">
+      <tr><th class="py-1 pr-4">Quando</th><th class="py-1 pr-4">URL</th><th class="py-1">Erro</th></tr>
+    </thead>
+    <tbody id="system-failed-rows" class="divide-y divide-slate-200">
+      {% for job in report.failed %}
+      <tr data-job-id="{{ job.id }}">
+        <td class="whitespace-nowrap py-1 pr-4 text-xs text-slate-500">{{ format_moment(job.finished_at or job.updated_at) }}</td>
+        <td class="max-w-xs truncate py-1 pr-4"><a class="underline" href="/jobs/{{ job.id }}">{{ job.url }}</a></td>
+        <td class="py-1 text-xs text-rose-800">{{ job.error_message or '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p id="system-failed-empty" class="mt-3 text-sm text-slate-500">Nenhuma falha registrada.</p>
+  {% endif %}
+</section>
+
+<section class="mt-6 rounded-lg border border-slate-200 bg-white p-6">
+  <h2 class="text-lg font-semibold">Diagnóstico do ambiente</h2>
+  <p class="mt-1 text-xs text-slate-500">
+    Configuração efetiva deste processo. Chaves e senhas aparecem como <code>***</code>:
+    nenhum segredo é renderizado nesta página.
+  </p>
+  <dl id="system-env" class="mt-3 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+    <div class="flex justify-between gap-4 border-b border-slate-100 py-1">
+      <dt class="text-slate-500">GEO Analyzer</dt><dd><code>{{ report.app_version }}</code></dd>
+    </div>
+    <div class="flex justify-between gap-4 border-b border-slate-100 py-1">
+      <dt class="text-slate-500">Python</dt><dd><code>{{ report.python_version }}</code></dd>
+    </div>
+    <div class="flex justify-between gap-4 border-b border-slate-100 py-1">
+      <dt class="text-slate-500">PostgreSQL</dt><dd><code>{{ report.postgres_version }}</code></dd>
+    </div>
+    <div class="flex justify-between gap-4 border-b border-slate-100 py-1">
+      <dt class="text-slate-500">Modelo de LLM</dt><dd><code>{{ report.llm.model }}</code></dd>
+    </div>
+  </dl>
+
+  <table class="mt-4 w-full text-sm">
+    <tbody id="system-config-rows" class="divide-y divide-slate-100">
+      {% for name, value in report.config.items() %}
+      <tr data-var="{{ name }}">
+        <td class="py-1 pr-4 font-mono text-xs text-slate-600">{{ name }}</td>
+        <td class="max-w-md truncate py-1 font-mono text-xs">{{ value if value else '(vazio)' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

@@ -26,6 +26,9 @@ from geo_analyzer.domain.criteria.score import GeoScore, calculate_geo_score
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 from geo_analyzer.domain.entities.page import PageContent
 from geo_analyzer.domain.ports.llm import LlmEvaluation, LlmGateway, LlmUnavailable
+from geo_analyzer.domain.ports.metrics import MetricsSink, NullMetrics
+from geo_analyzer.observability import tracing
+from geo_analyzer.observability.logging_setup import log_context
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +80,13 @@ class EvaluatePageUseCase:
         profile: str = DEFAULT_PROFILE,
         llm_criteria: Sequence[CriterionName] = SUBJECTIVE_CRITERIA,
         disabled_warning: str = AI_DISABLED_WARNING,
+        metrics: MetricsSink | None = None,
     ) -> None:
         self._llm = llm
         self._profile = profile
         self._llm_criteria = tuple(llm_criteria)
+        self._metrics = metrics or NullMetrics()
+        """Para onde vai o `fallback` da CA-018.2. Default: ninguem mede."""
         self._disabled_warning = disabled_warning
         """Motivo exibido quando nao ha IA. Chave ausente e o caso default
         (CA-002.2); modelo indisponivel traz o detalhe da verificacao de subida
@@ -141,22 +147,35 @@ class EvaluatePageUseCase:
     async def _evaluate_one(
         self, content: PageContent, criterion: CriterionName
     ) -> LlmEvaluation | str:
-        """`LlmEvaluation` no sucesso; o motivo da falha, como texto, no erro."""
+        """`LlmEvaluation` no sucesso; o motivo da falha, como texto, no erro.
+
+        O span `llm_evaluate` (CA-019.1) e o contexto de log com `criterion`
+        (CA-017.2) abrem aqui, e nao no gateway: e aqui que se sabe *de qual
+        criterio* e a inferencia, que e o atributo que torna o trace legivel.
+        """
         assert self._llm is not None  # noqa: S101 - garantido por execute()
-        try:
-            return await self._llm.evaluate_criterion(
-                criterion=criterion,
-                page_url=content.url,
-                content_excerpt=content.text,
-            )
-        except LlmUnavailable as exc:
-            logger.warning(
-                "LLM indisponivel para %s em %s (%s): usando a heuristica",
-                criterion.value,
-                content.url,
-                exc,
-            )
-            return str(exc)
+        with (
+            log_context(criterion=criterion.value, page_url=content.url),
+            tracing.span("llm_evaluate", criterion=criterion.value, url=content.url),
+        ):
+            try:
+                return await self._llm.evaluate_criterion(
+                    criterion=criterion,
+                    page_url=content.url,
+                    content_excerpt=content.text,
+                )
+            except LlmUnavailable as exc:
+                # CA-018.2: o `fallback` e contado aqui porque so aqui ele
+                # existe — de fora, uma heuristica que substituiu o LLM e uma
+                # heuristica qualquer.
+                self._metrics.llm_fallback(criterion=criterion.value)
+                logger.warning(
+                    "LLM indisponivel para %s em %s (%s): usando a heuristica",
+                    criterion.value,
+                    content.url,
+                    exc,
+                )
+                return str(exc)
 
     def _finish(
         self,

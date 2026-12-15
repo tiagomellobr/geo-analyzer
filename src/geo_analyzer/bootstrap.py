@@ -31,6 +31,7 @@ from geo_analyzer.infrastructure.db.repositories import (
     SqlRecommendationStatusRepository,
     SqlRewriteSuggestionRepository,
     SqlScheduleRepository,
+    SqlSystemStats,
     SqlWebhookRepository,
     SqlWorkerHeartbeats,
 )
@@ -40,6 +41,8 @@ from geo_analyzer.infrastructure.llm.openrouter import OpenRouterGateway
 from geo_analyzer.infrastructure.webhooks.dispatcher import WebhookDispatcher
 from geo_analyzer.infrastructure.webhooks.poster import HttpxWebhookPoster
 from geo_analyzer.interface.runner import AnalysisRunner
+from geo_analyzer.observability import tracing
+from geo_analyzer.observability.logging_setup import configure_logging as _configure_logging
 from geo_analyzer.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -51,8 +54,6 @@ EXPOSED_WITHOUT_API_KEY_WARNING = (
     "proteja o acesso por reverse proxy ou firewall"
 )
 """Texto literal da CA-005.8."""
-
-LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 
 
 @dataclass(slots=True)
@@ -79,6 +80,8 @@ class Runtime:
     """Endpoints de notificacao e historico de entregas (SPEC-016)."""
     dispatcher: WebhookDispatcher
     """Quem enfileira e entrega os eventos dos webhooks (CA-016.2)."""
+    stats: SqlSystemStats
+    """Leituras agregadas para as metricas e o painel de saude (SPEC-018, SPEC-020)."""
     llm_gateway: LlmGateway
     model_check: ModelCheck
     runner: AnalysisRunner
@@ -124,11 +127,15 @@ async def open_runtime(settings: Settings) -> AsyncIterator[Runtime]:
             idempotency=SqlIdempotencyKeys(session_factory),
             webhooks=webhooks,
             dispatcher=dispatcher,
+            stats=SqlSystemStats(session_factory),
             llm_gateway=llm_gateway,
             model_check=model_check,
             runner=runner,
         )
     finally:
+        # O exportador de spans tem fila propria: sem o shutdown, os ultimos
+        # spans do processo morrem com ele (CA-019.2).
+        tracing.shutdown()
         await http_gateway.aclose()
         await poster.aclose()
         await engine.dispose()
@@ -156,12 +163,13 @@ async def check_model_on_boot(http_gateway: OpenRouterGateway) -> ModelCheck:
 
 
 def configure_logging(settings: Settings) -> None:
-    """Log em texto no stderr, no nivel de `LOG_LEVEL`.
+    """Instala os logs estruturados do processo (SPEC-017).
 
-    So configura se ninguem configurou antes (uvicorn com `--log-config`,
-    pytest): `basicConfig` nao mexe em logger raiz que ja tem handler.
+    Continua morando aqui, como ponto unico de subida de web, worker e
+    `make cleanup`; a implementacao esta em `observability.logging_setup`, que
+    e quem conhece formatters, contexto e mascaramento.
     """
-    logging.basicConfig(level=settings.LOG_LEVEL.upper(), format=LOG_FORMAT)
+    _configure_logging(settings)
 
 
 def log_config(settings: Settings, *, process: str) -> None:

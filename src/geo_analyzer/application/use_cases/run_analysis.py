@@ -53,6 +53,8 @@ from geo_analyzer.domain.entities.regression import RegressionNote
 from geo_analyzer.domain.entities.skipped_url import SkippedUrl, SkipReason
 from geo_analyzer.domain.ports.fetcher import FetchedPage, HtmlFetcher
 from geo_analyzer.domain.ports.repositories import JobRepository, PageRepository
+from geo_analyzer.observability import tracing
+from geo_analyzer.observability.logging_setup import log_context
 from geo_analyzer.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -183,7 +185,8 @@ class RunAnalysisUseCase:
         job = await self._to_discovering(job)
         if self._discover is None:
             raise RuntimeError("nenhuma URL informada e nenhuma descoberta configurada")
-        found = await self._discover.execute(job.url)
+        with tracing.span("discover_urls", url=job.url):
+            found = await self._discover.execute(job.url)
         await self._jobs.add_skipped(
             job.id,
             [SkippedUrl(url=url, reason=SkipReason(reason)) for url, reason in found.skipped],
@@ -324,35 +327,52 @@ class RunAnalysisUseCase:
                 await self._jobs.save(_with_progress(current, processed=analyzed + failed))
                 continue
 
-            fetched = await self._fetcher.fetch(url)
-            if not fetched.ok or fetched.content is None:
-                failed += 1
-                await self._pages.add(_failed_page(job.id, fetched), [])
-            else:
-                evaluation = await self._evaluate.execute(
-                    fetched.content, profile=job.weight_profile
+            with log_context(page_url=url):
+                analyzed, failed = await self._process_one(
+                    job, url, analyzed=analyzed, failed=failed, tally=tally
                 )
-                tally.observe(evaluation)
-                summary = await self._summary_for(url, fetched.content.title, evaluation, tally)
-                await self._pages.add(
-                    Page(
-                        id=str(uuid.uuid4()),
-                        job_id=job.id,
-                        url=url,
-                        title=fetched.content.title,
-                        word_count=fetched.content.word_count,
-                        geo_score=evaluation.score.value,
-                        badge=Badge.from_score(evaluation.score.value),
-                        llm_summary=summary,
-                    ),
-                    list(evaluation.results.values()),
-                )
-                analyzed += 1
 
             current = await self._jobs.get(job.id) or job
             await self._jobs.save(_with_progress(current, processed=analyzed + failed))
 
         return analyzed, failed, tally
+
+    async def _process_one(
+        self, job: Job, url: str, *, analyzed: int, failed: int, tally: _LlmTally
+    ) -> tuple[int, int]:
+        """Baixa, avalia e grava uma pagina. Devolve os contadores atualizados.
+
+        Os tres spans da CA-019.1 — `crawl_page`, `analyze_page` e
+        `save_results` — sao irmaos e nao aninhados: o que o trace precisa
+        responder e "onde foi o tempo desta pagina", e aninhar a gravacao
+        dentro da avaliacao embutiria um numero no outro.
+        """
+        with tracing.span("crawl_page", url=url):
+            fetched = await self._fetcher.fetch(url)
+        if not fetched.ok or fetched.content is None:
+            with tracing.span("save_results", url=url, ok=False):
+                await self._pages.add(_failed_page(job.id, fetched), [])
+            return analyzed, failed + 1
+
+        with tracing.span("analyze_page", url=url):
+            evaluation = await self._evaluate.execute(fetched.content, profile=job.weight_profile)
+            tally.observe(evaluation)
+            summary = await self._summary_for(url, fetched.content.title, evaluation, tally)
+        with tracing.span("save_results", url=url, ok=True):
+            await self._pages.add(
+                Page(
+                    id=str(uuid.uuid4()),
+                    job_id=job.id,
+                    url=url,
+                    title=fetched.content.title,
+                    word_count=fetched.content.word_count,
+                    geo_score=evaluation.score.value,
+                    badge=Badge.from_score(evaluation.score.value),
+                    llm_summary=summary,
+                ),
+                list(evaluation.results.values()),
+            )
+        return analyzed + 1, failed
 
     async def _summary_for(
         self,

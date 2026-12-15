@@ -31,9 +31,9 @@
 | Fase 11 | Fila de Jobs e Workers | **7/7** | `concluída` ✔ (T-011.2, T-011.4 e T-011.7 saíram adiantadas na Fase 5; a fila ganhou o segundo estado pronto na Fase 6) |
 | Fase 12 | Controle de Crawling e Cancelamento | **11/11** | `concluída` ✔ (T-013.1 sem migração: `jobs.cancelled_at` existe desde a `0001_initial`; CA-014.2 fechada na Fase 13 pela T-015.3) |
 | Fase 13 | API Local e Webhooks | **13/13** | `concluída` ✔ (fecha a CA-014.2 com o par `202`/`200` do `POST /api/v1/jobs`; T-016.5 ganhou a rota de reativação) |
-| Fase 14 | Observabilidade e Manutenção | 2/21 | `em andamento` (T-021.1 adiantada na Fase 5; T-021.4 na Fase 6, com a tabela dela; T-021.6 acrescentada na Fase 12, com `domain_locks`; a poda de `webhook_deliveries` tem a tabela desde a Fase 13) |
+| Fase 14 | Observabilidade e Manutenção | **21/21** | `concluída` ✔ (T-021.1 saiu adiantada na Fase 5 e T-021.4 na Fase 6, com as tabelas delas; T-021.6 foi acrescentada pela Fase 12, junto com `domain_locks`) |
 | Fase 15 | Simulação de Visibilidade (métrica do paper) | 0/9 | `não iniciada` |
-| **Total** | — | **119/147** | — |
+| **Total** | — | **138/147** | — |
 
 Status possíveis: `não iniciada` · `em andamento` · `concluída`.
 Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete os `[x]` da seção.
@@ -1304,69 +1304,91 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 
 ### SPEC-017 — Logs Estruturados
 
-- [ ] **T-017.1** Criar `logging_setup.py` com formatters `pretty` e `json`
-  - Seleção por `LOG_FORMAT`; nível por `LOG_LEVEL`; reconfigura loggers do Uvicorn e do SQLAlchemy
-  - _Critério:_ CA-017.1 — `LOG_FORMAT=json` emite uma linha JSON válida por evento
+- [x] **T-017.1** Criar `logging_setup.py` com formatters `pretty` e `json`
+  - `observability/logging_setup.py`: `JsonFormatter` e `PrettyFormatter`, escolhidos por `LOG_FORMAT`; nível por `LOG_LEVEL`; `bootstrap.configure_logging` passou a delegar para ele, de modo que web, worker e `make cleanup` continuam subindo pelo mesmo ponto
+  - Handler **único** por processo, idempotente: web e worker embutido sobem no mesmo processo e chamam `configure_logging` os dois; um segundo handler duplicaria cada linha. Os handlers alheios da raiz ficam — tirá-los quebraria a captura de quem embarca o app (o `caplog` do pytest, por exemplo)
+  - Uvicorn e SQLAlchemy perdem os próprios handlers e voltam a propagar, senão `LOG_FORMAT=json` deixaria de fora justamente o log de acesso HTTP. Com `LOG_LEVEL=debug`, `sqlalchemy.engine` fica em `WARNING`: em `DEBUG` ele emite cada SQL e afoga o log que o `debug` foi ligado para ler
+  - A exceção vira **string** dentro do JSON: um traceback multilinha solto quebraria a promessa de um evento por linha, que é o que torna o arquivo processável por `jq`
+  - _Critério:_ CA-017.1 — `LOG_FORMAT=json` emite uma linha JSON válida por evento (`test_json_emite_uma_linha_json_valida_por_evento`, `test_excecao_cabe_em_uma_linha_no_json`), `pretty` é o default e não é JSON (`test_pretty_e_o_default_e_nao_e_json`), terceiros adotam o formatter (`test_uvicorn_perde_os_proprios_handlers_e_propaga`) e configurar duas vezes não duplica (`test_configurar_duas_vezes_nao_duplica_a_linha`, `test_handler_de_terceiros_na_raiz_e_preservado`)
 
-- [ ] **T-017.2** Implementar contexto com `contextvars`
-  - `job_id`, `page_url`, `criterion` injetados automaticamente nos registros emitidos dentro do contexto
-  - _Critério:_ CA-017.2 — log dentro da análise contém `job_id` sem passá-lo explicitamente
+- [x] **T-017.2** Implementar contexto com `contextvars`
+  - `log_context(job_id=..., page_url=..., criterion=...)` abre um escopo; um `ContextFilter` no handler injeta os campos em todo registro emitido dentro dele. O `AnalysisRunner` abre `job_id`, o `RunAnalysisUseCase` abre `page_url` por página e o `EvaluatePageUseCase` abre `criterion` por inferência
+  - `contextvars` e não atributo de objeto: `WORKER_CONCURRENCY=2` processa dois jobs em tasks asyncio paralelas, e cada task precisa do próprio `job_id`. A restauração é por token, então o escopo aninhado soma campos e os desfaz na saída
+  - Campo `None` é ignorado, para que quem não tem `page_url` não precise de um `if` antes de abrir o contexto
+  - _Critério:_ CA-017.2 — log dentro da análise contém `job_id` sem passá-lo explicitamente (`test_log_dentro_do_contexto_carrega_job_id_sem_passa_lo`), contexto aninhado soma e é desfeito (`test_contexto_aninhado_soma_campos_e_e_desfeito_na_saida`), `None` não entra (`test_campo_none_nao_entra_no_contexto`) e o `pretty` mostra o sufixo só quando há contexto (`test_pretty_mostra_o_contexto_em_sufixo`, `test_sem_contexto_o_pretty_nao_ganha_colchetes_vazios`)
 
-- [ ] **T-017.3** Implementar mascaramento de segredos
-  - Filtro de logging que mascara `OPENROUTER_API_KEY`, `API_KEY`, senha da `DATABASE_URL` e `secret` de webhook
-  - _Critério:_ CA-017.4 — `grep` nos logs de teste não encontra nenhum segredo em claro
+- [x] **T-017.3** Implementar mascaramento de segredos
+  - Duas camadas, porque um segredo chega ao log de dois jeitos: **por valor** (`OPENROUTER_API_KEY`, `API_KEY` e a senha da `DATABASE_URL`, registrados na subida) e **por forma** (`secret=…`, `"token": "…"`, `Authorization: Bearer …`, `usuario:senha@host`). A segunda é o que cobre o `secret` de um webhook, que nasce em tempo de execução e nunca passou pela configuração
+  - O filtro age sobre `record.getMessage()`, isto é, **depois** da interpolação: um segredo passado como argumento some igual a um embutido no texto. O traceback não passa por filtro nenhum — só vira texto dentro do formatter —, então os dois formatters mascaram a própria saída final; uma `OperationalError` do asyncpg costuma trazer a URL inteira do banco
+  - `scrub_secrets()` é público porque o log não é a única saída com risco: a mensagem de erro do banco exibida em `/system` (CA-020.5) usa a mesma função, em vez de uma segunda regra que divergiria na primeira correção
+  - Valor com menos de 4 caracteres não é registrado: mascarar `abc` em todo log tornaria o log ilegível sem proteger nada que se pareça com chave
+  - _Critério:_ CA-017.4 — `grep` nos logs de teste não encontra nenhum segredo em claro (`test_grep_nos_logs_nao_encontra_nenhum_segredo`, nos quatro níveis), o segredo de webhook sai pela forma (`test_segredo_de_webhook_sai_pela_forma_mesmo_sem_ser_conhecido`), o traceback também (`test_traceback_com_a_url_do_banco_tambem_e_mascarado`) e a URL analisada continua visível (`test_url_analisada_e_logada_normalmente`)
 
 ### SPEC-018 — Métricas de Uso e Infraestrutura
 
-- [ ] **T-018.1** Adicionar `prometheus-client` e registry próprio
-  - _Critério:_ `make install` sem erro
+- [x] **T-018.1** Adicionar `prometheus-client` e registry próprio
+  - Dependência padrão (não extra): `/metrics` é funcionalidade do produto, e só a rota é condicionada. `infrastructure/metrics.py` cria um `CollectorRegistry` próprio — o registry default traria as métricas de processo da biblioteca e impediria dois apps na mesma execução de teste
+  - _Critério:_ `make install` sem erro; `test_prometheus_client_e_dependencia_padrao` confere que ela está em `[project.dependencies]`
 
-- [ ] **T-018.2** Implementar `GET /metrics` condicionado a `METRICS_ENABLED`
-  - Desabilitado → `404`
-  - _Critério:_ CA-018.1 verificado nos dois estados
+- [x] **T-018.2** Implementar `GET /metrics` condicionado a `METRICS_ENABLED`
+  - A rota é registrada **sempre** e só responde com a variável ligada: registrá-la condicionalmente daria o mesmo `404` ao cliente, mas tiraria a rota do app montado em teste e faria o estado desligado deixar de ser testável
+  - _Critério:_ CA-018.1 verificado nos dois estados — `test_desabilitado_responde_404`, `test_habilitado_responde_no_formato_texto_do_prometheus`, `test_o_default_e_desabilitado`
 
-- [ ] **T-018.3** Instrumentar jobs, páginas e LLM
-  - `geo_jobs_total`, `geo_job_duration_seconds`, `geo_pages_analyzed_total`, `geo_llm_requests_total{outcome}`, `geo_llm_tokens_total{direction}`
-  - _Critério:_ CA-018.2 — todas as séries aparecem após um job completo
+- [x] **T-018.3** Instrumentar jobs, páginas e LLM
+  - `geo_llm_requests_total{outcome}` é contado por **inferência**, não por tentativa HTTP: as retentativas da CA-002.6 são a mesma inferência, e contá-las separadamente faria o total não bater com o número de critérios avaliados. `success` e `error` saem do `OpenRouterGateway`, `cache_hit` do `CachedLlmGateway` e `fallback` do `EvaluatePageUseCase`
+  - O `fallback` entra por uma porta (`domain/ports/metrics.MetricsSink`, com `NullMetrics` por default) porque é o único dos quatro que só existe dentro do núcleo: de fora, uma heurística que substituiu o LLM é uma heurística qualquer. As outras três moram na infraestrutura e não precisam de injeção
+  - `geo_llm_tokens_total` lê o bloco `usage` da resposta; resposta sem ele vale zero — o provedor não é obrigado a mandar contagem, e um `KeyError` aí derrubaria uma inferência que já tinha dado certo. `geo_job_duration_seconds` é observado pelo `AnalysisRunner` e só para job **terminado**: a passada que para em `selecting` mediria o tempo de leitura do usuário
+  - As séries de `outcome` e `direction` nascem em zero, senão `{outcome="error"}` só apareceria depois do primeiro erro e um alerta sobre ela ficaria sem dado justamente enquanto tudo vai bem
+  - _Critério:_ CA-018.2 — todas as séries aparecem após um job completo (`test_todas_as_series_aparecem`, que roda o fluxo inteiro pelo worker), mais `test_inferencia_boa_conta_success_e_os_tokens`, `test_inferencia_que_falha_conta_error_uma_vez_so`, `test_acerto_de_cache_nao_conta_como_success`, `test_criterio_que_cai_na_heuristica_conta_fallback` e `test_duracao_do_job_e_medida`
 
-- [ ] **T-018.4** Instrumentar infraestrutura
-  - Middleware ASGI para `geo_http_requests_total` e `geo_http_request_duration_seconds` (label = path de rota, não URL); gauges `geo_db_pool_in_use` e `geo_queue_pending_jobs` por query na coleta
-  - _Critério:_ CA-018.3 e CA-018.4 — contadores corretos após restart
+- [x] **T-018.4** Instrumentar infraestrutura
+  - Middleware ASGI mede toda requisição, inclusive as da UI — `geo_http_*` é métrica de infraestrutura, e limitá-la a `/api/v1` esconderia as telas pesadas. O label `path` é o **padrão da rota** lido do `scope` depois do roteamento (`/jobs/{job_id}`), e requisição que não casou com rota nenhuma vira `<desconhecido>`: essa substituição é a própria proteção de cardinalidade, já que um varredor de URLs criaria uma série por caminho inventado
+  - A medição fica em `finally` com status inicial `500`, para que uma exceção não tratada entre na contagem em vez de sumir dela — taxa de erro só serve se o erro aparecer
+  - `geo_jobs_total`, `geo_pages_analyzed_total`, `geo_queue_pending_jobs` e `geo_db_pool_in_use` são **recalculados por consulta** a cada raspagem (`SqlSystemStats` + `DbSnapshot`), e não mantidos em memória: um contador em memória zeraria no restart e mentiria sobre o que o banco continua guardando. `count_ready()` reusa a mesma condição do `claim_next_ready` (`_ready_conditions()`), para que o painel não mostre uma fila que o worker não enxerga
+  - Falha na leitura do banco **omite** as séries em vez de publicar zeros: um gráfico em zero parece um sistema parado, e não um sistema sem leitura
+  - _Critério:_ CA-018.3 e CA-018.4 — contadores corretos após restart (`test_valores_acompanham_o_banco_sem_passar_por_contador_em_memoria`, que zera o processo entre duas coletas), `test_cada_coleta_consulta_de_novo`, `test_banco_fora_omite_as_series_em_vez_de_publicar_zeros`, `test_requisicao_http_e_contada_com_o_padrao_da_rota`, `test_url_com_id_nao_vira_serie_propria`, `test_fila_e_pool_vem_da_consulta` e, contra o PostgreSQL, `test_fila_usa_a_mesma_condicao_do_claim`
 
 ### SPEC-019 — Tracing Distribuído (opcional)
 
-- [ ] **T-019.1** Adicionar extra `[tracing]` ao `pyproject.toml`
-  - `opentelemetry-sdk`, `opentelemetry-exporter-otlp`, instrumentações de FastAPI/httpx/SQLAlchemy
-  - _Critério:_ instalação padrão não baixa esses pacotes
+- [x] **T-019.1** Adicionar extra `[tracing]` ao `pyproject.toml`
+  - `opentelemetry-sdk`, `opentelemetry-exporter-otlp` e as instrumentações de FastAPI/httpx/SQLAlchemy, fora das dependências padrão e fora do extra `dev`
+  - _Critério:_ instalação padrão não baixa esses pacotes — `test_tracing_e_um_extra_e_nao_entra_na_instalacao_padrao`; os testes de span usam `importorskip` e são pulados sem o extra, que é a prova viva de que o resto da suíte roda sem ele
 
-- [ ] **T-019.2** Configurar pipeline OTLP condicional
-  - `OTLP_ENDPOINT` ausente → nenhum exportador; presente → `service.name = "geo-analyzer"`
-  - _Critério:_ CA-019.2 — com Jaeger local, traces aparecem na UI
+- [x] **T-019.2** Configurar pipeline OTLP condicional
+  - `observability/tracing.py`: sem `OTLP_ENDPOINT` **nada** do OpenTelemetry é importado (os imports são lazy, dentro das funções), nenhum provider é montado e `span()` devolve um contexto vazio — o overhead é nulo de verdade, não "pequeno"
+  - Com endpoint: `TracerProvider` com `service.name = "geo-analyzer"`, exportador OTLP e as instrumentações de FastAPI (no app), httpx e SQLAlchemy (no `sync_engine`). Falha de montagem vira aviso e o app segue sem tracing: um coletor fora do ar não pode impedir o app de analisar páginas. O `shutdown` do provider entra no fim do `open_runtime`, senão os últimos spans morrem na fila com o processo
+  - _Critério:_ CA-019.2 — com Jaeger local, traces aparecem na UI; em teste, `test_sem_endpoint_nao_monta_nada`, `test_span_desligado_e_um_contexto_vazio`, `test_pacote_ausente_vira_aviso_e_segue_sem_tracing` e `test_falha_de_montagem_nao_derruba_o_processo`
 
-- [ ] **T-019.3** Criar spans do fluxo de análise
-  - `analyze_job` raiz; sub-spans `discover_urls`, `crawl_page`, `analyze_page`, `llm_evaluate`, `save_results`
-  - _Critério:_ CA-019.1 — trace mostra o breakdown de tempo por subsistema
+- [x] **T-019.3** Criar spans do fluxo de análise
+  - `analyze_job{job_id}` como raiz no `AnalysisRunner`; `discover_urls`, `crawl_page{url}`, `analyze_page{url}`, `llm_evaluate{criterion}` e `save_results` nos casos de uso. Exceção marca o span como erro e volta a subir — o span nunca engole nada
+  - `crawl_page`, `analyze_page` e `save_results` são **irmãos**, não aninhados: a pergunta que o trace responde é "onde foi o tempo desta página", e aninhar a gravação dentro da avaliação embutiria um número no outro
+  - _Critério:_ CA-019.1 — o trace mostra o breakdown por subsistema (`test_um_job_produz_os_spans_da_ca_019_1` roda o job real e confere os cinco nomes; `test_o_span_raiz_leva_o_job_id`, `test_sub_spans_ficam_sob_o_span_raiz`, `test_excecao_marca_o_span_como_erro_e_continua_subindo`)
 
-- [ ] **T-019.4** Correlacionar `trace_id`/`span_id` nos logs JSON
-  - _Critério:_ CA-019.3 verificado
+- [x] **T-019.4** Correlacionar `trace_id`/`span_id` nos logs JSON
+  - O mesmo `ContextFilter` que injeta o contexto pergunta a `tracing.current_ids()`; sem tracing ativo ou fora de span a função devolve `None` e os campos simplesmente não saem — zeros no lugar de ids reais poluiriam a busca por trace
+  - _Critério:_ CA-019.3 verificado — `test_log_dentro_de_um_span_carrega_os_ids` (32 e 16 hexadecimais) e `test_fora_de_span_os_campos_nao_aparecem`
 
 ### SPEC-020 — Painel de Saúde Local
 
-- [ ] **T-020.1** Implementar `GET /system` + template
-  - Latência do banco, estado do LLM, workers com heartbeat, jobs 24h, taxa de erro, tamanho da fila, jobs presos
-  - _Critério:_ CA-020.1 — todos os blocos renderizados a partir de queries ao banco
+- [x] **T-020.1** Implementar `GET /system` + template
+  - `application/queries/system_health.py` (consulta pura) + rota fina + `templates/system.html`. Os dados vêm **só** de consultas ao banco: nenhuma chamada de rede, porque a página precisa abrir justamente quando a rede está ruim — um `GET /models` do OpenRouter aqui faria a tela de diagnóstico demorar 30 s quando o problema fosse o OpenRouter. O estado da IA vem da verificação de subida (CA-002.3), que já respondeu a essa pergunta no momento certo
+  - A taxa de erro é sobre o que **terminou**, não sobre o total: contar os jobs em andamento no denominador faria a taxa cair sozinha enquanto a fila cresce, que é o oposto do que um painel de saúde deve mostrar. A saúde dos workers é a do sinal **mais recente** (a mesma regra do `/healthz`): um registro velho ao lado de um vivo não torna o sistema doente
+  - Banco inacessível vira diagnóstico na própria página, nunca `500`: se ela deixasse de carregar com o banco fora, seria inútil no único momento em que importa
+  - _Critério:_ CA-020.1 — todos os blocos renderizados a partir de queries ao banco (`test_mostra_os_blocos_do_painel`, `test_banco_fora_nao_derruba_a_pagina`), com a janela de 24 h, a taxa de erro e os workers verificados em `test_system_health.py` e as consultas em si contra o PostgreSQL em `test_system_stats_sql.py`
 
-- [ ] **T-020.2** Implementar detecção de jobs presos e ação de cancelamento
-  - `status IN ('crawling','analyzing')` com `updated_at` acima de 1h; botão chama `POST /jobs/{id}/cancel`
-  - _Critério:_ CA-020.3 verificado
+- [x] **T-020.2** Implementar detecção de jobs presos e ação de cancelamento
+  - `status IN ('crawling','analyzing')` com `updated_at` acima de 1 h; o botão posta em `POST /jobs/{id}/cancel`, a mesma rota da tela de progresso
+  - `updated_at` e não `locked_until`: o job preso costuma ser justamente aquele cujo lease **continua** sendo renovado por um worker que não sai de uma página. O de lease vencido já tem dono — é o `requeue_expired` (CA-011.3)
+  - _Critério:_ CA-020.3 verificado — `test_job_preso_aparece_com_botao_de_cancelamento`, `test_sem_job_preso_a_secao_diz_que_esta_tudo_bem` e, no banco, `test_job_preso_e_o_que_nao_muda_ha_mais_de_uma_hora` e `test_job_terminado_nunca_e_preso`
 
-- [ ] **T-020.3** Listar os últimos 10 jobs `failed`
-  - Timestamp, URL e mensagem de erro
-  - _Critério:_ CA-020.4 verificado
+- [x] **T-020.3** Listar os últimos 10 jobs `failed`
+  - Timestamp, URL (linkada para o dashboard do job) e mensagem de erro
+  - _Critério:_ CA-020.4 verificado — `test_ultimas_falhas_trazem_url_e_erro`, `test_ultimas_falhas_vem_com_a_mensagem_e_em_ordem` (mais recente primeiro) e `test_limite_de_falhas_e_respeitado`
 
-- [ ] **T-020.4** Exibir diagnóstico do ambiente com segredos mascarados
-  - Versão do app, Python, PostgreSQL, modelo de LLM e configuração efetiva
-  - _Critério:_ CA-020.5 — nenhum segredo em claro no HTML
+- [x] **T-020.4** Exibir diagnóstico do ambiente com segredos mascarados
+  - Versão do app (extraída para `version.py`, porque a rota não pode importar `main`, que monta as rotas), versão do Python, versão do PostgreSQL (só o número, não a string inteira do `version()`), modelo de IA e a configuração efetiva
+  - A configuração exibida é `settings.masked()` — **a mesma** função do log de subida: a tela não tem uma segunda lista de "o que é segredo", que no primeiro campo novo divergiria da primeira
+  - _Critério:_ CA-020.5 — nenhum segredo em claro no HTML (`test_diagnostico_nao_mostra_nenhum_segredo` procura a chave do OpenRouter, a `API_KEY` e a senha do banco no corpo inteiro da página e confere que os **nomes** das variáveis continuam aparecendo; `test_mensagem_de_erro_nao_vaza_a_senha_do_banco` cobre o texto da exceção)
 
 ### SPEC-021 — Rotinas de Limpeza Automática
 
@@ -1374,27 +1396,29 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - `DELETE FROM llm_cache WHERE created_at < now() - interval ':days days'` com `LLM_CACHE_TTL_DAYS`
   - _Critério:_ CA-021.1 — entradas antigas removidas, recentes intactas (`test_cleanup_llm_cache_remove_so_o_vencido`); `ttl_days <= 0` não apaga nada
 
-- [ ] **T-021.2** Implementar `cleanup_webhook_deliveries()` (30 dias)
-  - _Critério:_ CA-021.2 verificado
+- [x] **T-021.2** Implementar `cleanup_webhook_deliveries()` (30 dias)
+  - Apaga a **entrega**, nunca o webhook: o endpoint cadastrado é configuração do usuário (CA-021.6) e não expira. Entrega com reenvio marcado também sai se for velha o bastante — uma tentativa agendada há mais de 30 dias já não vai acontecer
+  - _Critério:_ CA-021.2 verificado — `test_cleanup_entregas_de_webhook_remove_so_as_de_mais_de_30_dias`, `test_cleanup_entregas_nao_apaga_o_webhook_cadastrado`, `test_cleanup_entregas_leva_tambem_a_que_tinha_reenvio_marcado`
 
-- [ ] **T-021.3** Implementar `cleanup_idempotency_keys()` (24h)
-  - _Critério:_ CA-021.3 verificado
+- [x] **T-021.3** Implementar `cleanup_idempotency_keys()` (24h)
+  - O mesmo prazo que a CA-014.2 usa para considerar uma chave repetida: apagar antes faria uma repetição dentro da janela criar um job novo. Apagar a chave não apaga o job que ela criou — a tabela não tem FK para `jobs` justamente por isso
+  - _Critério:_ CA-021.3 verificado — `test_cleanup_chaves_de_idempotencia_remove_as_de_mais_de_24h`
 
 - [x] **T-021.4** Implementar `cleanup_discovered_urls()` _(Fase 6: a tabela nasceu lá)_
   - Remove `job_discovered_urls` de jobs **terminais** há mais de `DISCOVERED_URLS_TTL_DAYS` (por `finished_at`); `jobs.pages_list` preservado. Job que ainda espera seleção nunca entra: a lista descoberta dele **é** a tela de seleção
-  - Entra em `run_cleanup` (`make cleanup`) e na linha de resumo; o agendamento diário é a T-021.5
   - _Critério:_ CA-021.4 verificado contra o PostgreSQL — job terminado há 31 dias perde as URLs, o de 29 dias e o em `selecting` mantêm, e `pages_list` sobrevive
 
-- [ ] **T-021.6** Implementar `cleanup_domain_locks()` (vencidos) _(acrescentada pela Fase 12, com a tabela)_
-  - `DELETE FROM domain_locks WHERE expires_at < now()`, pelo índice `ix_domain_locks_expires_at`
-  - Não corrige bug nenhum: o lock vencido já é **tomado** pelo próximo job do mesmo domínio (CA-012.3) e nunca bloqueia nada. A linha só sobra para um domínio que não for crawleado de novo
-  - _Critério:_ CA-021.8 verificado
+- [x] **T-021.6** Implementar `cleanup_domain_locks()` (vencidos) _(acrescentada pela Fase 12, com a tabela)_
+  - `DELETE FROM domain_locks WHERE expires_at < now()`, pelo índice `ix_domain_locks_expires_at`. O corte usa a hora **do banco**, a mesma fonte que gravou `expires_at`: só assim "vencido" significa a mesma coisa para o worker e para a limpeza
+  - Não corrige bug nenhum: o lock vencido já é **tomado** pelo próximo job do mesmo domínio (CA-012.3) e nunca bloqueia nada. A linha só sobra para um domínio que não for crawleado de novo — e por isso a rotina pode rodar com jobs em andamento, já que não tira slot de ninguém
+  - _Critério:_ CA-021.8 verificado — `test_cleanup_locks_de_dominio_remove_so_os_vencidos` (o lock vivo fica)
 
-- [ ] **T-021.5** Agendar as rotinas no loop do worker e expor `make cleanup`
-  - `make cleanup` já existe desde a Fase 5 (llm_cache + PDFs expirados, linha de log da CA-021.5); falta o agendamento no worker e as rotinas novas
-  - Intervalos: `llm_cache` semanal, `webhook_deliveries` diário, `idempotency_keys` a cada hora, `discovered_urls` diário, `domain_locks` diário
-  - Cada rotina loga a contagem removida
-  - _Critério:_ CA-021.5 e CA-021.7 verificados; CA-021.6 verificado por inspeção — jobs, páginas, critérios, notas, agendamentos e benchmarks intactos
+- [x] **T-021.5** Agendar as rotinas no loop do worker e expor `make cleanup`
+  - `MaintenanceScheduler` no laço do worker, sem cron externo: intervalos de `llm_cache` semanal, `webhook_deliveries` diário, `idempotency_keys` horário, `discovered_urls` diário e `domain_locks` diário, verificados a cada 5 minutos. `make cleanup` roda **todas** agora, para quem liga o app de forma intermitente
+  - O relógio é do processo, sem tabela de "última limpeza": a consequência é que um app reiniciado toda hora roda as rotinas diárias em toda subida — cinco `DELETE` indexados que não encontram nada, barato demais para justificar estado persistido. E a passada na subida é o que recupera o app que ficou dias desligado
+  - Falha de uma rotina não derruba o tique nem a marca como feita: ela continua vencida e é tentada de novo. Limpeza é manutenção e não pode derrubar o worker que processa a fila
+  - Cada rotina loga a própria contagem (`cleanup: removed N tabela`) e o `make cleanup` fecha com a linha resumo das seis
+  - _Critério:_ CA-021.5 e CA-021.7 verificados (`test_cada_rotina_loga_a_propria_contagem`, `test_make_cleanup_roda_as_cinco_rotinas`, `test_scheduler_roda_tudo_na_primeira_passada`, `test_scheduler_respeita_o_intervalo_de_cada_rotina`, `test_scheduler_so_executa_o_que_venceu`, `test_falha_de_uma_rotina_nao_derruba_o_tique_nem_marca_como_feita`); CA-021.6 verificado por teste e não por inspeção — `test_nenhuma_rotina_toca_dado_do_usuario` roda tudo contra um job de 400 dias e confirma que ele e a seleção dele continuam lá
 
 ---
 
@@ -1488,7 +1512,7 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 6. **Fase 6** — seleção de páginas ✔
 7. **Fase 7** → **Fase 8** → **Fase 9** → **Fase 10** — histórico, plano de ação, benchmark, anotações
 8. **Fase 12** → **Fase 13** — controle de crawl/cancelamento, API e webhooks
-9. **Fase 14** — observabilidade e manutenção
+9. **Fase 14** — observabilidade e manutenção ✔
 10. **Fase 15** — simulação de visibilidade (PAWC / Subjective Impression)
 
 > As Fases 5 e 11 aparecem fora da ordem numérica de propósito: instalar/rodar cedo valida o modelo self-hosted, e a fila desacoplada evita retrabalho nas fases seguintes.

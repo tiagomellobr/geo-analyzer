@@ -1119,7 +1119,7 @@ Ferramentas externas (CI/CD, Slack via webhook de entrada, automações pessoais
 
 ### SPEC-017 — Logs Estruturados
 
-**Status:** ready
+**Status:** done
 **Fase:** 14 — Observabilidade e Manutenção
 
 #### Critérios de Aceitação
@@ -1140,6 +1140,10 @@ Ferramentas externas (CI/CD, Slack via webhook de entrada, automações pessoais
 - Ao logar configuração na subida, valores sensíveis são mascarados (`sk-or-…1234`)
 - URLs analisadas são logadas normalmente (dado do próprio usuário)
 
+> **Implementado com máscara total (`***`), e não parcial.** O exemplo `sk-or-…1234` da CA ilustra "mascarado"; o app usa `***`, que é o que `Settings.masked()` já produzia desde a Fase 5 e é estritamente mais seguro — um sufixo revelado encurta uma busca por força bruta sem ajudar o diagnóstico, já que o que importa na subida é *se* a chave está definida.
+>
+> O mascaramento tem duas camadas: por **valor** (os segredos da configuração, registrados na subida) e por **forma** (`secret=…`, `"token": "…"`, `Bearer …`, `usuario:senha@host`). A segunda é a que cobre o `secret` de um webhook, que nasce em tempo de execução e nunca passou pela configuração — sem ela, a CA ficaria cumprida só para três dos quatro segredos que nomeia.
+
 #### Restrições Técnicas
 - `logging` da stdlib com formatter JSON próprio (ou `structlog`); configuração centralizada em `logging_setup.py`
 - Logs do Uvicorn e do SQLAlchemy reconfigurados para o mesmo formatter
@@ -1151,7 +1155,7 @@ Ferramentas externas (CI/CD, Slack via webhook de entrada, automações pessoais
 
 ### SPEC-018 — Métricas de Uso e Infraestrutura
 
-**Status:** ready
+**Status:** done
 **Fase:** 14 — Observabilidade e Manutenção
 
 #### Critérios de Aceitação
@@ -1180,6 +1184,10 @@ geo_http_request_duration_seconds{method,path}
 **CA-018.4 — Contadores consistentes após restart**
 - Contadores cujo valor existe no banco (`geo_jobs_total`, `geo_pages_analyzed_total`, `geo_queue_pending_jobs`) são recalculados por query na coleta, em vez de mantidos só em memória
 
+> **Leitura adotada dos quatro `outcome`:** `success` é a inferência que a rede entregou, `cache_hit` a que o cache serviu sem custo, `error` a que falhou depois das retentativas da CA-002.6 e `fallback` o critério que, por causa dela, foi avaliado por heurística. A contagem é por **inferência**, não por tentativa HTTP: as retentativas são a mesma inferência, e contá-las separadamente faria o total não bater com o número de critérios avaliados.
+>
+> Falha ao reler o banco na coleta **omite** as séries da CA-018.4 em vez de publicar zeros: zero é uma medida, e um gráfico em zero parece um sistema parado, não um sistema sem leitura.
+
 #### Restrições Técnicas
 - `prometheus-client` com registry próprio; middleware ASGI para as métricas HTTP
 - Nenhuma métrica contém URL completa como label (evita explosão de cardinalidade); apenas o path de rota
@@ -1191,7 +1199,7 @@ geo_http_request_duration_seconds{method,path}
 
 ### SPEC-019 — Tracing Distribuído (opcional)
 
-**Status:** ready
+**Status:** done
 **Fase:** 14 — Observabilidade e Manutenção
 
 #### Critérios de Aceitação
@@ -1219,7 +1227,7 @@ geo_http_request_duration_seconds{method,path}
 
 ### SPEC-020 — Painel de Saúde Local
 
-**Status:** ready
+**Status:** done
 **Fase:** 14 — Observabilidade e Manutenção
 
 #### Contexto
@@ -1251,7 +1259,7 @@ O usuário operador precisa ver o estado do sistema sem abrir o banco ou ler log
 
 ### SPEC-021 — Rotinas de Limpeza Automática
 
-**Status:** in-progress (CA-021.1 e o `make cleanup` manual entregues na Fase 5; CA-021.4 na Fase 6, com a tabela dela)
+**Status:** done (CA-021.1 e o `make cleanup` manual entregues na Fase 5; CA-021.4 na Fase 6, com a tabela dela)
 **Fase:** 14 — Observabilidade e Manutenção
 
 #### Contexto

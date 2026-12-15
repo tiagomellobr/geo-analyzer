@@ -25,6 +25,7 @@ dependencies = [
     "pydantic-settings>=2.6",
     "python-multipart>=0.0.12",
     "reportlab>=4.2",
+    "prometheus-client>=0.21",
 ]
 
 [project.optional-dependencies]
@@ -73,9 +74,18 @@ plugins = ["pydantic.mypy"]
 module = "geo_analyzer.infrastructure.*"
 disallow_any_explicit = false
 
+# O OpenTelemetry e um extra opcional: o modulo de tracing fala com ele por
+# `Any` justamente para continuar valido quando ele nao esta instalado.
+[[tool.mypy.overrides]]
+module = "geo_analyzer.observability.*"
+disallow_any_explicit = false
+# As instrumentacoes do OpenTelemetry nao sao tipadas e so existem com o extra
+# instalado; chama-las nao pode exigir stub que o projeto nao controla.
+disallow_untyped_calls = false
+
 # selectolax e lxml nao publicam stubs completos.
 [[tool.mypy.overrides]]
-module = ["selectolax.*", "lxml.*"]
+module = ["selectolax.*", "lxml.*", "opentelemetry.*"]
 ignore_missing_imports = true
 
 # ---------------------------------------------------------------- pytest

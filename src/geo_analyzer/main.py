@@ -10,7 +10,6 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -25,6 +24,7 @@ from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
 from geo_analyzer.bootstrap import configure_logging, log_config, open_runtime, warn_if_exposed
 from geo_analyzer.domain.ports.repositories import WorkerHeartbeats
 from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
+from geo_analyzer.infrastructure.maintenance.cleanup import MaintenanceScheduler
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.api import routes as api_routes
 from geo_analyzer.interface.api import v1 as api_v1
@@ -40,21 +40,18 @@ from geo_analyzer.interface.api.errors import (
 )
 from geo_analyzer.interface.api.ratelimit import SlidingWindowLimiter
 from geo_analyzer.interface.deadline import within
+from geo_analyzer.interface.observability import http_metrics_middleware
+from geo_analyzer.interface.observability import router as metrics_router
 from geo_analyzer.interface.secret_reveal import OneShotSecrets
 from geo_analyzer.interface.web import routes as web_routes
+from geo_analyzer.observability import tracing
 from geo_analyzer.settings import Settings, get_settings
+from geo_analyzer.version import app_version as _app_version
 from geo_analyzer.worker import Worker
 
 logger = logging.getLogger(__name__)
 
 DB_PING_TIMEOUT_SECS = 2.0
-
-
-def _app_version() -> str:
-    try:
-        return version("geo-analyzer")
-    except PackageNotFoundError:  # rodando do fonte, sem instalar
-        return "0.0.0-dev"
 
 
 @asynccontextmanager
@@ -66,6 +63,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     warn_if_exposed(settings)
 
     async with open_runtime(settings) as runtime:
+        # Depois do runtime: o tracing instrumenta o app e o engine, e os dois
+        # precisam existir. Sem `OTLP_ENDPOINT` a chamada nao faz nada (CA-019.2).
+        tracing.configure_tracing(settings, app=app, engine=runtime.engine)
         app.state.engine = runtime.engine
         app.state.session_factory = runtime.session_factory
         app.state.llm_gateway = runtime.llm_gateway
@@ -84,6 +84,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.webhook_repository = runtime.webhooks
         app.state.webhook_dispatcher = runtime.dispatcher
         app.state.analysis_runner = runtime.runner
+        app.state.system_stats = runtime.stats
         app.state.host_resolver = SystemHostResolver()
 
         worker_task: asyncio.Task[None] | None = None
@@ -103,6 +104,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     activity=runtime.activity,
                 ),
                 dispatcher=runtime.dispatcher,
+                maintenance=MaintenanceScheduler(runtime.session_factory, settings=settings),
             )
             app.state.worker = worker
             await worker.announce()
@@ -141,6 +143,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # diretorio, e assim as rotas de export funcionam tambem nos testes sem lifespan.
     app.state.pdf_cache = PdfCache.from_settings(settings)
     app.state.worker = None
+    app.state.engine = None
+    app.state.system_stats = None
     app.state.worker_heartbeats = None
     app.state.idempotency_keys = None
     app.state.schedule_repository = None
@@ -194,6 +198,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response.headers[API_VERSION_HEADER] = API_VERSION
         return response
 
+    app.middleware("http")(http_metrics_middleware)
+
+    app.include_router(metrics_router)
     app.include_router(api_v1.router)
     app.include_router(api_routes.router)
     app.include_router(web_routes.router)

@@ -24,6 +24,7 @@ from geo_analyzer.domain.ports.llm import (
     LlmUnavailable,
     RewriteDraft,
 )
+from geo_analyzer.infrastructure import metrics
 from geo_analyzer.infrastructure.llm import prompts
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,10 @@ class CachedLlmGateway:
         if self._read_enabled:
             hit = await self._read(key)
             if hit is not None:
+                # CA-018.2: o acerto de cache e uma inferencia *servida*, nao
+                # uma inferencia *paga*. Conta-la como `success` esconderia
+                # exatamente o que o cache existe para mostrar.
+                metrics.observe_llm("cache_hit")
                 return hit
 
         evaluation = await self._inner.evaluate_criterion(

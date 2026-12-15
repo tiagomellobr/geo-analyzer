@@ -8,6 +8,8 @@ nenhum dos dois gerencie transacao.
 from __future__ import annotations
 
 import logging
+import re
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -40,6 +42,7 @@ from geo_analyzer.domain.entities.webhook import (
     WebhookStatus,
 )
 from geo_analyzer.domain.errors import CompetitorAlreadyExists, ScheduleAlreadyExists
+from geo_analyzer.domain.ports.stats import WorkerBeat
 from geo_analyzer.infrastructure.db import mappers
 from geo_analyzer.infrastructure.db.models import (
     ActivityLogRow,
@@ -99,20 +102,31 @@ def _ready_for_claim() -> Any:
     """
     return (
         select(JobRow)
-        .where(
-            or_(
-                JobRow.status == JobStatus.PENDING.value,
-                JobRow.status == JobStatus.QUEUED_DOMAIN_LIMIT.value,
-                and_(
-                    JobRow.status == JobStatus.SELECTING.value,
-                    JobRow.pages_list.is_not(None),
-                ),
-            ),
-            or_(JobRow.locked_until.is_(None), JobRow.locked_until < func.now()),
-        )
+        .where(*_ready_conditions())
         .order_by(JobRow.created_at, JobRow.id)
         .limit(1)
         .with_for_update(skip_locked=True)
+    )
+
+
+def _ready_conditions() -> tuple[Any, ...]:
+    """A condicao de "pronto para a fila", sem ordem nem limite.
+
+    Separada do `_ready_for_claim()` para que contar a fila (CA-018.3) e
+    assumir o proximo job usem **a mesma** definicao: o claim leva um `LIMIT 1`
+    que nao faz sentido em uma contagem, e reescrever o `where` no contador
+    criaria duas verdades sobre o que esta na fila.
+    """
+    return (
+        or_(
+            JobRow.status == JobStatus.PENDING.value,
+            JobRow.status == JobStatus.QUEUED_DOMAIN_LIMIT.value,
+            and_(
+                JobRow.status == JobStatus.SELECTING.value,
+                JobRow.pages_list.is_not(None),
+            ),
+        ),
+        or_(JobRow.locked_until.is_(None), JobRow.locked_until < func.now()),
     )
 
 
@@ -1416,3 +1430,105 @@ class SqlWebhookRepository:
         async with self._session_factory() as session:
             rows = (await session.execute(stmt)).scalars().all()
             return [mappers.delivery_to_entity(row) for row in rows]
+
+
+class SqlSystemStats:
+    """Leituras agregadas para as metricas e o painel de saude (SPEC-018, SPEC-020).
+
+    Uma consulta por numero, executada na hora em que alguem pergunta. E essa
+    recontagem que a CA-018.4 pede: um contador mantido em memoria zeraria a
+    cada restart e mentiria sobre jobs que o banco continua guardando.
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def db_latency_ms(self) -> float:
+        """Ida e volta de um `SELECT 1`, medida no cliente (CA-020.1).
+
+        Inclui o tempo de pegar a conexao do pool, e nao so o da consulta: o
+        pool esgotado e exatamente o tipo de problema que o painel existe para
+        mostrar.
+        """
+        inicio = time.perf_counter()
+        async with self._session_factory() as session:
+            await session.execute(select(1))
+        return (time.perf_counter() - inicio) * 1000.0
+
+    async def jobs_by_status(self, *, since: datetime | None = None) -> Mapping[str, int]:
+        """Contagem por status, opcionalmente so dos criados depois de `since`.
+
+        Status sem nenhum job nao aparece: quem precisa de zero explicito (as
+        series Prometheus, CA-018.2) completa a partir do dominio.
+        """
+        stmt = select(JobRow.status, func.count()).group_by(JobRow.status)
+        if since is not None:
+            stmt = stmt.where(JobRow.created_at >= since)
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        return {str(status): int(total) for status, total in rows}
+
+    async def count_ready(self) -> int:
+        """Tamanho da fila: a mesma condicao que o `claim_next_ready` usa.
+
+        Reusa `_ready_conditions()` de proposito. Uma segunda definicao de
+        "pronto" escrita a mao aqui divergiria da fila de verdade no dia em que
+        um status novo entrasse, e o painel passaria a mostrar uma fila que o
+        worker nao enxerga.
+        """
+        stmt = select(func.count()).select_from(JobRow).where(*_ready_conditions())
+        async with self._session_factory() as session:
+            return int((await session.execute(stmt)).scalar_one())
+
+    async def count_pages(self) -> int:
+        async with self._session_factory() as session:
+            total = (await session.execute(select(func.count()).select_from(PageRow))).scalar_one()
+        return int(total)
+
+    async def list_workers(self) -> Sequence[WorkerBeat]:
+        stmt = select(
+            WorkerHeartbeatRow.worker_id,
+            WorkerHeartbeatRow.last_seen_at,
+            func.extract("epoch", func.now() - WorkerHeartbeatRow.last_seen_at),
+        ).order_by(WorkerHeartbeatRow.last_seen_at.desc())
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        return [
+            WorkerBeat(worker_id=str(wid), last_seen_at=seen, age_secs=float(age))
+            for wid, seen, age in rows
+        ]
+
+    async def list_stuck(self, *, older_than_secs: float) -> Sequence[Job]:
+        """Jobs que um worker assumiu e nao mexe ha mais que isto (CA-020.3).
+
+        `updated_at`, e nao `locked_until`: o job preso costuma ser justamente
+        aquele cujo lease *continua* sendo renovado por um worker que nao sai
+        de uma pagina. O lease vencido ja tem dono (o `requeue_expired`).
+        """
+        corte = func.now() - func.make_interval(0, 0, 0, 0, 0, 0, older_than_secs)
+        stmt = (
+            select(JobRow)
+            .where(JobRow.status.in_(HELD_BY_WORKER), JobRow.updated_at < corte)
+            .order_by(JobRow.updated_at)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.job_to_entity(row) for row in rows]
+
+    async def list_failed(self, *, limit: int = 10) -> Sequence[Job]:
+        stmt = (
+            select(JobRow)
+            .where(JobRow.status == JobStatus.FAILED.value)
+            .order_by(JobRow.updated_at.desc(), JobRow.id.desc())
+            .limit(limit)
+        )
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).scalars().all()
+            return [mappers.job_to_entity(row) for row in rows]
+
+    async def postgres_version(self) -> str:
+        """`16.4` e nao a string inteira do `version()`: o painel quer a versao."""
+        async with self._session_factory() as session:
+            raw = (await session.execute(select(func.version()))).scalar_one()
+        match = re.search(r"\d+(?:\.\d+)*", str(raw))
+        return match.group(0) if match else str(raw)

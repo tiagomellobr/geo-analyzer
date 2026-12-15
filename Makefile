@@ -114,5 +114,5 @@ reset-db: db-check ## APAGA e recria o schema do banco (pede confirmacao)
 		echo ">> cancelado: nada foi apagado"; \
 	fi
 
-cleanup: check-venv ## Remove agora o cache de IA vencido e os PDFs expirados
+cleanup: check-venv ## Roda agora todas as rotinas de limpeza (cache, entregas, chaves, locks, PDFs)
 	@$(PY) -m geo_analyzer.infrastructure.maintenance.cleanup

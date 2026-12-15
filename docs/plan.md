@@ -172,7 +172,7 @@ geo-analyzer/
 | **web** | `make dev` / `make run` (`uvicorn geo_analyzer.main:app`) | Serve HTML, SSE, export e a API `/api/v1`; só **enfileira** jobs (`pending`, e `selecting` ao receber a seleção de páginas) |
 | **worker** | `make worker` (`python -m geo_analyzer.worker`) | Assume jobs da fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`), faz crawl + análise; heartbeat de worker e de job a cada 30s |
 | **lease reaper** | embutido no worker | Laço paralelo: na subida e a cada 60s devolve para a fila os jobs cujo worker parou de renovar o lease (Fase 11) |
-| **scheduler** | embutido no worker | Laço paralelo ao de heartbeat: a cada 5 min (e na subida) enfileira as reanálises agendadas vencidas (Fase 7); as rotinas de limpeza agendadas são a Fase 14 |
+| **scheduler** | embutido no worker | Laço paralelo ao de heartbeat: a cada 5 min (e na subida) enfileira as reanálises agendadas vencidas (Fase 7). Um segundo laço, no mesmo passo de 5 min, roda as rotinas de limpeza que venceram (Fase 14) |
 | **webhooks** | embutido no worker | Laço paralelo: na subida e a cada 15s envia as entregas de webhook vencidas, com a escada de reenvio gravada no banco (Fase 13) |
 
 Para uso simples em `localhost`, `RUN_EMBEDDED_WORKER=true` (default) sobe o mesmo `Worker` como task asyncio dentro do processo web (uma única linha de comando). Em servidor, `false` separa os processos; sem heartbeat de worker nos últimos 60s a UI avisa. Encerramento gracioso nos dois modos: o worker para de assumir jobs, espera 5s e devolve para a fila o que não terminou (`Job.returned_to_queue`); o próximo worker retoma sem baixar de novo as páginas gravadas. Desde a Fase 11, enquanto processa, o worker renova o lease do job a cada 30s; parando de renovar, o lease vence em 5 min e outro worker devolve o job para a fila e o retoma — na subida ou na varredura de cada minuto.
@@ -362,7 +362,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-14):** Fases 0 a 13 concluídas (119/147 tasks); a Fase 14 está `em andamento` porque as Fases 5, 6 e 12 adiantaram 2 tasks dela; a Fase 15 `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-14):** Fases 0 a 14 concluídas (138/147 tasks); resta a Fase 15, `não iniciada`. O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
 **Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Na Fase 1 o job rodava em `BackgroundTasks`; desde a Fase 5 a rota só enfileira e o worker (embutido ou separado) processa
@@ -500,8 +500,15 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Objetivo:** API REST `/api/v1` para automação local (CI/CD, scripts, CMS) e webhooks de notificação assinados com HMAC.
 **Specs:** [SPEC-015](specs.md#spec-015--api-rest-local) · [SPEC-016](specs.md#spec-016--webhooks-de-notificação)
 
+**Nota de camada da observabilidade:** o pacote `observability/` fica fora de `infrastructure/` porque o núcleo também o usa — `log_context` e `span` são chamados de dentro dos casos de uso. Nenhum dos dois arrasta dependência externa no import: o OpenTelemetry só é importado quando `OTLP_ENDPOINT` existe, e sem ele `span()` é um contexto vazio de verdade. A métrica que **só** o núcleo observa (`outcome="fallback"`) entra por uma porta (`MetricsSink`), não por import; as outras três moram na infraestrutura que as vê acontecer
+**Nota de contador que não pode mentir:** `geo_jobs_total`, `geo_pages_analyzed_total` e `geo_queue_pending_jobs` são recontados por consulta a cada raspagem, e não acumulados em memória. Um contador em memória zera no restart e passa a divergir do que o banco guarda; é a CA-018.4 pedindo que a métrica tenha a mesma fonte da tela. `count_ready()` reusa a condição do `claim_next_ready` pelo mesmo motivo: duas definições de "está na fila" divergiriam no primeiro status novo
+**Nota de cardinalidade:** nenhum label carrega URL. O `path` das métricas HTTP é o padrão da rota (`/jobs/{job_id}`) lido do `scope` depois do roteamento, e o que não casou com rota nenhuma vira `<desconhecido>` — sem isso, um varredor de URLs criaria uma série de Prometheus por caminho inventado
+**Nota de mascaramento em duas camadas:** segredo conhecido (chave, senha do banco) sai por valor; `secret=…`, `Bearer …` e `usuario:senha@host` saem por forma. A segunda camada é o que cobre o segredo de um webhook, que nasce em execução e nunca passou pela configuração. Os formatters mascaram a própria saída final porque o traceback não passa por filtro algum — e é ele que costuma carregar a URL do banco inteira
+**Nota de página que abre com o banco fora:** o `/system` é a tela que o usuário abre **porque** algo quebrou. Banco inacessível vira diagnóstico na própria página, nunca `500`: uma página de saúde que cai junto com o banco é inútil no único momento em que importa
+**Nota de limpeza sem cron:** as rotinas são agendadas no laço do worker, com relógio do processo e sem tabela de "última limpeza". Um app reiniciado de hora em hora roda as rotinas diárias em toda subida — cinco `DELETE` indexados que não encontram nada —, e em troca o app que ficou dias desligado limpa tudo na volta, sem depender de agendador do sistema operacional
+
 ### Fase 14 — Observabilidade e Manutenção
-**Status:** `em andamento` — `cleanup_llm_cache` (CA-021.1) e o `make cleanup` manual saíram na Fase 5; as demais rotinas limpam tabelas das Fases 6, 12 e 13, que já existem (`job_discovered_urls`, `idempotency_keys`, `webhook_deliveries`)
+**Status:** `concluída` ✔ — `cleanup_llm_cache` (CA-021.1) e o `make cleanup` manual saíram na Fase 5 e a poda de `job_discovered_urls` (CA-021.4) na Fase 6, com as tabelas delas
 **Objetivo:** logs estruturados, métricas Prometheus, tracing OTLP opcional, painel de saúde local e rotinas de limpeza.
 **Specs:** [SPEC-017](specs.md#spec-017--logs-estruturados) a [SPEC-021](specs.md#spec-021--rotinas-de-limpeza-automática)
 

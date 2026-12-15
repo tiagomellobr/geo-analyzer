@@ -28,6 +28,7 @@ from geo_analyzer.domain.ports.repositories import (
     WebhookRepository,
     WorkerHeartbeats,
 )
+from geo_analyzer.domain.ports.stats import SystemStats
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.api.ratelimit import SlidingWindowLimiter
 from geo_analyzer.settings import Settings
@@ -142,6 +143,12 @@ def get_webhook_dispatcher(request: Request) -> WebhookDispatcherLike | None:
     return dispatcher
 
 
+def get_system_stats(request: Request) -> SystemStats | None:
+    """Leituras agregadas do banco (SPEC-018, SPEC-020). None antes do lifespan."""
+    stats: SystemStats | None = getattr(request.app.state, "system_stats", None)
+    return stats
+
+
 def get_rate_limiter(request: Request) -> SlidingWindowLimiter:
     """Contador de requisicoes da API por IP (CA-015.9).
 
@@ -179,3 +186,4 @@ LlmGatewayDep = Annotated[LlmGateway | None, Depends(get_llm_gateway)]
 WebhookRepositoryDep = Annotated[WebhookRepository, Depends(get_webhook_repository)]
 WebhookDispatcherDep = Annotated[WebhookDispatcherLike | None, Depends(get_webhook_dispatcher)]
 RateLimiterDep = Annotated[SlidingWindowLimiter, Depends(get_rate_limiter)]
+SystemStatsDep = Annotated[SystemStats | None, Depends(get_system_stats)]

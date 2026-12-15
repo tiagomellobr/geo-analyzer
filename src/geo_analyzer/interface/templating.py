@@ -80,6 +80,15 @@ BADGE_LABELS = {
 continua sendo o dado (filtro, CSV, JSON, banco); a UI mostra este texto."""
 
 
+WORKER_HEALTH_LABELS = {
+    "ok": "recente",
+    "stale": "parado há mais de 60s",
+    "absent": "nenhum worker registrado",
+    "unknown": "não foi possível consultar",
+}
+"""Texto do heartbeat no painel de saude (CA-020.1), por `WorkerHealth`."""
+
+
 def criterion_label(name: str) -> str:
     """Rotulo legivel do criterio, vindo do catalogo."""
     for criterion, spec in CATALOG.items():
@@ -142,6 +151,7 @@ def build_templates() -> Jinja2Templates:
         PROXY_LABEL=PROXY_LABEL,
         SCORE_TYPE=SCORE_TYPE,
         BADGE_CLASSES=BADGE_CLASSES,
+        WORKER_HEALTH_LABELS=WORKER_HEALTH_LABELS,
         BADGE_LABELS=BADGE_LABELS,
         criterion_label=criterion_label,
         criterion_kind=criterion_kind,
