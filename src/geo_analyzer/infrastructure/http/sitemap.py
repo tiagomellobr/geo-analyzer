@@ -19,6 +19,7 @@ import httpx
 from lxml import etree
 
 from geo_analyzer.domain.ports.fetcher import ROBOTS_DISALLOW_REASON, DiscoveredUrls
+from geo_analyzer.infrastructure.http.robots import RobotsGate
 from geo_analyzer.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,10 @@ class SitemapDiscovery:
             follow_redirects=True,
             headers={"User-Agent": settings.CRAWLER_USER_AGENT},
         )
+        # Mesmo cliente: o `robots.txt` do site e a primeira requisicao da
+        # descoberta, e abrir um segundo cliente para ela dobraria conexao e
+        # user-agent sem necessidade.
+        self._robots = RobotsGate(settings, client=self._client)
 
     async def discover(self, site_url: str) -> DiscoveredUrls:
         origin = _origin(site_url)
@@ -121,26 +126,10 @@ class SitemapDiscovery:
         )
 
     def _can_fetch(self, robots: RobotFileParser, url: str) -> bool:
-        if not self._settings.RESPECT_ROBOTS_TXT:
-            return True
-        return robots.can_fetch(self._settings.CRAWLER_USER_AGENT, url)
+        return self._robots.can_fetch(robots, url)
 
     async def _load_robots(self, origin: str) -> RobotFileParser:
-        parser = RobotFileParser()
-        parser.set_url(urljoin(origin, "/robots.txt"))
-        try:
-            response = await self._client.get(urljoin(origin, "/robots.txt"))
-        except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            logger.info("robots.txt indisponivel em %s (%s)", origin, exc)
-            parser.parse([])
-            return parser
-
-        if response.status_code >= 400:
-            parser.parse([])
-            return parser
-
-        parser.parse(response.text.splitlines())
-        return parser
+        return await self._robots.load(origin)
 
     async def _walk(self, sitemap_url: str, *, visited: set[str], depth: int) -> list[str]:
         """Le um sitemap, seguindo indices. Protegido contra ciclo e profundidade."""

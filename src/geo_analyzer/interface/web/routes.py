@@ -141,9 +141,12 @@ from geo_analyzer.interface.deps import (
     WebhookRepositoryDep,
     WorkerHeartbeatsDep,
 )
+from geo_analyzer.interface.mcp.asgi import MCP_PATH
+from geo_analyzer.interface.mcp.catalog import select_tools
 from geo_analyzer.interface.secret_reveal import OneShotSecrets
 from geo_analyzer.interface.templating import build_templates
 from geo_analyzer.interface.url_check import validate_crawl_url
+from geo_analyzer.settings import Settings
 from geo_analyzer.version import app_version
 
 WORKER_PROBE_TIMEOUT_SECS = 2.0
@@ -1323,8 +1326,41 @@ async def system_page(
         config=settings.masked(),
     )
     return templates.TemplateResponse(
-        request, "system.html", {"report": report, "failed_limit": FAILED_LIMIT}
+        request,
+        "system.html",
+        {
+            "report": report,
+            "failed_limit": FAILED_LIMIT,
+            # CA-023.2/CA-023.8: o painel diz se o `/mcp` esta no ar e, quando
+            # nao esta, por que — o motivo so existia no log da subida, que e
+            # onde ninguem olha depois de a aplicacao ja estar rodando.
+            "mcp": _mcp_panel(settings),
+        },
     )
+
+
+def _mcp_panel(settings: Settings) -> dict[str, object]:
+    """Estado do transporte HTTP do MCP, para o painel de saude.
+
+    Le o catalogo e nao o servidor montado: a pagina responde tambem no processo
+    que subiu sem lifespan (teste) e diz o que *estaria* exposto, que e a
+    pergunta de quem esta configurando o cliente.
+    """
+    enabled = settings.mcp_http_enabled
+    specs = (
+        select_tools(settings.mcp_tool_names, allow_simulation=settings.MCP_ALLOW_SIMULATION)
+        if enabled
+        else ()
+    )
+    return {
+        "enabled": enabled,
+        "reason": settings.mcp_disabled_reason,
+        "path": MCP_PATH,
+        "tools": [spec.name for spec in specs],
+        "key_required": settings.mcp_key_required,
+        "rate_limit": settings.MCP_RATE_LIMIT,
+        "simulation": settings.MCP_ALLOW_SIMULATION,
+    }
 
 
 @router.get("/activity")

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from geo_analyzer.domain.criteria.catalog import antipattern_names, scored_names
 from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, weights_for
@@ -52,22 +53,54 @@ class GeoScore:
         return self.weighted_sum - self.value
 
 
+def effective_weights(
+    profile: str = DEFAULT_PROFILE,
+    *,
+    ignored: frozenset[CriterionName] = frozenset(),
+) -> Mapping[CriterionName, float]:
+    """Pesos do perfil, renormalizados sem os criterios ignorados (CA-024.3).
+
+    `ignored` existe para o criterio que o **formato da entrada** nao permite
+    medir: um texto puro nao carrega link, e `cite_sources` ali nao vale zero —
+    ele nao foi medido. Zerar o criterio faria a tool do MCP recomendar
+    adicionar fontes para fechar um gap que nao existe; tira-lo do calculo e
+    dividir o peso entre os demais mede o que o texto de fato mostrou.
+
+    Sem `ignored` (o caso de toda pagina baixada) o resultado e exatamente
+    `weights_for(profile)`.
+    """
+    weights = weights_for(profile)
+    if not ignored:
+        return weights
+    kept = {name: weights[name] for name in scored_names() if name not in ignored}
+    total = sum(kept.values())
+    if total <= 0.0:
+        return MappingProxyType({})
+    return MappingProxyType({name: value / total for name, value in kept.items()})
+
+
 def calculate_geo_score(
     results: Mapping[CriterionName, CriterionResult],
     profile: str = DEFAULT_PROFILE,
+    *,
+    ignored: frozenset[CriterionName] = frozenset(),
 ) -> GeoScore:
     """Calcula o GEO Score (0-100).
 
     Criterio ausente conta como zero: a pagina nao demonstrou aquele atributo.
     Criterios informativos sao ignorados por construcao — eles nao estao em
     `scored_names()`.
+
+    `ignored` e diferente de ausente: o criterio sai do calculo e o peso dele e
+    redistribuido entre os outros, em vez de entrar como zero (ver
+    `effective_weights`).
     """
-    weights = weights_for(profile)
+    weights = effective_weights(profile, ignored=ignored)
 
     weighted_sum = 0.0
-    for name in scored_names():
+    for name, weight in weights.items():
         result = results.get(name)
-        weighted_sum += weights[name] * (result.score if result else 0.0)
+        weighted_sum += weight * (result.score if result else 0.0)
 
     severity = _stuffing_severity(results)
     value = weighted_sum * (1.0 - STUFFING_PENALTY_FACTOR * severity)

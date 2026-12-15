@@ -57,6 +57,7 @@ Consequências diretas em todo o projeto:
 | Parsing XML | **lxml** | Sitemaps e sitemap index |
 | SSE | **sse-starlette** | Progresso em tempo real sem WebSocket |
 | PDF | **ReportLab** | Geração nativa de PDF, sem browser/Chrome/Puppeteer |
+| Protocolo de agentes | **MCP Python SDK** (`mcp`, extra `[mcp]`) | Implementação oficial do Model Context Protocol; expõe as mesmas análises ao agente de IA do usuário por stdio e HTTP, sem reimplementar o protocolo |
 | Validação / config | **Pydantic v2** + **pydantic-settings** | `.env` tipado e validado na subida |
 | Testes | **pytest** + **pytest-asyncio** + **respx** | TDD com mocks de HTTP (crawler e LLM) sem rede |
 | Qualidade | **ruff** (lint + format) + **mypy** | Clean Code verificável em CI local |
@@ -154,12 +155,16 @@ geo-analyzer/
 │   │   ├── pdf/                 # report (ReportLab) · cache (PDF_CACHE_DIR) · fonts/ (DejaVu + LICENSE)
 │   │   ├── svg/                 # sparkline (string SVG do histórico, sem JS)
 │   │   ├── maintenance/         # cleanup (`make cleanup`: llm_cache vencido + PDFs expirados)
-│   │   ├── http/                # fetcher · extractor · sitemap · resolver
+│   │   ├── http/                # fetcher · extractor · markdown_extractor (rascunho em Markdown)
+│   │   │                        # · sitemap · robots (robots.txt por origem) · resolver
 │   │   └── webhooks/            # dispatcher (fila, assinatura, backoff) · poster (POST com timeout)
 │   └── interface/
 │       ├── web/ (rotas HTML) · templates/ · static/
 │       ├── api/                 # routes.py (SSE + export) · v1.py (API REST) · schemas.py
 │       │                        # · security.py (API_KEY) · ratelimit.py · errors.py
+│       ├── mcp/                 # server.py (montagem) · catalog.py (as 12 tools) · tools/ (uma família por arquivo)
+│       │                        # · guide.py (texto da tool de instrução) · budget.py (corte por contexto)
+│       │                        # · envelope.py · schemas.py · security.py · middleware.py · asgi.py (/mcp)
 │       ├── runner.py · deps.py  # AnalysisRunner (monta o caso de uso) · injeção nas rotas
 │       ├── simulation_runner.py # SimulationRunner (monta a rodada de simulação)
 │       ├── url_check.py         # política de URL compartilhada pelo formulário e pela API
@@ -180,6 +185,8 @@ geo-analyzer/
 | **lease reaper** | embutido no worker | Laço paralelo: na subida e a cada 60s devolve para a fila os jobs cujo worker parou de renovar o lease (Fase 11) |
 | **scheduler** | embutido no worker | Laço paralelo ao de heartbeat: a cada 5 min (e na subida) enfileira as reanálises agendadas vencidas (Fase 7). Um segundo laço, no mesmo passo de 5 min, roda as rotinas de limpeza que venceram (Fase 14) |
 | **webhooks** | embutido no worker | Laço paralelo: na subida e a cada 15s envia as entregas de webhook vencidas, com a escada de reenvio gravada no banco (Fase 13) |
+| **MCP (HTTP)** | embutido no processo web (`/mcp`) | Serve o Model Context Protocol por Streamable HTTP para agentes na mesma máquina ou na rede do usuário; exige `MCP_API_KEY` para subir fora do loopback (Fase 16) |
+| **MCP (stdio)** | `make mcp` (`python -m geo_analyzer.mcp_server`) | O mesmo servidor MCP falando por stdin/stdout, para clientes que lançam o processo (Claude Desktop, Claude Code, Cursor) |
 
 Para uso simples em `localhost`, `RUN_EMBEDDED_WORKER=true` (default) sobe o mesmo `Worker` como task asyncio dentro do processo web (uma única linha de comando). Em servidor, `false` separa os processos; sem heartbeat de worker nos últimos 60s a UI avisa. Encerramento gracioso nos dois modos: o worker para de assumir jobs, espera 5s e devolve para a fila o que não terminou (`Job.returned_to_queue`); o próximo worker retoma sem baixar de novo as páginas gravadas. Desde a Fase 11, enquanto processa, o worker renova o lease do job a cada 30s; parando de renovar, o lease vence em 5 min e outro worker devolve o job para a fila e o retoma — na subida ou na varredura de cada minuto.
 
@@ -368,7 +375,7 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 
 ## 6. Fases de Desenvolvimento
 
-> **Estado do projeto (2026-12-14):** Fases 0 a 15 concluídas (147/147 tasks). O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
+> **Estado do projeto (2026-12-15):** Fases 0 a 16 concluídas (166/166 tasks). O progresso real é rastreado no painel de [`tasks.md`](tasks.md#painel-de-progresso) — só o `[x]` de uma task significa código escrito e teste passando.
 
 ### Fase 1 — MVP Funcional
 **Status:** `concluída` — roda end-to-end: crawl do sitemap, 13 critérios, GEO Score, SSE, dashboard, detalhe e export. Na Fase 1 o job rodava em `BackgroundTasks`; desde a Fase 5 a rota só enfileira e o worker (embutido ou separado) processa
@@ -530,6 +537,25 @@ O cálculo do score, da penalidade, dos perfis e do potencial são **funções p
 **Nota de custo que o usuário aprova antes:** a confirmação da CA-022.7 é um estado (`draft`), não um parâmetro. A simulação nasce montada e orçada — nº de chamadas, teto de tokens e modelo — e só a confirmação explícita a enfileira. Sem `OPENROUTER_API_KEY` a funcionalidade recusa com explicação: é a única do produto sem fallback heurístico, porque não existe como medir a resposta de um motor generativo sem chamar um
 **Nota de juiz uma vez por rodada:** as `N` respostas são todas medidas em PAWC e Word Count, mas as 7 rubricas pontuam só a primeira resposta utilizável. É exatamente o que a CA-022.7 mostra ao usuário (`SIM_NUM_ANSWERS` + rubricas × fontes); julgar todas multiplicaria a conta por `N` e faria o orçamento exibido deixar de valer. Divergência declarada no Apêndice B.4 das specs
 **Nota de ganho que não se vende como resultado:** o ganho da Eq. 4 é comparado ao ruído — o desvio entre as respostas, ou o da rodada de controle `identity` quando ela existe — e, dentro dele, sai rotulado "dentro da margem de variação" em vez de virar um número a comemorar
+
+### Fase 16 — Servidor MCP para Agentes de IA
+**Status:** `concluída` ✔ — servidor MCP com os dois transportes (stdio por `make mcp` e Streamable HTTP em `POST /mcp`), 12 tools montadas de um catálogo único, chave `MCP_API_KEY` com recusa de montar fora do loopback sem chave, orçamento de contexto declarado em toda resposta, e o guia `geo_guide` como contrato de uso. Verificado no protocolo real: `initialize` → `tools/list` → `tools/call` pelos dois transportes, recusa de uso chegando como `isError` com o próximo passo, `401`/`403`/`429` no formato de erro da API, e o mesmo score pela tool e pelo caso de uso da tela
+**Objetivo:** expor a análise GEO como **servidor MCP** (Model Context Protocol), para que o agente de IA do próprio usuário (Claude Code, Claude Desktop, Cursor, um script com o SDK) consulte a qualidade GEO de um texto **antes de publicá-lo**, receba o plano de ação priorizado do mesmo motor que a tela usa, e saiba **como** usar tudo isso por uma tool de instrução. Autenticação por chave única no `.env` (`MCP_API_KEY`).
+**Specs:** [SPEC-023](specs.md#spec-023--servidor-mcp-transporte-autenticação-e-limites) · [SPEC-024](specs.md#spec-024--tools-de-análise-geo-e-guia-para-o-agente)
+
+**Nota do porquê de existir, tendo API REST:** a Fase 13 já deixa qualquer script chamar o produto, mas quem escreve o texto hoje é um modelo, e um modelo não lê documentação de API no meio da tarefa — ele lê descrições de tool. O que o MCP acrescenta não é um segundo transporte e sim **o contrato que o próprio agente entende**: nome, descrição, schema de entrada e saída de cada operação, no formato que o cliente injeta no contexto dele. A mesma análise, pela API, exige que alguém tenha escrito antes o código que a chama.
+
+**Nota de camada:** `interface/mcp/` é mais uma borda, ao lado de `web/` e `api/`. Nenhuma tool fala com repositório ou com `httpx`: todas chamam os casos de uso e as queries que já existem (`EvaluatePageUseCase`, `build_action_plan`, `build_history`, `JobRepository.search`). Uma tool que montasse a própria avaliação faria o número do agente divergir do número da tela — e seria o agente, não o usuário, a descobrir isso tarde.
+
+**Nota da tool de instrução:** `geo_guide` existe porque a ordem importa e a descrição de cada tool não tem onde dizê-la. O que o agente precisa saber não cabe em 12 descrições isoladas: que critério informativo de SEO não entra no GEO Score, que `authoritative_tone` tem significância contestada pelo próprio paper, que `unique_words` rende pouco, que `easy_to_understand` e `technical_terms` se tensionam, que otimização derruba a visibilidade de quem já é rank 1, e que **nada disso autoriza inventar uma estatística**. Sem a tool, cada agente reconstrói essa ordem por conta — e os que erram, erram para o lado de fabricar dado, porque é o caminho que mais sobe o score.
+
+**Nota de tool que não existe (reescrita):** o produto **não** oferece ao agente a reescrita da Fase 8. Quem chama já é um modelo de texto: devolver prosa gerada pelo `OPENROUTER_MODEL` do servidor seria trocar um modelo melhor por um mais barato, pagando tokens do usuário duas vezes. O MCP devolve diagnóstico — onde falta, quanto vale, que evidência o reprovou, e que placeholder marcado seria aceitável — e a reescrita fica com o agente, que depois mede o resultado em `geo_compare_texts`. A guarda anti-fabricação da CA-008.5 vira, aqui, **instrução e verificação**: o texto reescrito volta pela análise e as aspas e estatísticas que não estavam no original são apontadas.
+
+**Nota de análise que não vira job:** `geo_analyze_text` não grava nada em `jobs`/`pages`. Um job carrega URL, descoberta, seleção e histórico de domínio; um rascunho que o agente mede oito vezes seguidas enquanto edita não é nada disso, e enfileirá-lo encheria o dashboard e o histórico de ruído que o usuário não pediu. O cache de LLM (CA-002.5) continua valendo, que é onde a repetição realmente custa.
+
+**Nota de contexto como recurso escasso:** a resposta de uma tool entra no contexto do agente, diferente do JSON da API, que entra em um `jq`. Por isso o corte é parte da spec e não detalhe: evidências limitadas por critério, páginas paginadas com teto baixo, texto de entrada truncado em `MCP_MAX_TEXT_CHARS`. Uma tool que devolve 300 páginas com todas as evidências não é mais completa — ela gasta a janela que o agente usaria para corrigir o texto.
+
+**Nota de autenticação de dois transportes:** a chave protege o **HTTP**, que é o transporte que alguém pode alcançar pela rede. No stdio ela não protege nada: quem lança o processo já tem a máquina e o `.env`, e exigir a chave ali só produziria um erro de configuração sem ganho de segurança. Por isso o HTTP não sobe sem chave quando `APP_HOST` não é loopback — recusar a montagem é melhor que servir análise, histórico e disparo de crawl para a rede inteira.
 
 ---
 

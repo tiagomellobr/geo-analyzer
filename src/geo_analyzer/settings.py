@@ -80,6 +80,15 @@ class Settings(BaseSettings):
     API_KEY: SecretStr = SecretStr("")
     API_RATE_LIMIT: int = 120
 
+    # ------------------------------------------------------------- MCP (SPEC-023)
+    MCP_ENABLED: bool = True
+    MCP_API_KEY: SecretStr = SecretStr("")
+    MCP_RATE_LIMIT: int = 60
+    MCP_MAX_TEXT_CHARS: int = 20000
+    MCP_MAX_RESULT_PAGES: int = 20
+    MCP_TOOLS: str = ""
+    MCP_ALLOW_SIMULATION: bool = False
+
     # ------------------------------------------------------------- observabilidade
     METRICS_ENABLED: bool = False
     LOG_FORMAT: LogFormat = "pretty"
@@ -132,6 +141,49 @@ class Settings(BaseSettings):
         return tuple(m.strip() for m in raw if m.strip())
 
     @property
+    def mcp_key_required(self) -> bool:
+        """Servidor MCP protegido por chave unica? (CA-023.2)"""
+        return bool(self.MCP_API_KEY.get_secret_value().strip())
+
+    @property
+    def app_host_is_loopback(self) -> bool:
+        """O bind so e alcancavel da propria maquina?
+
+        E o que decide se o `/mcp` pode subir sem chave (CA-023.2). `0.0.0.0` e
+        `::` nao entram aqui porque alcancam a rede inteira, e um host nomeado
+        qualquer tambem nao: aceitar o que nao se reconhece seria resolver a
+        duvida para o lado de expor.
+        """
+        return self.APP_HOST.strip().lower() in {"127.0.0.1", "::1", "localhost", "[::1]"}
+
+    @property
+    def mcp_http_enabled(self) -> bool:
+        """O transporte HTTP do MCP e montado neste processo? (CA-023.1, CA-023.2)
+
+        Chave vazia com bind alcancavel pela rede **nao** monta: a recusa e o
+        comportamento seguro, porque `/mcp` entrega analise, historico e
+        disparo de crawl. O transporte stdio nao passa por aqui — nele a chave
+        nao protegeria nada, ja que quem lanca o processo tem o `.env`.
+        """
+        if not self.MCP_ENABLED:
+            return False
+        return self.mcp_key_required or self.app_host_is_loopback
+
+    @property
+    def mcp_disabled_reason(self) -> str:
+        """Por que o `/mcp` nao esta no ar, para o log e o painel (CA-023.2)."""
+        if self.mcp_http_enabled:
+            return ""
+        if not self.MCP_ENABLED:
+            return MCP_DISABLED_BY_CONFIG
+        return MCP_DISABLED_WITHOUT_KEY
+
+    @property
+    def mcp_tool_names(self) -> tuple[str, ...]:
+        """Tools escolhidas em `MCP_TOOLS`; vazio significa "o default" (CA-023.7)."""
+        return tuple(name.strip() for name in self.MCP_TOOLS.split(",") if name.strip())
+
+    @property
     def exposed_without_api_key(self) -> bool:
         """Bind em todas as interfaces sem chave de API: aviso da CA-005.8."""
         return self.APP_HOST in {"0.0.0.0", "::"} and not self.api_key_required  # noqa: S104
@@ -157,6 +209,22 @@ class Settings(BaseSettings):
 
 
 MASK = "***"
+
+MCP_DISABLED_BY_CONFIG = "MCP desabilitado: MCP_ENABLED=false"
+MCP_DISABLED_WITHOUT_KEY = "MCP desabilitado: defina MCP_API_KEY para expor o servidor na rede"
+"""Texto da CA-023.2, exibido no log da subida e no painel de saude."""
+
+MCP_SDK_MISSING = (
+    "MCP_ENABLED=true mas o SDK do MCP nao esta instalado. "
+    "Rode 'make install' (ou pip install -e '.[mcp]') para instalar o extra, "
+    "ou defina MCP_ENABLED=false."
+)
+"""Erro de subida da CA-023.1.
+
+O SDK e extra (`[mcp]`) porque quem so usa a tela nao precisa dele. Deixar o
+`ImportError` subir nomearia um modulo do SDK em vez da variavel e do extra, que
+e o que a pessoa tem como corrigir.
+"""
 
 
 class ConfigError(SystemExit):

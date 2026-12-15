@@ -70,3 +70,16 @@ class HostResolver(Protocol):
     """
 
     async def resolve(self, host: str) -> tuple[str, ...]: ...
+
+
+class RobotsPolicy(Protocol):
+    """Diz se o `robots.txt` do site permite baixar uma URL.
+
+    Porta propria, e nao um detalhe do fetcher: a descoberta por sitemap ja
+    consulta o `robots.txt` do site inteiro, enquanto quem baixa **uma** pagina
+    avulsa (a tool `geo_analyze_url`) precisa da mesma resposta para uma URL so.
+    Sem isso, a borda que um agente aponta para onde quiser seria a unica do
+    produto a ignorar a diretiva (CA-003.4).
+    """
+
+    async def allows(self, url: str) -> bool: ...

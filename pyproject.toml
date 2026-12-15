@@ -38,6 +38,9 @@ dev = [
     "ruff>=0.8",
     "mypy>=1.13",
 ]
+mcp = [
+    "mcp>=2.3,<3",
+]
 tracing = [
     "opentelemetry-sdk>=1.28",
     "opentelemetry-exporter-otlp>=1.28",
@@ -60,6 +63,11 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011", "SIM300"]
+# O envelope das tools do MCP e um modelo pydantic generico. A sintaxe de
+# parametro de tipo do PEP 695 (`class Envelope[T]`) nao e equivalente aqui: o
+# pydantic precisa do `TypeVar` nomeado para criar a subclasse concreta de
+# `Envelope[XData]` que o `outputSchema` de cada tool publica.
+"src/geo_analyzer/interface/mcp/envelope.py" = ["UP046"]
 
 # ---------------------------------------------------------------- mypy
 [tool.mypy]
@@ -82,6 +90,12 @@ disallow_any_explicit = false
 # As instrumentacoes do OpenTelemetry nao sao tipadas e so existem com o extra
 # instalado; chama-las nao pode exigir stub que o projeto nao controla.
 disallow_untyped_calls = false
+
+# O SDK do MCP e um extra opcional: a borda `interface/mcp` so e importada
+# quando ele esta instalado, e o mypy do projeto nao pode exigir que esteja.
+[[tool.mypy.overrides]]
+module = ["mcp.*", "mcp_types.*"]
+ignore_missing_imports = true
 
 # selectolax e lxml nao publicam stubs completos.
 [[tool.mypy.overrides]]

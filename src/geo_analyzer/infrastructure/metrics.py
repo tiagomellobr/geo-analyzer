@@ -55,6 +55,17 @@ DURATION_BUCKETS = (1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 360
 HTTP_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
 """Faixas default do `prometheus_client` para latencia HTTP."""
 
+MCP_OUTCOMES = ("ok", "erro", "degradado")
+"""Desfechos de uma chamada de tool do MCP (CA-023.8).
+
+`degradado` e a resposta que saiu com valor heuristico no lugar do veredito do
+LLM: contar isso como `ok` esconderia justamente a degradacao que a premissa
+global 8 permite, e como `erro` mentiria sobre uma resposta que o agente usou.
+"""
+
+MCP_BUCKETS = (0.01, 0.05, 0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
+"""Faixas de duracao de uma tool: de catalogo em memoria a crawl com LLM."""
+
 
 @dataclass(slots=True)
 class DbSnapshot:
@@ -163,6 +174,19 @@ class Metrics:
             buckets=HTTP_BUCKETS,
             registry=self.registry,
         )
+        self.mcp_tool_calls = Counter(
+            "geo_mcp_tool_calls",
+            "Chamadas de tool do servidor MCP por desfecho",
+            labelnames=["tool", "outcome"],
+            registry=self.registry,
+        )
+        self.mcp_tool_duration = Histogram(
+            "geo_mcp_tool_duration_seconds",
+            "Duracao de uma chamada de tool do servidor MCP",
+            labelnames=["tool"],
+            buckets=MCP_BUCKETS,
+            registry=self.registry,
+        )
         # As series de `outcome` e `direction` nascem em zero: sem isto,
         # `geo_llm_requests_total{outcome="error"}` so apareceria depois do
         # primeiro erro, e um alerta sobre ela ficaria sem dado justamente
@@ -187,6 +211,19 @@ class Metrics:
             self.llm_tokens.labels(direction="prompt").inc(prompt)
         if completion:
             self.llm_tokens.labels(direction="completion").inc(completion)
+
+    def observe_mcp_tool(self, *, tool: str, outcome: str, duration_secs: float) -> None:
+        """CA-023.8. `tool` e o nome registrado no catalogo, nunca uma URL.
+
+        Nome fora do catalogo nao gera serie: o label vem do nome pedido pelo
+        cliente, e um cliente que inventasse nomes criaria uma serie por
+        tentativa — a mesma protecao de cardinalidade do `path` das metricas
+        HTTP.
+        """
+        if outcome not in MCP_OUTCOMES:
+            return
+        self.mcp_tool_calls.labels(tool=tool, outcome=outcome).inc()
+        self.mcp_tool_duration.labels(tool=tool).observe(duration_secs)
 
     def observe_http(self, *, method: str, path: str, status: int, duration_secs: float) -> None:
         self.http_requests.labels(method=method, path=path, status=str(status)).inc()

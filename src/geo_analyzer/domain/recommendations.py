@@ -34,11 +34,12 @@ from enum import StrEnum
 
 from geo_analyzer.domain.criteria.catalog import CATALOG, default_paper_note, scored_names
 from geo_analyzer.domain.criteria.keyword_stuffing import SEVERITY_FAIL_THRESHOLD
-from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE, weights_for
+from geo_analyzer.domain.criteria.profiles import DEFAULT_PROFILE
 from geo_analyzer.domain.criteria.score import (
     STUFFING_PENALTY_FACTOR,
     GeoScore,
     calculate_geo_score,
+    effective_weights,
 )
 from geo_analyzer.domain.entities.criterion import CriterionName, CriterionResult
 
@@ -146,20 +147,25 @@ def build_recommendations(
     results: Mapping[CriterionName, CriterionResult],
     *,
     profile: str = DEFAULT_PROFILE,
+    ignored: frozenset[CriterionName] = frozenset(),
 ) -> tuple[Recommendation, ...]:
     """Recomendacoes do plano de acao, da maior para a menor prioridade.
 
     Criterio ausente conta como score zero, igual ao `calculate_geo_score`: a
     pagina nao demonstrou o atributo, e isso e justamente o que ha para
     recomendar. Criterio ja no alvo sai da lista — impacto zero nao e acao.
+
+    `ignored` tira o criterio da lista **e** do calculo de impacto dos outros
+    (CA-024.3): recomendar "cite fontes" a um texto puro, em que nao ha como
+    medir link, mandaria o usuario fechar um gap que ninguem mediu.
     """
-    weights = weights_for(profile)
+    weights = effective_weights(profile, ignored=ignored)
     weighted_sum = _weighted_sum(results, weights)
     suppressed = _suppressed_by_tension(results, weights)
 
     items: list[Recommendation] = []
     for name in scored_names():
-        if name in suppressed:
+        if name in suppressed or name in ignored:
             continue
         result = results.get(name)
         score = result.score if result else 0.0
@@ -195,6 +201,7 @@ def estimate_potential_score(
     recommendations: Sequence[Recommendation],
     *,
     profile: str = DEFAULT_PROFILE,
+    ignored: frozenset[CriterionName] = frozenset(),
 ) -> GeoScore:
     """Score estimado com as recomendacoes aplicadas (T-008.5, CA-008.3).
 
@@ -216,7 +223,7 @@ def estimate_potential_score(
             details="estimativa: criterio elevado ao alvo",
         )
         elevated[item.name] = target
-    return calculate_geo_score(elevated, profile)
+    return calculate_geo_score(elevated, profile, ignored=ignored)
 
 
 # ----------------------------------------------------------------- internals
@@ -228,9 +235,9 @@ def _weighted_sum(
 ) -> float:
     """Somatorio ponderado atual — a base da penalidade de stuffing."""
     total = 0.0
-    for name in scored_names():
+    for name, weight in weights.items():
         result = results.get(name)
-        total += weights[name] * (result.score if result else 0.0)
+        total += weight * (result.score if result else 0.0)
     return total
 
 
@@ -244,6 +251,10 @@ def _suppressed_by_tension(
     nenhuma — elevar o que falta e compativel com manter o que ja esta bom.
     """
     first, second = TENSIONED_PAIR
+    if first not in weights or second not in weights:
+        # Um dos dois fora do calculo (criterio nao mensuravel no formato da
+        # entrada, CA-024.3): sem os dois na mesa nao ha contradicao a resolver.
+        return frozenset()
     if not (_is_low(results, first) and _is_low(results, second)):
         return frozenset()
     loser = second if weights[first] > weights[second] else first
@@ -267,7 +278,7 @@ def _alternative_for(
         name=other,
         label=CATALOG[other].label,
         score=result.score if result else 0.0,
-        weight=weights[other],
+        weight=weights.get(other, 0.0),
         trade_off=TRADE_OFF_TEXT[other],
     )
 

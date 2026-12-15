@@ -455,6 +455,13 @@ make worker       # python -m geo_analyzer.worker
 | `LOG_LEVEL` | `info` | Nível de log |
 | `OTLP_ENDPOINT` | vazio | Exportação de traces (opcional) |
 | `PDF_CACHE_DIR` | subdiretório `geo-analyzer-pdf` do temp do SO | Cache de PDFs gerados (CA-004.2) |
+| `MCP_ENABLED` | `true` | Monta o servidor MCP em `POST /mcp` no processo web (CA-023.1) |
+| `MCP_API_KEY` | vazio | Chave do servidor MCP por HTTP (`Authorization: Bearer` ou `X-API-Key`); vazia com `APP_HOST` fora de loopback não monta `/mcp` (CA-023.2) |
+| `MCP_RATE_LIMIT` | `60` | Chamadas de tool por minuto no transporte HTTP; `0` desliga (CA-023.6) |
+| `MCP_MAX_TEXT_CHARS` | `20000` | Truncamento do texto recebido pelas tools de análise (CA-023.6) |
+| `MCP_MAX_RESULT_PAGES` | `20` | Páginas por resposta de tool, para não consumir o contexto do agente (CA-023.6) |
+| `MCP_TOOLS` | vazio (todas, menos as custosas) | Lista de tools expostas, separadas por vírgula (CA-023.7) |
+| `MCP_ALLOW_SIMULATION` | `false` | Expõe `geo_simulate_visibility`, a única tool que gasta dinheiro por chamada (CA-023.7, CA-024.9) |
 
 **CA-005.7 — Health check**
 - `GET /healthz` retorna `200 {"status":"ok","version":"<versão>","db":"ok","worker":"ok|stale|absent"}`
@@ -1310,7 +1317,7 @@ Dados temporários (cache de LLM, entregas de webhook, chaves de idempotência, 
 
 ### SPEC-022 — Simulação de Visibilidade (PAWC e Subjective Impression)
 
-**Status:** ready
+**Status:** done
 **Fase:** 15 — Simulação de Visibilidade
 
 #### Contexto
@@ -1413,6 +1420,235 @@ As cinco primeiras são desta spec em relação ao que ela mesma previa; as duas
 
 #### Dependências
 - SPEC-001 (crawler), SPEC-002 (OpenRouter), SPEC-011 (fila — a simulação roda como job, em fila própria; ver divergência 4)
+
+---
+
+## FASE 16 — Servidor MCP para Agentes de IA
+
+---
+
+### SPEC-023 — Servidor MCP: Transporte, Autenticação e Limites
+
+**Status:** done
+**Fase:** 16 — Servidor MCP para Agentes de IA
+
+#### Contexto
+A Fase 13 deixou a ferramenta chamável por script. Quem escreve o conteúdo hoje, porém, é um modelo — dentro do Claude Code, do Claude Desktop, do Cursor ou de um agente próprio do usuário —, e um modelo não lê a OpenAPI no meio da tarefa: ele lê **descrições de tool**. Esta spec descreve a borda que apresenta as análises no formato que o agente entende (Model Context Protocol), com uma chave única no `.env` como autenticação, e com os limites que existem porque a resposta de uma tool **ocupa o contexto de quem chamou**.
+
+#### Histórias de Usuário
+- Como usuário, quero que o meu agente de IA avalie o texto que ele acabou de escrever antes de eu publicá-lo, sem que eu precise copiar e colar nada na tela.
+- Como usuário, quero plugar o GEO Analyzer no meu cliente MCP com uma linha de configuração.
+- Como usuário que roda o app em um servidor da minha rede, quero que o endpoint MCP exija uma chave.
+- Como usuário, não quero que uma tool devolva 300 páginas de resultado e consuma a janela de contexto que o agente usaria para corrigir o meu texto.
+
+#### Critérios de Aceitação
+
+**CA-023.1 — Dois transportes, um servidor**
+- **stdio:** `make mcp` (`python -m geo_analyzer.mcp_server`) fala MCP por stdin/stdout, para clientes que lançam o processo
+- **Streamable HTTP:** com `MCP_ENABLED=true` (default), o processo web monta o mesmo servidor em `POST /mcp`
+- O catálogo de tools, os schemas e o comportamento são **idênticos** nos dois transportes; nenhuma tool existe só em um deles
+- `MCP_ENABLED=false` não monta `/mcp` e não altera nada em `/api/v1` nem na UI
+
+> **Nota de implementação:** os dois transportes recebem o mesmo objeto de servidor, montado uma vez a partir dos recursos do `bootstrap` (engine, repositórios, gateway de LLM). Duas montagens — uma por transporte — seriam duas listas de tools a manter em dia, e a divergência apareceria como "a tool existe no Claude Desktop e não existe no meu script", que é o tipo de bug que o usuário relata e ninguém reproduz. O processo stdio **não** sobe worker embutido, mesmo com `RUN_EMBEDDED_WORKER=true`: ele é lançado e morto pelo cliente MCP a cada sessão, e um worker que assume job e desaparece no meio deixaria o lease vencendo por 5 minutos a cada vez que o agente fechasse.
+
+**CA-023.2 — Autenticação por chave única no `.env`**
+- `MCP_API_KEY` definida: toda chamada ao transporte HTTP exige `Authorization: Bearer <chave>` **ou** `X-API-Key: <chave>`; comparação com `secrets.compare_digest`
+- Chave ausente ou errada → `401` no formato da CA-015.7 (`{"error":"unauthorized","message":"..."}`)
+- `MCP_API_KEY` vazia **e** `APP_HOST` de loopback (`127.0.0.1`, `::1`, `localhost`): `/mcp` é montado sem autenticação, como `/api/v1` da CA-015.1
+- `MCP_API_KEY` vazia **e** `APP_HOST` fora de loopback: `/mcp` **não é montado**; a subida registra o motivo no log e o painel de saúde (CA-020.x) exibe "MCP desabilitado: defina MCP_API_KEY para expor o servidor na rede"
+- O transporte **stdio** não exige chave
+
+> **Nota de implementação:** a chave do MCP é separada de `API_KEY` de propósito. São dois públicos com vidas diferentes — a chave da API vai para o CI do usuário e a do MCP para o arquivo de configuração de um cliente de desktop —, e revogar uma sem derrubar a outra é o caso comum. Aceitar os dois cabeçalhos é concessão ao ecossistema: `Authorization: Bearer` é o que a maioria dos clientes MCP já sabe mandar, `X-API-Key` é o que o resto deste produto usa, e exigir só um deles transformaria a integração em suporte. No stdio a chave não protege nada: quem lança o processo já tem a máquina e o `.env` na mão, e pedi-la ali só produziria erro de configuração sem nenhum ganho — por isso a recusa de montar o HTTP sem chave é restrita ao bind que a rede alcança, e é uma recusa, não um aviso: servir análise, histórico e disparo de crawl para a rede inteira é pior que não servir.
+
+**CA-023.3 — Identificação e instruções do servidor**
+- `initialize` responde `serverInfo` com `name: "geo-analyzer"` e a versão do pacote
+- O campo `instructions` do handshake traz, em até 15 linhas: o que o produto mede, que o GEO Score é um **proxy heurístico** (CA-001.5b), e a orientação de chamar `geo_guide` antes da primeira análise
+- As capacidades anunciadas são `tools` (com `listChanged: false`); a v1 **não** expõe `resources` nem `prompts`
+
+> **Nota de implementação:** `instructions` é o único texto que o cliente injeta sem que o agente peça, e é por isso que ele carrega a ressalva do proxy em vez de vender a ferramenta: se o rótulo aparecesse só dentro das respostas, o primeiro número já teria sido lido como "nota de visibilidade" antes da explicação. `resources` e `prompts` ficam de fora da v1 porque o suporte entre clientes é desigual e tudo que eles entregariam — catálogo de critérios, roteiro de revisão — já está nas tools `geo_list_criteria` e `geo_guide`, que todo cliente sabe chamar.
+
+**CA-023.4 — Classes de tool e anotações**
+- Toda tool declara `title`, descrição, `inputSchema` e `outputSchema`
+- Anotações obrigatórias por classe:
+
+| Classe | Tools | Anotações | Efeito |
+|---|---|---|---|
+| Leitura local | `geo_guide`, `geo_list_criteria` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` | Nenhum: texto fixo e catálogo |
+| Análise | `geo_analyze_text`, `geo_recommendations`, `geo_compare_texts` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` | Pode chamar o LLM; não grava nada |
+| Análise com rede | `geo_analyze_url` | `readOnlyHint: true`, `openWorldHint: true` | Baixa uma página de fora |
+| Consulta ao histórico | `geo_get_job`, `geo_get_job_results`, `geo_history` | `readOnlyHint: true`, `idempotentHint: true`, `openWorldHint: false` | Só lê o banco |
+| Escrita | `geo_start_site_analysis`, `geo_benchmark` | `readOnlyHint: false`, `idempotentHint: false`, `openWorldHint: true` | Enfileira job e faz crawl |
+| Custosa | `geo_simulate_visibility` | `readOnlyHint: false`, `idempotentHint: false`, `openWorldHint: true` | Dezenas de chamadas de LLM pagas |
+
+- Nenhuma tool recebe `destructiveHint: true`: o MCP não exclui job, página, webhook, anotação nem simulação
+
+> **Nota de implementação:** a anotação é o que faz o cliente pedir confirmação antes de executar, e é por isso que ela é critério de aceitação e não detalhe de registro. `geo_analyze_url` é `readOnly` **e** `openWorld` ao mesmo tempo sem contradição: não muda estado nenhum do produto, mas faz o servidor do usuário bater em um host de terceiro — quem aprova a chamada precisa saber disso. A ausência de tool destrutiva é escolha: apagar coisa é da tela, onde existe uma pessoa olhando, e um agente que decide limpar o histórico "para reduzir ruído" não teria como ser desfeito.
+
+**CA-023.5 — Erros que o agente consegue corrigir**
+- Erro de **uso** (texto vazio, formato inválido, `job_id` inexistente, critério desconhecido, job não concluído) volta como resultado de tool com `isError: true`, o código da CA-015.7 em `structuredContent.error` e uma mensagem que diz **o que fazer** ("o job ainda está em `crawling`; chame `geo_get_job` até `status=completed`")
+- Erro de **protocolo** (argumento fora do schema, não autenticado, rate limit) volta como erro JSON-RPC ou como o status HTTP correspondente
+- Tool inexistente volta como resultado com `isError: true`: é o SDK oficial que decide isso, e a distinção não muda nada para o agente — o nome errado é dele, e a lista certa está em `tools/list`
+- Falha de LLM **não** é erro: a tool responde com os valores heurísticos e `warnings` explicando a degradação (premissa global 8)
+- `500` do servidor devolve mensagem fixa, sem traceback, caminho de arquivo ou SQL; o detalhe fica no log
+
+> **Nota de implementação:** a divisão existe porque os dois erros têm leitores diferentes. O erro JSON-RPC é lido pelo **cliente** e some do contexto; o `isError` entra no contexto do **modelo**, que pode agir. Mandar "job não concluído" como erro de protocolo faria o agente desistir ou repetir a mesma chamada; mandá-lo como resultado com a próxima ação escrita faz ele esperar e tentar de novo. É a mesma razão de a mensagem de erro ser imperativa aqui e descritiva na API: lá quem lê é um humano com o README aberto.
+
+**CA-023.6 — Orçamento de contexto (limites duros)**
+
+| Limite | Variável | Default | Comportamento ao estourar |
+|---|---|---|---|
+| Tamanho do texto de entrada | `MCP_MAX_TEXT_CHARS` | `20000` | Trunca e devolve `truncated: true` com a contagem original |
+| Páginas por resposta | `MCP_MAX_RESULT_PAGES` | `20` | Pagina por `offset`/`limit` e devolve `omitted_pages: N` |
+| Evidências por critério | — | `5` | Corta as menos relevantes e informa o total |
+| Chamadas por minuto (HTTP) | `MCP_RATE_LIMIT` | `60` | `429` com `Retry-After`; `0` desliga o limite |
+
+- Todo corte é **declarado no payload**; nenhuma resposta é truncada em silêncio
+- O rate limit usa a mesma janela deslizante da CA-015.9, em balde próprio por IP de origem, independente do balde de `/api/v1`; o transporte stdio é isento
+
+> **Nota de implementação:** o corte é spec e não detalhe porque o consumidor é diferente do da API. O JSON de `/api/v1` cai em um `jq`; o de uma tool cai na janela de contexto do agente, e uma resposta de 200 mil caracteres não é "mais completa" — ela consome justamente o espaço em que o modelo escreveria a correção, e em alguns clientes derruba a sessão. Declarar o corte é o que evita o pior desfecho: um agente concluindo "o site tem 20 páginas" porque foi isso que coube na resposta. O stdio é isento do rate limit pelo mesmo motivo de não pedir chave — limitar um processo que o cliente lançou e que só ele alcança protegeria o usuário dele mesmo.
+
+**CA-023.7 — Seleção de tools expostas**
+- `MCP_TOOLS` (vazio = todas, exceto as de classe custosa) aceita lista de nomes separados por vírgula; nome desconhecido impede a subida com erro legível, como as demais validações de configuração (CA-005.2)
+- `MCP_ALLOW_SIMULATION=false` (default) não expõe `geo_simulate_visibility`
+- A tool não exposta não aparece em `tools/list` e, se chamada, volta como erro de protocolo
+
+> **Nota de implementação:** a lista existe para cortar contexto, não para controlar acesso — doze descrições de tool são tokens em toda conversa do usuário, e quem só quer medir rascunho pode ficar com três. A simulação sai de fábrica fora por ser a única funcionalidade do produto que **gasta dinheiro por chamada**: na tela ela tem a confirmação de custo da CA-022.7 e um humano lendo o orçamento, e um agente que a descobre sozinha no meio de uma tarefa não tem nem uma coisa nem outra.
+
+**CA-023.8 — Observabilidade**
+- Cada chamada registra, em log estruturado (SPEC-017): nome da tool, duração em ms, resultado (`ok`/`erro`/`degradado`), transporte e se houve corte
+- Métricas (SPEC-018, quando `METRICS_ENABLED=true`): `geo_mcp_tool_calls_total{tool,outcome}` e histograma de latência por tool
+- Nenhum label carrega URL, texto analisado ou chave; o mascaramento de segredos da CA-017.4 vale também para esta borda
+
+**CA-023.9 — Configuração documentada**
+- O README ganha a seção "Servidor MCP", com o bloco pronto para `claude_desktop_config.json` (stdio) e para `.mcp.json` (HTTP com `Authorization`), além de `make mcp`
+- A documentação diz, em uma linha, o que o agente **não** faz: não apaga nada, não publica nada e não reescreve o texto por conta própria
+
+#### Restrições Técnicas
+- SDK oficial `mcp` (extra `[mcp]` do `pyproject.toml`); nenhuma implementação própria de JSON-RPC
+- `interface/mcp/`: `server.py` (montagem e catálogo), `tools/` (uma tool por arquivo), `guide.py` (texto fixo), `budget.py` (cortes), `security.py` (chave)
+- **Nenhuma migração nova:** o MCP não tem tabela própria; o que ele grava, grava pelos casos de uso que já existem
+- Nenhuma tool fala com repositório, `httpx` ou OpenRouter diretamente — só com casos de uso e queries da camada de aplicação
+- Tool que depende da fila (`geo_start_site_analysis`, `geo_benchmark`, `geo_simulate_visibility`) consulta `worker_health` antes de responder e inclui aviso quando não há heartbeat de worker nos últimos 60s (CA-005.8)
+- O texto recebido pelas tools de análise **não** é persistido nem logado; o que entra no log é o tamanho e o hash
+
+> **Nota de implementação (aviso de worker):** a tool que enfileira responde `202`-equivalente e volta na hora, como a API. A diferença é que, no stdio, quem chamou pode ser o único processo vivo do produto — o agente enfileira, o cliente fecha e nada roda. Por isso o aviso de worker ausente vai na resposta da própria tool, e não só no painel: sem ele o agente anuncia "análise iniciada" para um job que não começará.
+
+#### Dependências
+- SPEC-001, SPEC-005, SPEC-011, SPEC-015 (formato de erro e rate limit), SPEC-017, SPEC-018
+
+---
+
+### SPEC-024 — Tools de Análise GEO e Guia para o Agente
+
+**Status:** done
+**Fase:** 16 — Servidor MCP para Agentes de IA
+
+#### Contexto
+O que o agente do usuário precisa é responder, durante a escrita, a três perguntas: *este texto está otimizado para ser citado?*, *o que falta, por ordem de impacto?* e *a minha reescrita melhorou ou piorou?*. Esta spec descreve as tools que respondem a isso com o **mesmo motor da tela** — nenhum critério reimplementado, nenhum peso reatribuído — e a tool de instrução que diz ao agente como usá-las sem cair na armadilha óbvia de inventar estatística para subir o score.
+
+#### Histórias de Usuário
+- Como usuário, quero pedir ao meu agente "mede o GEO deste rascunho" e receber score, critérios reprovados e evidências.
+- Como usuário, quero que o agente saiba por onde começar, e não que teste as doze tools até acertar.
+- Como usuário, quero que o agente compare a versão nova com a antiga e me diga se melhorou de verdade.
+- Como usuário, quero que o agente **nunca** acrescente uma estatística ou uma citação que eu não tenha.
+
+#### Critérios de Aceitação
+
+**CA-024.1 — `geo_guide`: a tool que instrui o agente**
+- Entrada: `topic` opcional (`visao_geral` | `criterios` | `fluxo` | `limites` | `ranking` | `honestidade`); ausente devolve a visão geral com o índice dos demais tópicos
+- Saída: texto fixo, sem LLM, sem banco e sem rede, cobrindo obrigatoriamente:
+  1. **Fluxo recomendado:** `geo_guide` → `geo_analyze_text` → `geo_recommendations` → reescrita feita pelo próprio agente → `geo_compare_texts`
+  2. **O que o GEO Score é e não é:** proxy heurístico do produto, 0–100, sem equivalente no paper; não é posição em motor generativo nem probabilidade de citação (CA-001.5b)
+  3. **Os 8 critérios pontuáveis**, com o Δ PAWC medido no estudo, e os **4 informativos de SEO**, que **não** entram no score (CA-001.4)
+  4. **Ressalvas que mudam a prioridade:** `authoritative_tone` tem significância contestada pelo próprio paper; `unique_words` (+6,2%) é classificado como não-performante; `easy_to_understand` e `technical_terms` se tensionam e não devem ser maximizados juntos (CA-008.6)
+  5. **Efeito do ranking:** conteúdo já em 1º ou 2º lugar pode **perder** visibilidade com estas otimizações (−30,3% em Cite Sources, §5.2); o agente deve perguntar a posição antes de recomendar agressivamente
+  6. **Proibição de fabricar:** nenhuma aspas, estatística, número, citação, fonte, autor ou instituição que não esteja no texto original ou em fonte que o usuário forneceu; faltando o dado, usar **placeholder marcado** (`[INSERIR ESTATÍSTICA COM FONTE]`) e dizer que dado buscar (CA-008.5)
+  7. **Custo e efeito de cada tool:** quais chamam LLM, quais fazem rede, quais enfileiram job, qual gasta dinheiro
+- O texto é versionado junto com o catálogo de critérios: mudança de peso, de perfil ou de critério atualiza o guia no mesmo commit
+
+> **Nota de implementação:** o guia é texto fixo, e não gerado por LLM, porque ele é **contrato**: um guia inferido mudaria de conselho entre duas chamadas e nada o impediria de recomendar o que a CA-008.5 proíbe. O item 6 é o motivo de a tool existir: o caminho mais curto para subir `statistics_addition` é escrever um número convincente, todo modelo encontra esse caminho sozinho, e nenhuma descrição de tool isolada tem onde dizer que ele está proibido. O item 5 é o segundo: sem ele, o agente otimiza com entusiasmo a página que já é a primeira resposta do Google e piora a situação do usuário com números do próprio paper como justificativa.
+
+**CA-024.2 — `geo_list_criteria`: o catálogo**
+- Entrada: `weight_profile` opcional (default: `WEIGHT_PROFILE` do servidor)
+- Saída, por critério: `name`, `kind` (`pontuavel` | `antipadrao` | `informativo`), `weight` no perfil pedido, `paper_delta` (ex.: `+42,6%`), `paper_note` (ressalva quando houver) e o que a heurística mede
+- Os cinco perfis (`geral`, `factual`, `opiniao_debate`, `juridico_governo`, `sociedade_historia`) são listados com seus pesos (CA-001.5c)
+- Critério informativo vem com `weight: null` e `in_score: false`
+
+**CA-024.3 — `geo_analyze_text`: medir um rascunho**
+- Entrada: `text` (obrigatório), `format` (`markdown` | `html` | `plain`, default `markdown`), `title`, `url` e `weight_profile` opcionais, `use_llm` (`auto` | `nunca`, default `auto`)
+- Saída: `geo_score`, `badge`, `score_type`, `score_disclaimer`, `word_count`, `criteria[]` com `score`, `passed`, `details` e até 5 evidências, `informative[]` em bloco separado, `warnings[]` e `llm_used[]`
+- `use_llm: auto` usa o LLM nos 4 critérios subjetivos quando há `OPENROUTER_API_KEY`; sem chave ou com falha, mantém a heurística e avisa (premissa global 8); `use_llm: nunca` força o caminho determinístico
+- **Nada é gravado** em `jobs`, `pages` ou `criterion_results`; o cache de LLM (CA-002.5) continua valendo
+- A saída traz `not_measurable[]`: critérios que o **formato** da entrada não permite medir, com o motivo
+- Texto acima de `MCP_MAX_TEXT_CHARS` é truncado com `truncated: true`
+
+> **Nota de implementação (o que o formato decide):** `PageContent` não conhece HTML — é a infraestrutura que extrai —, então os três formatos entram pelo mesmo caminho: `html` pelo extrator da Fase 1, `markdown` por um adaptador novo que converte títulos, listas e links em `Heading`/`Link`/`list_items`, e `plain` como texto puro. Isso importa porque `cite_sources` (peso alto, +27,7% no paper) é medido por **link externo**: em texto puro, uma URL solta ainda é reconhecida, mas um `[1]` de bibliografia não vira fonte, e o critério iria a zero sem que faltasse nada ao conteúdo. Devolver zero ali seria pior que não medir — o agente passaria a inserir links para fechar um gap que não existe —, por isso ele sai em `not_measurable` com o motivo, e **fora** do score, no mesmo espírito do bloco informativo da CA-001.4. `schema_markup`, `metadata_quality` e `content_structure` seguem a mesma regra nos formatos que não os carregam.
+
+**CA-024.4 — `geo_analyze_url`: medir uma página publicada**
+- Entrada: `url` (obrigatória), `weight_profile` e `use_llm` opcionais
+- Baixa **uma** página pela mesma política da CA-001.2 (SSRF, `RESPECT_ROBOTS_TXT`, `CRAWL_TIMEOUT_SECS`, `CRAWLER_USER_AGENT`) e devolve o payload da CA-024.3, com os informativos de SEO preenchidos
+- Não cria job, não descobre sitemap e não segue link
+- URL bloqueada pela política, download falho ou robots proibindo → `isError: true` com o código da CA-015.7 e o motivo em texto
+
+**CA-024.5 — `geo_recommendations`: o que fazer, por ordem de impacto**
+- Entrada: `text`+`format`, **ou** `url`, **ou** `job_id`+`page_url`; mais `current_rank` opcional (1–5 ou ausente = desconhecido) e `weight_profile`
+- Saída: `recommendations[]` ordenadas por impacto em **pontos de GEO Score** (peso × gap), cada uma com `criterion`, `impact_points`, `effort` (`baixo`|`medio`|`alto`), `paper_delta`, `paper_note`, `evidence[]` e `how_to` descritivo
+- `estimated_score`: recálculo de `calculate_geo_score()` com os critérios recomendados elevados ao alvo, nunca soma de ganhos isolados, rotulado como estimativa (CA-008.3)
+- `rank_warning` conforme a CA-008.4, inclusive o aviso de perda para rank 1–2
+- Critérios informativos de SEO em bloco separado, nunca misturados ao plano GEO (CA-008.1)
+- Quando falta dado no texto, a recomendação traz **placeholder marcado** e o tipo de dado a buscar; nenhuma recomendação contém número, aspas, fonte ou instituição que não esteja no original (CA-008.5)
+- A tool **não** devolve texto reescrito
+
+> **Nota de implementação:** a tool reusa `build_action_plan` da Fase 8 — a mesma função que monta a tela —, e por isso herda de graça a ordenação por pontos, a tensão da CA-008.6 e os rótulos do paper. O que ela não reusa é a reescrita: quem chamou já é um modelo de texto melhor que o `OPENROUTER_MODEL` do servidor, e devolver prosa gerada aqui pagaria tokens do usuário duas vezes para entregar uma redação pior. O diagnóstico vai completo o bastante para o agente reescrever: critério, gap, evidência que reprovou, esforço e o que seria aceitável no lugar do dado que falta.
+
+**CA-024.6 — `geo_compare_texts`: a reescrita melhorou?**
+- Entrada: `before`, `after`, `format` e `weight_profile`; os dois textos passam pela mesma avaliação
+- Saída: score de cada versão, `delta` total, `by_criterion[]` com ganhos e **regressões** explícitas, e `verdict` em uma linha
+- `unverified_additions[]`: percentuais, anos, trechos entre aspas e URLs presentes em `after` e ausentes em `before`, que não sejam placeholder marcado — exatamente a guarda da CA-008.5, aplicada como verificação
+- `unverified_additions` não vazio → `verdict` começa por "verificar antes de publicar", qualquer que seja o ganho de score
+- O delta é rotulado como variação do proxy heurístico, nunca como ganho de visibilidade (CA-001.5b)
+
+> **Nota de implementação:** esta é a tool que fecha o laço com a decisão de não reescrever. A guarda anti-fabricação da Fase 8 valida a sugestão **do produto**; aqui ela valida o texto **do agente**, que é exatamente onde o risco mudou de lugar quando a reescrita saiu de escopo. Um ganho de 18 pontos acompanhado de três estatísticas que apareceram do nada não é um bom resultado, e o veredito diz isso primeiro — o número vem depois, porque é ele que o agente tenderia a reportar sozinho ao usuário.
+
+**CA-024.7 — Tools de site: enfileirar e ler**
+- `geo_start_site_analysis(url, auto_select=true, weight_profile?)` → `{job_id, status, next: "geo_get_job"}`; mesma validação de URL e mesmo caso de uso da CA-015.2
+- `geo_get_job(job_id)` → status, contadores e avisos, como a CA-015.3
+- `geo_get_job_results(job_id, offset?, limit?, max_score?, only_failed_criteria?, with_criteria?)` → páginas com score e critérios, cortadas por `MCP_MAX_RESULT_PAGES`, com `total_pages` e `omitted_pages`
+- Job não concluído → `isError` com `job_not_completed` e a instrução de consultar `geo_get_job` (CA-015.5)
+- `max_score` (teto, não piso: "as páginas abaixo de 70") e `only_failed_criteria` existem para o agente pedir só o que vai corrigir; `with_criteria: false` devolve apenas score e critérios reprovados
+
+> **Nota de implementação:** os filtros são o que torna a tool usável em um site de verdade. Sem eles, "analise meu site e corrija o pior" exige despejar 100 páginas no contexto para descartar 90; com eles, o agente pede as abaixo de 50 e recebe o que vai mesmo editar. É a mesma informação da API, com a pergunta feita do lado certo.
+
+**CA-024.8 — Tools de histórico e benchmark**
+- `geo_history(site, limit?)` → execuções do domínio, score médio, deltas e alerta de regressão (SPEC-007)
+- `geo_benchmark(url, competitors[], query?)` → enfileira o benchmark competitivo da SPEC-009 e devolve `benchmark_id`; a leitura do andamento é feita por `geo_get_job` sobre os jobs que ele criou
+- Ambas respeitam `MCP_MAX_RESULT_PAGES` e declaram o corte
+
+**CA-024.9 — `geo_simulate_visibility`: a métrica do paper, sob confirmação**
+- Exposta apenas com `MCP_ALLOW_SIMULATION=true` (CA-023.7)
+- Chamada sem `confirm: true` devolve **somente o orçamento**: número de chamadas, teto de tokens, modelo, modelo juiz e rubricas ativas — nunca executa
+- Com `confirm: true`, enfileira a simulação (CA-022.7) e devolve `simulation_id`
+- Sem `OPENROUTER_API_KEY`, recusa com explicação: é a única funcionalidade do produto sem fallback heurístico (CA-022.7)
+- Todo resultado carrega o rótulo da CA-022.8: "engine simulada: `<modelo>`. Não é medição do Perplexity, ChatGPT Search ou Google AI Overviews"
+
+> **Nota de implementação:** a confirmação em duas chamadas repete o estado `draft` da CA-022.7 em vez de um parâmetro booleano solto, porque o orçamento precisa ser **lido** antes de ser aceito. Um `confirm: true` no primeiro tiro faria o agente aprovar em nome do usuário uma conta que nenhum dos dois viu; separando as chamadas, o orçamento entra no contexto e o cliente MCP pede aprovação para a segunda — que é o mesmo desenho da tela, com a pessoa olhando o número antes do botão.
+
+**CA-024.10 — Honestidade em toda resposta**
+- Todo payload que contém score traz `score_type: "proxy_heuristico"` e `score_disclaimer` (CA-001.5b), como o export JSON e a API
+- Nenhum número do paper é arredondado, recalculado ou atribuído a critério diferente do da Tabela 1 (premissa global 9)
+- Critério informativo de SEO nunca é somado ao GEO Score em nenhuma saída
+- Resposta com valor heurístico no lugar do veredito de LLM diz **em qual critério** isso aconteceu
+
+#### Restrições Técnicas
+- Doze tools na v1, com os nomes exatos desta spec; prefixo `geo_` em todas, porque o cliente mistura servidores no mesmo catálogo
+- Toda tool devolve `structuredContent` conforme o `outputSchema` **e** um resumo textual curto, para clientes que só mostram texto
+- Nome de tool, descrição e schema são testados: um teste de contrato falha se uma tool perder descrição, anotação, `outputSchema` ou entrada no guia
+- `geo_analyze_text`, `geo_recommendations` e `geo_compare_texts` não tocam a rede além do LLM; `geo_analyze_url`, `geo_start_site_analysis`, `geo_benchmark` e `geo_simulate_visibility` são as únicas de mundo aberto
+- O adaptador de Markdown vive em `infrastructure/http/` ao lado do extrator de HTML, e é função pura testável sem rede
+- As saídas são montadas pelas queries existentes (`build_action_plan`, `build_history`, `build_dashboard`, `build_simulation_report`); nenhuma tool formata score por conta própria
+
+#### Dependências
+- SPEC-023 (transporte e limites), SPEC-001, SPEC-002, SPEC-007, SPEC-008, SPEC-009, SPEC-011, SPEC-015, SPEC-022
 
 ---
 

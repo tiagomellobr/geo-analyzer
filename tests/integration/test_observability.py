@@ -541,3 +541,33 @@ class TestPainelDeSaude:
     async def test_a_pagina_e_linkada_na_navegacao(self, client_sem_metricas: AsyncClient) -> None:
         pagina = await client_sem_metricas.get("/sobre-o-score")
         assert 'href="/system"' in pagina.text
+
+
+class TestPainelDoMcp:
+    """CA-023.2 e CA-023.8 — o painel diz se o `/mcp` está no ar."""
+
+    async def test_no_ar_lista_as_tools_servidas(self, client_sem_metricas: AsyncClient) -> None:
+        pagina = await client_sem_metricas.get("/system")
+
+        assert pagina.status_code == 200
+        assert "Servidor MCP" in pagina.text
+        assert "geo_guide" in pagina.text
+        assert "geo_simulate_visibility" not in pagina.text, "a tool paga fica fora por padrão"
+
+    async def test_sem_chave_na_rede_explica_o_motivo(
+        self,
+        settings: Settings,
+        jobs: InMemoryJobRepository,
+        pages: InMemoryPageRepository,
+        stats: StatsDuble,
+        worker: Worker,
+    ) -> None:
+        """O motivo só existia no log da subida, que ninguém reabre depois."""
+        exposto = settings_with(settings, APP_HOST="0.0.0.0")  # noqa: S104
+        app = _app(exposto, jobs, pages, stats, worker)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            pagina = await client.get("/system")
+
+        assert "defina MCP_API_KEY" in pagina.text
+        assert "geo_guide" not in pagina.text

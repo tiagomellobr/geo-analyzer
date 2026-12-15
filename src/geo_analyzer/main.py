@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from starlette.requests import Request
 from starlette.responses import Response
+from starlette.routing import Route
 
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
 from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
@@ -40,12 +41,15 @@ from geo_analyzer.interface.api.errors import (
 )
 from geo_analyzer.interface.api.ratelimit import SlidingWindowLimiter
 from geo_analyzer.interface.deadline import within
+from geo_analyzer.interface.mcp import asgi as mcp_asgi
+from geo_analyzer.interface.mcp.catalog import select_tools
+from geo_analyzer.interface.mcp.runtime import open_context as open_mcp_context
 from geo_analyzer.interface.observability import http_metrics_middleware
 from geo_analyzer.interface.observability import router as metrics_router
 from geo_analyzer.interface.secret_reveal import OneShotSecrets
 from geo_analyzer.interface.web import routes as web_routes
 from geo_analyzer.observability import tracing
-from geo_analyzer.settings import Settings, get_settings
+from geo_analyzer.settings import MCP_SDK_MISSING, ConfigError, Settings, get_settings
 from geo_analyzer.version import app_version as _app_version
 from geo_analyzer.worker import Worker
 
@@ -62,7 +66,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     log_config(settings, process="web")
     warn_if_exposed(settings)
 
-    async with open_runtime(settings) as runtime:
+    async with AsyncExitStack() as stack:
+        runtime = await stack.enter_async_context(open_runtime(settings))
         # Depois do runtime: o tracing instrumenta o app e o engine, e os dois
         # precisam existir. Sem `OTLP_ENDPOINT` a chamada nao faz nada (CA-019.2).
         tracing.configure_tracing(settings, app=app, engine=runtime.engine)
@@ -87,6 +92,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.system_stats = runtime.stats
         app.state.simulation_repository = runtime.simulations
         app.state.host_resolver = SystemHostResolver()
+
+        # CA-023.1: o transporte HTTP do MCP vive dentro da web. Sobe depois do
+        # runtime porque as tools usam os mesmos repositorios, e so sobe quando a
+        # configuracao permite (chave definida, ou host de loopback).
+        if settings.mcp_http_enabled:
+            await stack.enter_async_context(_open_mcp(app, settings, runtime))
+        elif settings.MCP_ENABLED:
+            logger.warning("MCP HTTP nao montado: %s", settings.mcp_disabled_reason)
 
         worker_task: asyncio.Task[None] | None = None
         if settings.RUN_EMBEDDED_WORKER:
@@ -160,6 +173,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.webhook_repository = None
     app.state.webhook_dispatcher = None
     app.state.simulation_repository = None
+    app.state.mcp_manager = None
+    app.state.mcp_rate_limiter = None
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> JSONResponse:
@@ -204,12 +219,85 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.middleware("http")(http_metrics_middleware)
 
+    if settings.mcp_http_enabled:
+        # CA-023.1/CA-023.2: `Route` exato e nao `mount`, porque um mount
+        # redireciona `/mcp` para `/mcp/` com 307 e clientes de MCP nao
+        # reenviam o corpo do POST depois do redirecionamento. A rota so existe
+        # quando a configuracao permite: sem chave, o caminho responde 404, que
+        # e a resposta honesta de um transporte que nao esta no ar.
+        app.state.mcp_rate_limiter = SlidingWindowLimiter(limit=settings.MCP_RATE_LIMIT)
+        app.router.routes.append(
+            Route(
+                mcp_asgi.MCP_PATH,
+                endpoint=mcp_asgi.McpEndpoint(
+                    manager=lambda: app.state.mcp_manager,
+                    settings=settings,
+                    limiter=app.state.mcp_rate_limiter,
+                ),
+                methods=mcp_asgi.MCP_METHODS,
+                name="mcp",
+            )
+        )
+
     app.include_router(metrics_router)
     app.include_router(api_v1.router)
     app.include_router(api_routes.router)
     app.include_router(web_routes.router)
 
     return app
+
+
+class _StateQueue:
+    """Acorda o worker embutido, se houver um, olhando `app.state` na hora.
+
+    Lido a cada chamada, e nao capturado na subida: o MCP monta antes de o
+    worker existir (e continua montado quando ele nao existe), e guardar `None`
+    deixaria toda analise iniciada pelo agente esperando o proximo poll.
+    """
+
+    def __init__(self, app: FastAPI) -> None:
+        self._app = app
+
+    def notify(self) -> None:
+        worker = getattr(self._app.state, "worker", None)
+        if worker is not None:
+            worker.notify()
+
+
+@asynccontextmanager
+async def _open_mcp(app: FastAPI, settings: Settings, runtime: Any) -> AsyncIterator[None]:
+    """Sobe o servidor MCP e o gerenciador de sessao do transporte HTTP.
+
+    `manager.run()` precisa estar ativo enquanto o processo atende: e ele quem
+    mantem as sessoes e as tasks de leitura de cada stream. Fora do lifespan o
+    primeiro `POST /mcp` falharia com "Task group is not initialized".
+    """
+    # Import tardio: `server.py` e o unico modulo que toca o SDK do MCP, que e
+    # um extra. Importado no topo, quem instalou so o basico nao subiria nem a
+    # tela (CA-023.1).
+    try:
+        from geo_analyzer.interface.mcp.server import build_server as build_mcp_server
+    except ModuleNotFoundError as exc:  # pragma: no cover - depende do ambiente
+        raise ConfigError(MCP_SDK_MISSING) from exc
+
+    async with open_mcp_context(runtime, queue=_StateQueue(app)) as ctx:
+        specs = select_tools(
+            settings.mcp_tool_names,
+            allow_simulation=settings.MCP_ALLOW_SIMULATION,
+        )
+        manager = mcp_asgi.build_manager(build_mcp_server(ctx, specs))
+        async with manager.run():
+            app.state.mcp_manager = manager
+            logger.info(
+                "MCP HTTP montado em %s com %d tools: %s",
+                mcp_asgi.MCP_PATH,
+                len(specs),
+                ", ".join(spec.name for spec in specs),
+            )
+            try:
+                yield
+            finally:
+                app.state.mcp_manager = None
 
 
 async def _probe(app: FastAPI) -> WorkerHealth:

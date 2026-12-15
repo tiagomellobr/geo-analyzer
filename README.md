@@ -17,7 +17,7 @@ Sem login, sem contas, sem planos — você instala e roda tudo.
 [Escolhendo as páginas](#escolhendo-as-páginas) ·
 [Simulação de visibilidade](#simulação-de-visibilidade-a-métrica-do-paper) ·
 [Rodando em um servidor](#rodando-em-um-servidor) · [Expondo em um servidor](#expondo-em-um-servidor) ·
-[API local](#api-local-apiv1) · [Webhooks](#webhooks) ·
+[API local](#api-local-apiv1) · [Servidor MCP](#servidor-mcp-para-agentes-de-ia) · [Webhooks](#webhooks) ·
 [Usando a interface por curl](#usando-a-interface-pela-linha-de-comando-curl) ·
 [Health check](#health-check) ·
 [Backup e restauração](#backup-e-restauração) · [Atualizando](#atualizando) ·
@@ -158,6 +158,8 @@ deve querer mexer:
 | `SIM_JUDGE_MODEL` | vazio | Modelo que pontua as 7 rubricas subjetivas. Vazio = o mesmo de `OPENROUTER_MODEL` |
 | `API_KEY` | vazia | Chave exigida pela [API `/api/v1`](#api-local-apiv1). Vazia = API sem autenticação (uso em `localhost`) |
 | `API_RATE_LIMIT` | `120` | Requisições por minuto, por IP, na API |
+| `MCP_API_KEY` | vazia | Chave do [servidor MCP](#servidor-mcp-para-agentes-de-ia) em `/mcp`. Vazia = `/mcp` só sobe em `127.0.0.1` |
+| `MCP_ALLOW_SIMULATION` | `false` | `true` deixa o agente disparar a simulação paga |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warning` ou `error` |
 | `LOG_FORMAT` | `pretty` | `pretty` (legível) ou `json` (uma linha JSON por evento, para coletores) |
 | `METRICS_ENABLED` | `false` | `true` expõe `GET /metrics` no formato Prometheus ([observabilidade](#observabilidade)) |
@@ -251,6 +253,10 @@ escolhendo pelo menos uma:
 Defina também `API_KEY` no `.env`. Ela protege a [API `/api/v1`](#api-local-apiv1) — toda
 chamada passa a exigir o cabeçalho `X-API-Key` —, mas **não** a interface web: sem uma das
 proteções acima, a interface continua aberta.
+
+Defina `MCP_API_KEY` no mesmo `.env` se você usa o [servidor MCP](#servidor-mcp-para-agentes-de-ia).
+Sem ela, o `/mcp` **não é montado** quando o bind é alcançável pela rede — o transporte fica fora do
+ar em vez de atender sem chave, e o motivo aparece no `/system` e no log da subida.
 
 Se o app subir com `APP_HOST=0.0.0.0` e `API_KEY` vazia, ele registra na subida:
 
@@ -697,6 +703,115 @@ curl -si -X POST "$APP/api/v1/jobs" \
 
 Sem a chave, duas chamadas criam duas análises — a deduplicação de 5 minutos é do formulário da
 tela (clique duplo), e um script que pede duas análises de propósito recebe duas.
+
+---
+
+## Servidor MCP (para agentes de IA)
+
+A API REST é para um script que você escreve. O **servidor MCP** é para o assistente que já está
+aberto na sua frente: com ele configurado, você pede "mede esse rascunho antes de eu publicar" e o
+agente chama o GEO Analyzer, recebe o score, os critérios reprovados e o plano de ação — sem copiar
+texto de uma janela para outra, e sem inventar número, porque quem pontua é o produto.
+
+São **12 tools**, as mesmas em qualquer cliente:
+
+| Tool | O que faz | Custo |
+|---|---|---|
+| `geo_guide` | Explica fluxo, critérios, limites e o que não afirmar. **É a primeira chamada.** | nada |
+| `geo_list_criteria` | Os critérios e os pesos do perfil escolhido | nada |
+| `geo_analyze_text` | Pontua um rascunho (Markdown, HTML ou texto puro), sem publicar nada | até 4 chamadas de IA |
+| `geo_analyze_url` | Pontua uma página já publicada | 1 download + até 4 chamadas de IA |
+| `geo_recommendations` | O plano de ação priorizado por impacto | o mesmo da análise |
+| `geo_compare_texts` | Antes × depois, com delta por critério e fatos não verificáveis | o dobro da análise |
+| `geo_start_site_analysis` | Enfileira a análise de um site inteiro | crawl, rodado pelo worker |
+| `geo_get_job` | Andamento de uma análise | nada |
+| `geo_get_job_results` | Páginas de uma análise concluída, em janela | nada |
+| `geo_history` | Histórico de um domínio | nada |
+| `geo_benchmark` | Cria um benchmark e enfileira os concorrentes | crawl de cada site |
+| `geo_simulate_visibility` | A métrica do paper, com engine generativa de verdade | **paga**; fora do catálogo por padrão |
+
+**O que o agente não faz por estas tools:** não apaga job, página, anotação ou webhook; não publica
+nada; e **não reescreve o seu texto** — reescrever é com ele, com o plano de ação na mão; a
+ferramenta mede. Nenhuma tool é destrutiva.
+
+### Configuração
+
+| Variável | Default | O que faz |
+|---|---|---|
+| `MCP_ENABLED` | `true` | Liga o transporte HTTP em `/mcp` |
+| `MCP_API_KEY` | vazio | Chave do MCP. **Obrigatória para expor na rede** |
+| `MCP_RATE_LIMIT` | `60` | Chamadas por minuto, por IP (`0` desliga) |
+| `MCP_MAX_TEXT_CHARS` | `20000` | Teto do texto de entrada; acima disso a resposta vem com `truncated: true` |
+| `MCP_MAX_RESULT_PAGES` | `20` | Páginas por resposta de `geo_get_job_results` |
+| `MCP_TOOLS` | vazio | Lista separada por vírgula para servir só algumas tools; nome errado impede a subida |
+| `MCP_ALLOW_SIMULATION` | `false` | Libera a única tool que gasta dinheiro |
+
+Com `MCP_API_KEY` vazia o `/mcp` **só sobe em bind de loopback** (`APP_HOST=127.0.0.1`), aberto,
+como a API REST sem `API_KEY`. Com `APP_HOST` alcançável pela rede e sem chave, a rota não é montada
+e o `/system` explica o motivo — porque `/mcp` entrega análise, histórico e disparo de crawl.
+
+### Cliente de desktop (stdio)
+
+O cliente lança o processo e fala por stdin/stdout. Não precisa de chave: quem lança o processo já
+tem o `.env`. Em `claude_desktop_config.json` (ou equivalente):
+
+```json
+{
+  "mcpServers": {
+    "geo-analyzer": {
+      "command": "/caminho/para/geo-analyzer/.venv/bin/python",
+      "args": ["-m", "geo_analyzer.mcp_server"],
+      "env": { "DATABASE_URL": "postgresql+asyncpg://geo:geo@127.0.0.1:5432/geo_analyzer" }
+    }
+  }
+}
+```
+
+Esse processo **não roda o worker**: ele vive enquanto o cliente estiver aberto. As tools que
+enfileiram avisam na resposta quando nenhum worker deu sinal nos últimos 60 s — deixe `make worker`
+ou o app (`RUN_EMBEDDED_WORKER=true`) no ar para as análises de site andarem.
+
+Para testar na mão, sem cliente nenhum:
+
+```bash
+make mcp
+```
+
+### Cliente por HTTP (`/mcp`)
+
+O mesmo servidor sobe dentro do app web. Em `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "geo-analyzer": {
+      "type": "http",
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": { "Authorization": "Bearer SUA_MCP_API_KEY" }
+    }
+  }
+}
+```
+
+`X-API-Key` também é aceito, para quem já tem um script configurado com a chave da API REST. Chave
+ausente ou errada devolve `401`, e requisição com `Origin` de outro site devolve `403` — um site
+aberto no seu navegador não fala com o `localhost` da sua máquina.
+
+### O que esperar das respostas
+
+Toda tool responde no mesmo envelope: um `summary` de uma linha (é o primeiro bloco de texto que o
+modelo lê), os dados tipados em `data`, e — quando o uso está errado — `error`, `message` e
+`next_step`, com o mesmo vocabulário de erro da API REST (`invalid_request`, `not_found`,
+`job_not_completed`). Recusa chega marcada como erro no protocolo, não como sucesso com corpo vazio.
+
+Todo corte é declarado: texto truncado traz a contagem original, listagens trazem `total_pages` e
+`omitted_pages`, e evidências vêm no máximo 5 por critério, com o total ao lado. Sem
+`OPENROUTER_API_KEY` no servidor, os 4 critérios subjetivos saem por heurística e a resposta diz em
+quais — degradação declarada, não erro.
+
+E a ressalva de sempre, que o servidor manda no próprio `initialize`: o **GEO Score é um proxy
+heurístico de conteúdo, não é medição de citação real**. Nem o produto nem o agente podem afirmar
+que uma página foi citada.
 
 ---
 

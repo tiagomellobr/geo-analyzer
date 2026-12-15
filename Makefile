@@ -10,7 +10,7 @@ UV          := $(shell command -v uv 2>/dev/null)
 MIN_PY      := 3.12
 COMPOSE     := docker compose
 
-.PHONY: help install check-python check-venv db-check db-up db-down db-logs migrate migration dev run worker test test-unit lint format typecheck check reset-db cleanup
+.PHONY: help install check-python check-venv db-check db-up db-down db-logs migrate migration dev run worker mcp test test-unit lint format typecheck check reset-db cleanup
 
 help: ## Lista os alvos disponiveis
 	@echo "GEO Analyzer — alvos disponiveis:"
@@ -40,10 +40,10 @@ check-python: ## Verifica se existe Python >= 3.12 (dispensado com uv, que baixa
 install: check-python ## Cria o venv e instala as dependencias
 	@if [ -n "$(UV)" ]; then \
 		echo ">> uv detectado: instalando Python $(MIN_PY) e dependencias"; \
-		uv venv --clear --python $(MIN_PY) $(VENV) && uv pip install --python $(VENV)/bin/python -e ".[dev]"; \
+		uv venv --clear --python $(MIN_PY) $(VENV) && uv pip install --python $(VENV)/bin/python -e ".[dev,mcp]"; \
 	else \
 		echo ">> uv ausente: usando venv + pip"; \
-		python3 -m venv $(VENV) && $(PY) -m pip install -U pip && $(PY) -m pip install -e ".[dev]"; \
+		python3 -m venv $(VENV) && $(PY) -m pip install -U pip && $(PY) -m pip install -e ".[dev,mcp]"; \
 	fi
 	@echo ">> pronto. Proximo passo: make db-up (ou seu PostgreSQL) e make migrate"
 
@@ -86,6 +86,9 @@ run: check-venv ## Sobe o app em modo servidor (APP_HOST/APP_PORT do .env)
 
 worker: check-venv ## Roda o worker em processo separado (use com RUN_EMBEDDED_WORKER=false)
 	@$(PY) -m geo_analyzer.worker
+
+mcp: check-venv ## Roda o servidor MCP por stdio (para Claude Desktop, Claude Code, Cursor)
+	@$(PY) -m geo_analyzer.mcp_server
 
 test: check-venv ## Roda todos os testes
 	@$(VENV)/bin/pytest
