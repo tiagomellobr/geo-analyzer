@@ -125,7 +125,7 @@ def _split_by_host(
             continue
 
         host = (urlsplit(normalized).hostname or "").lower()
-        if not _same_site(host, site_host):
+        if not url_policy.same_site(host, site_host):
             off_site.append((url, OFF_SITE_REASON))
             continue
 
@@ -136,20 +136,3 @@ def _split_by_host(
         kept.append(normalized)
 
     return tuple(kept), tuple(off_site)
-
-
-def _same_site(host: str, site_host: str) -> bool:
-    """`host` pertence ao site informado?
-
-    `www.` nao define um site: `www.exemplo.com` e `exemplo.com` sao o mesmo dono, e
-    e comum o usuario digitar um enquanto o sitemap lista o outro. Por isso a
-    raiz e o host sem `www.`, e vale ela ou qualquer subdominio dela. O corte e
-    no ponto: `evilexemplo.com` e `exemplo.com.evil.net` continuam fora.
-    """
-    root = _without_www(site_host.lower())
-    host = host.lower()
-    return bool(host) and (host == root or host.endswith("." + root))
-
-
-def _without_www(host: str) -> str:
-    return host[4:] if host.startswith("www.") and host.count(".") >= 2 else host

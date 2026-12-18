@@ -48,6 +48,7 @@ from geo_analyzer.interface.deps import (
     get_queue_notifier,
     get_rec_status_repository,
     get_rewrite_repository,
+    get_robots_policy,
     get_schedule_repository,
     get_settings,
 )
@@ -66,6 +67,7 @@ from tests.doubles import (
     InMemoryRewriteSuggestionRepository,
     InMemoryScheduleRepository,
     StubResolver,
+    StubRobots,
 )
 
 SITE = "https://site.com/"
@@ -156,6 +158,12 @@ def idempotency() -> InMemoryIdempotencyKeys:
 
 
 @pytest.fixture
+def robots() -> StubRobots:
+    """`robots.txt` do site: libera tudo, salvo o que o teste barrar."""
+    return StubRobots()
+
+
+@pytest.fixture
 def pdf_cache(tmp_path: Path) -> PdfCache:
     """Cache de PDF isolado por teste: nada vai para o temporario do sistema."""
     return PdfCache(tmp_path / "pdf-cache")
@@ -174,6 +182,7 @@ def web_app(
     idempotency: InMemoryIdempotencyKeys,
     queue: SpyQueue,
     pdf_cache: PdfCache,
+    robots: StubRobots,
 ) -> FastAPI:
     """App com as portas trocadas por dublês: nenhuma rota toca o banco."""
     app = create_app(
@@ -195,6 +204,8 @@ def web_app(
     app.dependency_overrides[get_pdf_cache] = lambda: pdf_cache
     # resolver dublado por padrao: nenhum teste faz DNS de verdade
     app.dependency_overrides[get_host_resolver] = lambda: StubResolver()
+    # robots dublado: a inclusão manual de páginas (CA-006.6) consulta o site
+    app.dependency_overrides[get_robots_policy] = lambda: robots
     return app
 
 
@@ -500,6 +511,92 @@ async def test_submit_descarta_a_url_estranha_e_mantem_as_descobertas(
 
     assert response.status_code == 303
     assert jobs.jobs["j1"].pages_list == (urls[0],)
+
+
+async def test_add_pages_mostra_a_caixa_de_inclusao_manual(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    """CA-006.6: sitemap incompleto tem saida na propria tela de selecao."""
+    await _em_selecao(jobs, discovered=2)
+
+    corpo = (await web.get("/jobs/j1/select-pages")).text
+
+    assert 'action="/jobs/j1/add-pages"' in corpo
+    assert 'name="manual_urls"' in corpo
+
+
+async def test_add_pages_acrescenta_url_a_lista_e_ela_fica_selecionavel(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    await _em_selecao(jobs, discovered=2)
+
+    response = await web.post("/jobs/j1/add-pages", data={"manual_urls": f"{SITE}fora-do-sitemap"})
+
+    assert response.status_code == 200
+    assert f'value="{SITE}fora-do-sitemap"' in response.text
+    assert await jobs.list_discovered("j1") == [
+        f"{SITE}p0",
+        f"{SITE}p1",
+        f"{SITE}fora-do-sitemap",
+    ]
+
+    # e, adicionada, ela pode ser analisada como qualquer descoberta
+    enviado = await web.post("/jobs/j1/select-pages", data={"urls": [f"{SITE}fora-do-sitemap"]})
+    assert enviado.status_code == 303
+    assert jobs.jobs["j1"].pages_list == (f"{SITE}fora-do-sitemap",)
+
+
+async def test_add_pages_recusa_url_de_outro_site_e_explica(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    await _em_selecao(jobs, discovered=2)
+
+    response = await web.post("/jobs/j1/add-pages", data={"manual_urls": "https://outro.com/x"})
+
+    assert response.status_code == 400
+    assert "de outro site" in response.text
+    assert await jobs.list_discovered("j1") == [f"{SITE}p0", f"{SITE}p1"]
+
+
+async def test_add_pages_respeita_o_robots_do_site(
+    web: AsyncClient, jobs: InMemoryJobRepository, robots: StubRobots
+) -> None:
+    """CA-003.4: a inclusao manual nao e um atalho para o que o site barrou."""
+    await _em_selecao(jobs, discovered=1)
+    robots.blocked.add(f"{SITE}privado")
+
+    response = await web.post("/jobs/j1/add-pages", data={"manual_urls": f"{SITE}privado"})
+
+    assert response.status_code == 400
+    assert "robots.txt" in response.text
+    assert f"{SITE}privado" not in [url for url in await jobs.list_discovered("j1")]
+
+
+async def test_add_pages_vazio_pede_uma_url(web: AsyncClient, jobs: InMemoryJobRepository) -> None:
+    await _em_selecao(jobs, discovered=1)
+
+    response = await web.post("/jobs/j1/add-pages", data={"manual_urls": "  "})
+
+    assert response.status_code == 400
+    assert "Informe ao menos uma URL" in response.text
+
+
+async def test_add_pages_em_job_que_nao_espera_selecao_redireciona(
+    web: AsyncClient, jobs: InMemoryJobRepository
+) -> None:
+    await _em_selecao(jobs, discovered=2, selection=[f"{SITE}p0"])
+    await jobs.save(jobs.jobs["j1"].transition_to(JobStatus.CRAWLING))
+
+    response = await web.post("/jobs/j1/add-pages", data={"manual_urls": f"{SITE}nova"})
+
+    assert response.status_code == 303
+    assert await jobs.list_discovered("j1") == [f"{SITE}p0", f"{SITE}p1"]
+
+
+async def test_add_pages_de_job_inexistente(web: AsyncClient) -> None:
+    response = await web.post("/jobs/nao-existe/add-pages", data={"manual_urls": f"{SITE}x"})
+
+    assert response.status_code == 404
 
 
 async def test_submit_de_job_que_nao_espera_selecao_redireciona(
@@ -904,6 +1001,181 @@ async def test_export_pdf_e_download_valido(
     assert response.headers["content-type"] == "application/pdf"
     assert 'attachment; filename="geo-analyzer-j1.pdf"' in response.headers["content-disposition"]
     assert response.content.startswith(b"%PDF-")
+
+
+async def test_dashboard_tem_remocao_em_lote(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-001.11: caixas por linha, "marcar todas" e um envio só, com filtro junto."""
+    await _seed(jobs, pages)
+
+    corpo = (await web.get("/jobs/j1?filter=all&sort=url")).text
+
+    assert 'action="/jobs/j1/pages/delete"' in corpo
+    assert corpo.count('name="page_ids"') == 2
+    assert 'id="check-all"' in corpo and 'id="remove-selected"' in corpo
+    assert 'name="sort" value="url"' in corpo
+
+
+async def test_dashboard_de_job_em_andamento_nao_tem_remocao(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """Em job vivo os contadores são do worker e o laço ainda grava páginas."""
+    await _seed(jobs, pages, status=JobStatus.ANALYZING)
+
+    corpo = (await web.get("/jobs/j1")).text
+
+    assert 'name="page_ids"' not in corpo
+    assert 'id="remove-selected"' not in corpo
+
+
+async def test_remover_varias_paginas_de_uma_vez(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    activity: InMemoryActivityLog,
+) -> None:
+    """CA-001.11: um envio remove o lote inteiro e reconta o job uma vez só."""
+    await _seed(jobs, pages)
+
+    response = await web.post(
+        "/jobs/j1/pages/delete",
+        data={"page_ids": ["p1", "p2"], "filter": "all", "sort": "url", "page": 1},
+    )
+
+    assert response.status_code == 303
+    assert "removed=2" in response.headers["location"]
+    assert await pages.list_for_job("j1") == []
+    assert jobs.jobs["j1"].total_pages == 0
+    assert [entry.action for entry in activity.entries] == [
+        ActivityAction.PAGE_DELETED,
+        ActivityAction.PAGE_DELETED,
+    ]
+
+
+async def test_remover_pagina_apaga_recalcula_e_volta_para_o_filtro(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    activity: InMemoryActivityLog,
+) -> None:
+    """CA-001.11 ponta a ponta: some da tabela, contadores recontados, log escrito."""
+    await _seed(jobs, pages)
+
+    response = await web.post(
+        "/jobs/j1/pages/delete",
+        data={"page_ids": ["p1"], "filter": "red", "sort": "url", "page": 1},
+    )
+
+    assert response.status_code == 303
+    destino = response.headers["location"]
+    assert destino.startswith("/jobs/j1?")
+    assert "filter=red" in destino and "sort=url" in destino and "removed=1" in destino
+    assert await pages.get("p1") is None
+    assert jobs.jobs["j1"].total_pages == 1
+    assert [entry.action for entry in activity.entries] == [ActivityAction.PAGE_DELETED]
+
+    corpo = (await web.get(destino)).text
+    assert 'id="removed-notice"' in corpo
+    assert "/jobs/j1/pages/p1" not in corpo
+
+
+async def test_remover_refaz_o_alerta_de_regressao_do_job(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """CA-007.3 + CA-001.11: o alerta foi gravado na análise; removida a página
+    que o causou, ele não pode continuar anunciando a queda antiga."""
+    await _seed(jobs, pages)
+    anterior = await jobs.add(
+        Job(
+            id="j0",
+            url=SITE,
+            status=JobStatus.COMPLETED,
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+            finished_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+    )
+    await pages.add(Page(id="p0", job_id=anterior.id, url=f"{SITE}a", geo_score=76.5), [])
+    await jobs.save(
+        jobs.jobs["j1"].with_regression(
+            RegressionNote(
+                previous_job_id="j0",
+                previous_score=96.5,
+                current_score=66.5,
+                detected_at=datetime(2026, 2, 1, tzinfo=UTC),
+            )
+        )
+    )
+
+    await web.post("/jobs/j1/pages/delete", data={"page_ids": ["p2"]})
+
+    # p2 é a página com `fetch_error` (sem score): a média não muda, e com as
+    # duas execuções empatadas em 76,5 não há mais queda a anunciar.
+    assert jobs.jobs["j1"].regression_note is None
+
+
+async def test_remover_pagina_invalida_o_pdf_em_cache(
+    web: AsyncClient,
+    jobs: InMemoryJobRepository,
+    pages: InMemoryPageRepository,
+    pdf_cache: PdfCache,
+) -> None:
+    """Documento já renderizado não pode continuar mostrando a página removida."""
+    await _seed(jobs, pages)
+    await web.get("/jobs/j1/export?format=pdf")
+    assert pdf_cache.path_for("j1", detail=False).is_file()
+
+    await web.post("/jobs/j1/pages/delete", data={"page_ids": ["p1"]})
+
+    assert not pdf_cache.path_for("j1", detail=False).is_file()
+
+
+async def test_remover_sem_marcar_nada_mostra_erro_inline(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """Envio vazio não apaga nada e a tabela continua na tela."""
+    await _seed(jobs, pages)
+
+    response = await web.post("/jobs/j1/pages/delete", data={"filter": "all"})
+
+    assert response.status_code == 400
+    assert 'id="remove-error"' in response.text
+    assert "Marque ao menos uma página" in response.text
+    assert len(await pages.list_for_job("j1")) == 2
+
+
+async def test_remover_lote_ja_removido_explica_sem_apagar_nada(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    """Segundo envio da mesma aba: as páginas já saíram, e nada mais sai."""
+    await _seed(jobs, pages)
+
+    response = await web.post("/jobs/j1/pages/delete", data={"page_ids": ["sumiu"]})
+
+    assert response.status_code == 400
+    assert "já as removeu" in response.text
+    assert len(await pages.list_for_job("j1")) == 2
+
+
+async def test_remover_pagina_de_job_em_andamento_responde_409(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages, status=JobStatus.CRAWLING)
+
+    response = await web.post("/jobs/j1/pages/delete", data={"page_ids": ["p1"]})
+
+    assert response.status_code == 409
+    assert await pages.get("p1") is not None
+
+
+async def test_remover_pagina_de_job_inexistente_responde_404(
+    web: AsyncClient, jobs: InMemoryJobRepository, pages: InMemoryPageRepository
+) -> None:
+    await _seed(jobs, pages)
+
+    response = await web.post("/jobs/nao-existe/pages/delete", data={"page_ids": ["p1"]})
+
+    assert response.status_code == 404
 
 
 async def test_export_pdf_detalhado_tem_nome_e_cache_proprios(

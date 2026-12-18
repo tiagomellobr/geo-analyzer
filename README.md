@@ -334,6 +334,17 @@ A descoberta não tem limite: se o sitemap tem 5.000 URLs, as 5.000 são listada
 - o campo de busca filtra por trecho da URL (ex.: `/blog`), e "Selecionar tudo" marca o que cabe
   entre as URLs visíveis.
 
+### Faltou alguma página? Adicione à mão
+
+Muitos sites publicam um `sitemap.xml` incompleto, que não lista tudo. Na tela de seleção há a
+caixa **"Faltou alguma página? Adicionar URLs manualmente"**: cole uma URL por linha (ou só o
+caminho, como `/blog/post`) e elas entram na lista, selecionáveis como qualquer descoberta.
+
+A URL colada passa pelas mesmas checagens da descoberta, porque é o mesmo crawler que vai baixá-la:
+precisa ser do site analisado (`www.` e subdomínios valem), resolver para um endereço público e ser
+permitida pelo `robots.txt` do site. O que não passa volta na tela com o motivo, e o que passou
+continua na lista.
+
 Marcando **"Analisar automaticamente, sem escolher as páginas"** no formulário inicial, o app pula
 essa tela e analisa as primeiras `MAX_PAGES_PER_JOB` URLs na ordem de descoberta. É o modo para
 scripts e para quando você só quer um retrato rápido do site.
@@ -341,6 +352,29 @@ scripts e para quando você só quer um retrato rápido do site.
 A análise só começa depois do envio da seleção, então um job pode ficar em `selecting`
 indefinidamente — ele aparece na lista da página inicial como "aguardando seleção de páginas",
 com link para a tela de escolha.
+
+### Removendo páginas depois da análise
+
+Nem tudo que entrou no relatório interessa: página de login, carrinho, política de privacidade, ou
+a mesma página listada duas vezes com parâmetros diferentes. Enquanto elas estão ali, puxam a média
+do site para baixo e ocupam vaga no "top 5 oportunidades".
+
+No resultado da análise, cada linha da tabela de páginas tem uma caixa de seleção. Marque quantas
+quiser (a caixa do cabeçalho marca a tela inteira) e clique em **Remover selecionadas (n)** — vai
+tudo em um envio só, com uma confirmação só.
+
+A remoção é **definitiva**: saem as páginas, os scores por critério, as anotações, as sugestões de
+reescrita e o status das recomendações delas. Só uma nova análise as traz de volta.
+
+Depois de remover, a análise é refeita sobre o que sobrou: média, contadores, top 5, comparação,
+exports, relatório e o **alerta de regressão** passam a considerar só as páginas restantes — se a
+queda contra a execução anterior deixou de alcançar `REGRESSION_THRESHOLD`, o alerta some. As
+páginas que ficaram **não** são baixadas de novo: o score de uma página não depende das outras, e
+refazer o crawl gastaria rede e crédito de IA para chegar ao mesmo número. O PDF em cache é
+descartado na hora, para não continuar mostrando o que saiu.
+
+A remoção só aparece com a análise **terminada**: enquanto ela roda, os contadores são do worker e
+remover disputaria a escrita com ele.
 
 ---
 

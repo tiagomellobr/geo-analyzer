@@ -323,6 +323,18 @@ class PageRepository(Protocol):
         """
         ...
 
+    async def delete(self, job_id: str, page_id: str) -> bool:
+        """Remove a pagina **daquele** job e tudo que pende dela (CA-001.11).
+
+        Em cascata: resultados por criterio, notas, sugestoes de reescrita e
+        status de recomendacao caem com a pagina. True se ela existia.
+
+        O `job_id` faz parte da condicao, e nao so o `page_id`: a rota recebe os
+        dois da URL, e sem ele um id de pagina de outro job apagaria a pagina
+        errada e ainda devolveria sucesso para quem pediu.
+        """
+        ...
+
     async def exists(self, job_id: str, url: str) -> bool:
         """Evita reanalisar pagina ja processada quando um job e reassumido (CA-014.3)."""
         ...

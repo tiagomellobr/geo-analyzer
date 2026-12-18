@@ -151,3 +151,25 @@ def crawl_domain(url: str) -> str:
     decide o que fazer, porque um job sem host nao chega a ser baixado.
     """
     return (urlsplit(url).hostname or "").lower()
+
+
+def same_site(host: str, site_host: str) -> bool:
+    """`host` pertence ao site de `site_host`?
+
+    `www.` nao define um site: `www.exemplo.com` e `exemplo.com` sao o mesmo
+    dono, e e comum o usuario digitar um enquanto o sitemap lista o outro. Por
+    isso a raiz e o host sem `www.`, e vale ela ou qualquer subdominio dela. O
+    corte e no ponto: `evilexemplo.com` e `exemplo.com.evil.net` continuam fora.
+
+    Puro de proposito: a descoberta por sitemap e a inclusao manual de paginas
+    (CA-006.6) precisam do **mesmo** criterio. Duas copias seriam a forma mais
+    provavel de a borda manual aceitar um host que a descoberta recusa.
+    """
+    root = without_www(site_host.lower())
+    host = host.lower()
+    return bool(host) and bool(root) and (host == root or host.endswith("." + root))
+
+
+def without_www(host: str) -> str:
+    """O host sem o rotulo `www.`, quando sobra dominio depois dele."""
+    return host[4:] if host.startswith("www.") and host.count(".") >= 2 else host

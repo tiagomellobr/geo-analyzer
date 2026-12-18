@@ -202,6 +202,11 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
   - Home lista as 20 análises mais recentes; delete remove em CASCADE
   - _Critério:_ após delete, `pages` e `criterion_results` do job não existem mais
 
+- [x] **T-001.19** Implementar `POST /jobs/{id}/pages/delete` (remover páginas do resultado, em lote)
+  - `RemovePagesUseCase`: lote em um envio, só com job terminado (409 caso contrário), DELETE escopado ao `job_id`, `Job.recounted` ajustando `total_pages`/`processed_pages`, **alerta de regressão refeito** sobre o que sobrou (`DetectRegressionUseCase`, apagado quando a queda deixa de alcançar o limite), uma linha de log por página e invalidação do PDF em cache. No dashboard: caixa por linha, "marcar todas" com estado indeterminado, botão "Remover selecionadas (n)" desabilitado em zero, `confirm()` com a contagem, e filtro/ordenação/página de volta no redirect. Envio vazio ou lote já removido volta 400 com erro inline
+  - _Critério:_ CA-001.11 — 17 testes de unidade (`tests/unit/application/test_remove_page.py`), 2 de repositório (o CASCADE leva resultados, notas, reescritas e status; `page_id` de outro job devolve `False`), 11 de rota e 7 de JavaScript executado; no app real, job de 4 páginas (média 6,0, alerta de queda de 6,3 contra a execução anterior de 12,3) teve as duas piores removidas **em um envio**: ficou com 2 páginas, média 7,8, `total_pages` 4 → 2 na API e o alerta recalculado para 4,5 (12,3 → 7,8); removida também a terceira, a queda caiu abaixo de `REGRESSION_THRESHOLD=1` e o alerta sumiu da tela
+  - _Teste de mutação:_ o JavaScript da remoção é **executado** (`tests/integration/test_dashboard_remove_js.py` + `tests/js/dashboard_remove_driver.mjs`), na mesma mecânica da T-006.4: a tela é renderizada pelo app, o `<script>` recortado dela roda em `node` sobre um DOM mínimo, e o teste afirma contador, botão desabilitado, estado indeterminado do "marcar todas" e o `confirm()` que cancela o envio. Sem `node` no PATH, é pulado
+
 > **Fase 1 concluída** — verificado em 2026-12-07: 398 testes passando (380 sem banco,
 > 18 marcados `db`), `ruff` e `mypy --strict` limpos em 72 arquivos de `src/`.
 > O app sobe contra PostgreSQL real (`/healthz` → `{"status":"ok","db":"ok"}`) e
@@ -570,6 +575,10 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 - [x] **T-006.7** Atualizar SSE e stepper para 5 passos com redirect automático
   - Stepper: Descobrindo → Selecionando → Baixando → Analisando → Pronto (`pending` virou rótulo de status, não passo); evento `redirect` quando o job **para** em `selecting`, e o stream fecha
   - _Critério:_ CA-006.5 — `test_sse_manda_o_cliente_para_a_selecao_de_paginas` recebe `event: redirect` com a URL da tela; no `curl -N` real, a sequência foi `discovering` → `selecting` → `event: redirect`
+
+- [x] **T-006.8** Implementar `POST /jobs/{id}/add-pages` (inclusão manual de páginas)
+  - `AddPagesUseCase`: valida cada URL colada pela política de SSRF (CA-001.2), pelo mesmo-site (`url_policy.same_site`, extraído da descoberta para não haver duas cópias do critério) e pelo `robots.txt` (CA-003.4); grava as aprovadas em `job_discovered_urls` e devolve cada recusada com o motivo. Caixa `<details>` na tela de seleção, que reabre com as novas já na lista. `RobotsGate` montado no lifespan da web (`app.state.robots_policy`)
+  - _Critério:_ CA-006.6 — 13 testes de unidade (`tests/unit/application/test_add_pages.py`) e 7 de rota: URL de outro site e URL barrada pelo `robots.txt` não entram em `job_discovered_urls`, caminho solto vira URL do site, repetida não duplica, inválida não derruba as boas, e a página adicionada à mão passa pelo `POST /select-pages` como qualquer descoberta
 
 > **Fase 6 concluída** — verificada em 2026-12-08: 698 testes passando (586 → 698), `ruff` e
 > `mypy --strict` limpos em 85 arquivos, `alembic check` sem drift, head único
@@ -1596,12 +1605,12 @@ Atualize a linha da fase ao começar e ao terminar; o contador de tasks reflete 
 | Tasks | Spec | Fase | Critérios cobertos |
 |---|---|---|---|
 | T-000.1 – T-000.7 | — (fundação) | 0 | Pré-requisito de todas |
-| T-001.1 – T-001.18 (inclui 4b, 4c, 5b, 5c) | SPEC-001 | 1 | CA-001.1 – CA-001.10, CA-001.5b, CA-001.5c |
+| T-001.1 – T-001.19 (inclui 4b, 4c, 5b, 5c) | SPEC-001 | 1 | CA-001.1 – CA-001.11, CA-001.5b, CA-001.5c |
 | T-002.1 – T-002.6 | SPEC-002 | 2 | CA-002.1 – CA-002.7 |
 | T-003.1 – T-003.4 | SPEC-003 | 3 | CA-003.1 – CA-003.4 |
 | T-004.1 – T-004.6 | SPEC-004 | 4 | CA-004.1 – CA-004.3 |
 | T-005.1 – T-005.8 | SPEC-005 | 5 | CA-005.1 – CA-005.9 |
-| T-006.1 – T-006.7 | SPEC-006 | 6 | CA-006.1 – CA-006.5 |
+| T-006.1 – T-006.8 | SPEC-006 | 6 | CA-006.1 – CA-006.6 |
 | T-007.1 – T-007.6 | SPEC-007 | 7 | CA-007.1 – CA-007.4 |
 | T-008.1 – T-008.7 (inclui 4b) | SPEC-008 | 8 | CA-008.1 – CA-008.6 |
 | T-009.1 – T-009.7 | SPEC-009 | 9 | CA-009.1 – CA-009.4 |

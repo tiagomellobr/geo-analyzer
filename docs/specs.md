@@ -182,12 +182,26 @@ geo_score = soma_ponderada × (1 − 0.09 × severidade_stuffing)
 - `GET /` — lista as 20 análises mais recentes com links contextuais
 - `POST /jobs/{job_id}/delete` — exclusão com `ON DELETE CASCADE` em `pages` e `criterion_results`
 
+**CA-001.11 — Remoção de página do resultado**
+- Nem tudo que o crawler baixou interessa no relatório: página de login, carrinho, política de privacidade, URL duplicada que o sitemap listou com parâmetros diferentes. Enquanto ela está no job, puxa a média do site e aparece no "top 5 oportunidades" como se fosse conteúdo a melhorar
+- `POST /jobs/{job_id}/pages/delete` — caixa por linha na tabela do dashboard, "marcar todas" no cabeçalho e um botão **"Remover selecionadas (n)"**: a curadoria é feita olhando a tabela inteira ("essas quatro não são conteúdo"), e uma remoção por vez custaria uma confirmação e um recálculo por linha para chegar no mesmo lugar. O `job_id` faz parte da condição do DELETE: um `page_id` de outro job não apaga a página errada
+- Envio sem nenhuma caixa marcada volta com erro inline e a tabela na tela, como a seleção de páginas; o botão já nasce desabilitado com zero marcadas. Id que sumiu entre abrir a tela e enviar (outra aba removeu) **não** impede a remoção dos outros do lote; com o lote inteiro já removido, a tela explica isso em vez de dizer que removeu
+- A remoção é **definitiva**. A página sai do banco e leva junto, por `ON DELETE CASCADE`, os resultados por critério, as notas (CA-010.1), as sugestões de reescrita (CA-008.2) e o status das recomendações (CA-010.2). Foi a escolha em vez de uma flag `excluded` porque média, contadores, top 5, comparação (CA-007.2), PDF, benchmark, exports e API leem todos das linhas que existem: apagando, os números se corrigem sozinhos, e não há um filtro novo para alguém esquecer em um desses lugares e mostrar um total inconsistente
+- Só com a análise **terminada** (`completed`, `failed` ou `cancelled`). Em job vivo `total_pages`/`processed_pages` são do worker e o laço de análise ainda pode gravar a página de novo: remover no meio disputaria a escrita com ele e mostraria progresso andando para trás. O botão não existe nesse caso, e o POST responde 409
+- Os contadores do job acompanham (`Job.recounted`): `total_pages` é o tamanho da seleção, e mantê-lo faria o job dizer "50 páginas" com 49 no banco — a API e o histórico repetiriam o número errado
+- **A análise do job é refeita sobre o que sobrou.** Média, contadores e top 5 já saem das páginas a cada abertura da tela, mas o alerta de regressão (CA-007.3) foi *gravado* no fim da análise: sem recalculá-lo, o job continuaria anunciando uma queda apurada com a página removida dentro. O alerta é recalculado contra a mesma execução anterior, no mesmo `save` da recontagem, e **apagado** quando a queda deixa de alcançar `REGRESSION_THRESHOLD`. As páginas que sobraram não são baixadas de novo: o score de uma página não depende das outras, e refazer o crawl gastaria rede e crédito de IA para chegar ao mesmo número
+- O webhook `regression.detected` (CA-016.2) **não** é redisparado: ele anuncia o fim de uma análise, e remover página é curadoria do operador, não execução nova
+- O PDF do job em cache é invalidado (CA-004.2): documento já renderizado não pode continuar mostrando a página que saiu
+- Cada página removida vira uma linha no log de atividade (CA-010.4), com a URL gravada nos detalhes, porque depois dela não há mais de onde tirá-la
+- A volta é para o dashboard com o filtro, a ordenação e a página da tabela que o usuário estava vendo, e um aviso confirmando a remoção
+
 #### Restrições Técnicas
 - Rotas HTML em `interface/web/`; nenhuma regra de negócio em handler
 - Extração de conteúdo com `selectolax` (fallback `BeautifulSoup + lxml`); sitemap com `lxml.etree`
 - Tabelas iniciais (migração `0001_initial`): `jobs`, `pages`, `criterion_results` — **sem coluna `user_id`**
 - IDs de job e página: `uuid4` como `TEXT`/`UUID`
 - Formulários POST usam `POST` + redirect (padrão POST-redirect-GET); **sem token CSRF**, pois não há sessão (ver nota de exposição na SPEC-005)
+- A remoção de página da CA-001.11 não precisa de migração: as FKs de `criterion_results`, `page_notes`, `rewrite_suggestions` e `recommendation_status` para `pages` já são `ON DELETE CASCADE` desde as migrações `0001`, `0006` e `0008`
 
 #### Dependências
 - Nenhuma
@@ -538,9 +552,18 @@ pending → discovering → selecting → crawling → analyzing → completed |
 - O estado é emitido antes do redirect, com `awaiting_selection: true` no payload: a tela de progresso fica correta mesmo se o cliente ignorar o evento. Sem JavaScript, ela mostra um link para a tela de seleção
 - O evento **não** é emitido para job com `auto_select` nem para job cuja seleção já foi enviada: a condição é a parada, não o status
 
+**CA-006.6 — Inclusão manual de páginas**
+- Nem todo site publica um `sitemap.xml` completo: é comum ele listar só parte das páginas, e sem uma entrada manual o que ficou de fora nunca entraria na análise
+- `POST /jobs/{job_id}/add-pages`: a tela de seleção tem uma caixa onde o usuário cola URLs (uma por linha; vírgula também separa) e elas são acrescentadas a `job_discovered_urls`, na mesma tabela e com a mesma semântica das descobertas — gravadas ali, a seleção da CA-006.3 as aceita sem nenhuma exceção de código
+- Caminho solto (`/blog/post`) é completado com a origem do job: quem está olhando a lista de URLs do próprio site cola o caminho, e exigir o `https://` inteiro só transformaria o envio em erro de digitação
+- A URL digitada **não** é privilegiada. Passa pelas mesmas três checagens da descoberta, porque é o mesmo crawler que vai baixá-la: política de URL e SSRF com DNS resolvido (CA-001.2), mesmo site do job (`www.` e subdomínios contam; `evilexemplo.com` não), e `robots.txt` do site (CA-003.4). Sem isso, a caixa de texto seria o caminho mais curto do produto para baixar o que o site pediu para não baixar
+- URL recusada não derruba o envio: as aprovadas entram e cada recusada volta com o motivo em texto (outro site, robots.txt, inválida, repetida). URL repetida não duplica a linha
+- Só vale enquanto o job espera a seleção. Depois do crawl começar, `pages_list` já está gravada e acrescentar uma URL descoberta não mudaria o que será baixado — daria ao usuário a impressão de ter incluído uma página que o job ignora; o envio redireciona para o progresso ou para o resultado
+
 #### Restrições Técnicas
 - Migração `0004_discovered_pages` — tabela `job_discovered_urls(id, job_id FK jobs ON DELETE CASCADE, url, position, discovered_at)` + `UNIQUE(job_id, url)` + índice em `(job_id)`; colunas `pages_list JSONB NULL` e `auto_select BOOLEAN NOT NULL DEFAULT false` em `jobs`. Leva o número `0004` (reservado para esta fase) e encadeia depois do head da vez, `0016_worker_heartbeats`
 - `pages_list` precisa de `JSONB(none_as_null=True)` no modelo: sem isso o SQLAlchemy grava o JSON `'null'` em vez de SQL NULL, e o `pages_list IS NOT NULL` da fila dos prontos passaria a valer para todo job em `selecting`
+- A inclusão manual (CA-006.6) não precisa de schema: as URLs entram em `job_discovered_urls` pelo mesmo `add_discovered`, idempotente por `(job_id, url)`. O `robots.txt` que ela consulta vem de `app.state.robots_policy`, um `RobotsGate` com cache por origem montado no lifespan da web — sem porta montada e com `RESPECT_ROBOTS_TXT` ligado, a URL é recusada
 - `jobs.status` é `varchar(32)`, não um ENUM do PostgreSQL: `discovering`, `selecting` e `queued_domain_limit` não exigem DDL. O que o banco precisa garantir é largura; as transições válidas são regra de domínio (`ALLOWED_TRANSITIONS`)
 
 #### Dependências

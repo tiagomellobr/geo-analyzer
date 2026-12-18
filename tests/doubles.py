@@ -444,6 +444,15 @@ class InMemoryPageRepository:
     async def list_for_job(self, job_id: str) -> Sequence[Page]:
         return [page for page in self.pages.values() if page.job_id == job_id]
 
+    async def delete(self, job_id: str, page_id: str) -> bool:
+        """Apaga a pagina **daquele** job; os resultados caem junto, como o CASCADE."""
+        page = self.pages.get(page_id)
+        if page is None or page.job_id != job_id:
+            return False
+        del self.pages[page_id]
+        self.results.pop(page_id, None)
+        return True
+
     async def results_for_page(self, page_id: str) -> dict[CriterionName, CriterionResult]:
         return dict(self.results.get(page_id, {}))
 
@@ -604,6 +613,18 @@ class StubResolver:
     async def resolve(self, host: str) -> tuple[str, ...]:
         self.calls.append(host)
         return self._ips.get(host, self._default)
+
+
+class StubRobots:
+    """`RobotsPolicy` com lista de URLs barradas; o resto passa."""
+
+    def __init__(self, blocked: Sequence[str] = ()) -> None:
+        self.blocked = {url.rstrip("/") for url in blocked}
+        self.calls: list[str] = []
+
+    async def allows(self, url: str) -> bool:
+        self.calls.append(url)
+        return url.rstrip("/") not in self.blocked
 
 
 class InMemoryBenchmarkRepository:

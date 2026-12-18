@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from geo_analyzer.application.use_cases.add_pages import RejectedUrl
 from geo_analyzer.domain.entities.job import Job
 
 
@@ -33,6 +34,10 @@ class SelectPagesView:
     """`MAX_PAGES_PER_JOB`: o badge da CA-006.3 e o teto do contador."""
     error: str | None = None
     """Mensagem inline de selecao vazia (CA-006.3)."""
+    added: tuple[str, ...] = ()
+    """URLs que o envio manual acabou de acrescentar (CA-006.6)."""
+    rejected: tuple[RejectedUrl, ...] = ()
+    """URLs manuais recusadas, com o motivo, para a tela explicar cada uma."""
 
     @property
     def discovered_count(self) -> int:
@@ -55,6 +60,8 @@ def build_select_pages(
     limit: int,
     selected: Sequence[str] | None = None,
     error: str | None = None,
+    added: Sequence[str] = (),
+    rejected: Sequence[RejectedUrl] = (),
 ) -> SelectPagesView:
     """Monta a view.
 
@@ -66,6 +73,10 @@ def build_select_pages(
     volta com erro.
     """
     limit = max(0, limit)
+    # Pagina recem-adicionada a mao vem marcada: foi o usuario que a digitou,
+    # desmarcada ela pareceria ter sido ignorada pelo envio.
+    if selected is None and added and len(discovered) > limit:
+        selected = list(added)[:limit]
     if selected is not None:
         checked = set(selected)
     elif len(discovered) <= limit:
@@ -81,4 +92,6 @@ def build_select_pages(
         ),
         limit=limit,
         error=error,
+        added=tuple(added),
+        rejected=tuple(rejected),
     )

@@ -39,6 +39,49 @@
   </p>
   {% endif %}
 
+  {% if view.added %}
+  <p role="status"
+     class="mt-4 rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">
+    <strong>{{ view.added | length }}</strong> página(s) adicionada(s) à lista.
+  </p>
+  {% endif %}
+
+  {% if view.rejected %}
+  <div role="alert" class="mt-4 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+    <p><strong>{{ view.rejected | length }}</strong> URL(s) não entraram:</p>
+    <ul class="mt-1 list-disc space-y-0.5 pl-5">
+      {% for item in view.rejected %}
+      <li class="break-all"><code>{{ item.url }}</code> — {{ item.message }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  {#
+    CA-006.6: sitemap incompleto é comum, e sem esta caixa as páginas que ele
+    não lista ficariam fora da análise. O formulário é separado do de seleção
+    (um <form> não aninha outro) e aponta para a mesma tela, que reabre com as
+    novas URLs já na lista.
+  #}
+  <details class="mt-4 rounded-md border border-slate-200 bg-slate-50 p-4"{% if view.rejected %} open{% endif %}>
+    <summary class="cursor-pointer text-sm font-medium text-slate-800">
+      Faltou alguma página? Adicionar URLs manualmente
+    </summary>
+    <form method="post" action="/jobs/{{ view.job.id }}/add-pages" class="mt-3">
+      <label class="block text-sm text-slate-600" for="manual-urls">
+        Uma URL por linha. Caminhos como <code>/blog/post</code> também valem.
+        Só páginas de <strong>{{ view.job.url }}</strong>, e o robots.txt do site continua valendo.
+      </label>
+      <textarea id="manual-urls" name="manual_urls" rows="4"
+                placeholder="https://exemplo.com/pagina-fora-do-sitemap&#10;/blog/outro-post"
+                class="mt-2 w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-sm"></textarea>
+      <button type="submit"
+              class="mt-2 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700">
+        Adicionar páginas
+      </button>
+    </form>
+  </details>
+
   <form id="select-form" method="post" action="/jobs/{{ view.job.id }}/select-pages" class="mt-6">
     <div class="flex flex-wrap items-center gap-3 border-b border-slate-200 pb-4">
       <label class="flex-1 min-w-48">

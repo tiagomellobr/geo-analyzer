@@ -33,6 +33,22 @@
 
   {% with job = view.job %}{% include "_job_banners.html" %}{% endwith %}
 
+  {% if removed_count %}
+  {# CA-001.11: confirma a remoção na volta do POST, já com os números refeitos. #}
+  <p id="removed-notice" role="status"
+     class="mt-4 rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">
+    {{ removed_count }} página(s) removida(s) da análise. Média, contadores, top 5, alerta de
+    regressão e relatório já refletem só o que sobrou.
+  </p>
+  {% endif %}
+
+  {% if remove_error %}
+  <p id="remove-error" role="alert"
+     class="mt-4 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-900">
+    {{ remove_error }}
+  </p>
+  {% endif %}
+
   {% if view.regression %}
   {# CA-007.3: queda de REGRESSION_THRESHOLD pontos ou mais contra a execução anterior. #}
   <div id="regression" role="alert"
@@ -150,9 +166,29 @@
     </span>
   </nav>
 
+  {#
+    CA-001.11: a curadoria é feita olhando a tabela inteira ("essas quatro não são
+    conteúdo"), então a remoção é em lote — marque as páginas e remova de uma vez.
+    O <form> envolve a tabela porque as caixas e o botão são do mesmo envio; só
+    existe com a análise terminada, e GET nunca apaga.
+  #}
+  {% set pode_remover = view.job.status.is_terminal and view.pages %}
+  {% if pode_remover %}
+  <form id="remove-form" method="post" action="/jobs/{{ view.job.id }}/pages/delete"
+        onsubmit="return confirmarRemocao();">
+  <input type="hidden" name="filter" value="{{ view.badge_filter }}">
+  <input type="hidden" name="sort" value="{{ view.sort }}">
+  <input type="hidden" name="page" value="{{ view.page }}">
+  {% endif %}
+
   <table class="mt-3 w-full overflow-hidden rounded-lg border border-slate-200 bg-white text-sm">
     <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
       <tr>
+        {% if pode_remover %}
+        <th class="w-8 px-4 py-2">
+          <input id="check-all" type="checkbox" aria-label="Marcar todas as páginas desta tela">
+        </th>
+        {% endif %}
         <th class="px-4 py-2">Página</th>
         <th class="px-4 py-2">Palavras</th>
         <th class="px-4 py-2">Score</th>
@@ -162,6 +198,12 @@
     <tbody class="divide-y divide-slate-200">
       {% for page in view.pages %}
       <tr>
+        {% if pode_remover %}
+        <td class="px-4 py-2">
+          <input class="remove-page" type="checkbox" name="page_ids" value="{{ page.id }}"
+                 aria-label="Marcar {{ page.url }} para remover">
+        </td>
+        {% endif %}
         <td class="max-w-md truncate px-4 py-2">
           <a class="underline" href="/jobs/{{ view.job.id }}/pages/{{ page.id }}">{{ page.title or page.url }}</a>
           {% if page.fetch_error %}
@@ -186,6 +228,20 @@
     </tbody>
   </table>
 
+  {% if pode_remover %}
+  <div class="mt-3 flex flex-wrap items-center gap-3">
+    <button id="remove-selected" type="submit" disabled
+            class="rounded-md border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 disabled:opacity-50 enabled:hover:border-rose-300 enabled:hover:text-rose-700">
+      Remover selecionadas (<span id="remove-count">0</span>)
+    </button>
+    <span class="text-xs text-slate-500">
+      Remover é definitivo: saem os scores por critério, as anotações e as reescritas das páginas
+      marcadas. Só uma nova análise as traz de volta.
+    </span>
+  </div>
+  </form>
+  {% endif %}
+
   {% if view.page_count > 1 %}
   <nav class="mt-3 flex flex-wrap gap-1 text-xs">
     {% for numero in range(1, view.page_count + 1) %}
@@ -197,4 +253,50 @@
   </nav>
   {% endif %}
 </section>
+{% if view.job.status.is_terminal and view.pages %}
+<script>
+  // Contador e "marcar todas" da remoção em lote (CA-001.11). O botão fica
+  // desabilitado com zero marcadas: um envio vazio só voltaria com erro.
+  const caixasRemover = Array.from(document.querySelectorAll(".remove-page"));
+  const botaoRemover = document.getElementById("remove-selected");
+  const contagemRemover = document.getElementById("remove-count");
+  const marcarTodas = document.getElementById("check-all");
+
+  const marcadasRemover = () => caixasRemover.filter((caixa) => caixa.checked);
+
+  function atualizarRemocao() {
+    const total = marcadasRemover().length;
+    contagemRemover.textContent = total;
+    botaoRemover.disabled = total === 0;
+    // Indeterminado quando só parte está marcada: o estado da caixa do
+    // cabeçalho passa a dizer a verdade sobre a tela.
+    marcarTodas.checked = total > 0 && total === caixasRemover.length;
+    marcarTodas.indeterminate = total > 0 && total < caixasRemover.length;
+  }
+
+  for (const caixa of caixasRemover) {
+    caixa.addEventListener("change", atualizarRemocao);
+  }
+
+  marcarTodas.addEventListener("change", () => {
+    for (const caixa of caixasRemover) {
+      caixa.checked = marcarTodas.checked;
+    }
+    atualizarRemocao();
+  });
+
+  function confirmarRemocao() {
+    const total = marcadasRemover().length;
+    if (total === 0) {
+      return false;
+    }
+    return confirm(
+      `Remover ${total} página(s) da análise? Os scores por critério, as anotações e as ` +
+        "reescritas delas são apagados, e só uma nova análise as traz de volta."
+    );
+  }
+
+  atualizarRemocao();
+</script>
+{% endif %}
 {% endblock %}

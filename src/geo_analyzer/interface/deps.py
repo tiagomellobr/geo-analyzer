@@ -13,7 +13,7 @@ from typing import Annotated, Any, Protocol
 from fastapi import Depends, Request
 
 from geo_analyzer.domain.entities.webhook import Webhook, WebhookDelivery, WebhookEvent
-from geo_analyzer.domain.ports.fetcher import HostResolver
+from geo_analyzer.domain.ports.fetcher import HostResolver, RobotsPolicy
 from geo_analyzer.domain.ports.llm import LlmGateway
 from geo_analyzer.domain.ports.repositories import (
     ActivityLog,
@@ -96,6 +96,16 @@ def get_host_resolver(request: Request) -> HostResolver:
     """Resolucao DNS usada pela checagem de SSRF da rota (CA-001.2)."""
     resolver: HostResolver = request.app.state.host_resolver
     return resolver
+
+
+def get_robots_policy(request: Request) -> RobotsPolicy | None:
+    """`robots.txt` do site consultado, para a inclusao manual de paginas (CA-006.6).
+
+    None antes do lifespan montar o gate; a inclusao manual trata isso como
+    "nao da para checar" e recusa a URL quando `RESPECT_ROBOTS_TXT` esta ligado.
+    """
+    policy: RobotsPolicy | None = getattr(request.app.state, "robots_policy", None)
+    return policy
 
 
 class WebhookDispatcherLike(Protocol):
@@ -191,6 +201,7 @@ ScheduleRepositoryDep = Annotated[ScheduleRepository, Depends(get_schedule_repos
 QueueNotifierDep = Annotated[QueueNotifier | None, Depends(get_queue_notifier)]
 WorkerHeartbeatsDep = Annotated[WorkerHeartbeats | None, Depends(get_worker_heartbeats)]
 HostResolverDep = Annotated[HostResolver, Depends(get_host_resolver)]
+RobotsPolicyDep = Annotated[RobotsPolicy | None, Depends(get_robots_policy)]
 PdfCacheDep = Annotated[PdfCache, Depends(get_pdf_cache)]
 RewriteRepositoryDep = Annotated[RewriteSuggestionRepository, Depends(get_rewrite_repository)]
 BenchmarkRepositoryDep = Annotated[BenchmarkRepository, Depends(get_benchmark_repository)]

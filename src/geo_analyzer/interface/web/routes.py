@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Annotated
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -24,7 +25,9 @@ from geo_analyzer.application.errors import (
     BenchmarkNotFound,
     JobAlreadyFinished,
     JobNotAwaitingSelection,
+    JobNotFinished,
     JobNotFound,
+    PageNotFound,
 )
 from geo_analyzer.application.queries.action_plan import build_action_plan
 from geo_analyzer.application.queries.benchmark import GapAnalysis, host_label
@@ -43,6 +46,7 @@ from geo_analyzer.application.queries.system_health import (
     describe_llm,
 )
 from geo_analyzer.application.queries.worker_health import WorkerHealth, classify_worker
+from geo_analyzer.application.use_cases.add_pages import AddPagesUseCase
 from geo_analyzer.application.use_cases.benchmarks import (
     AddCompetitorUseCase,
     BuildBenchmarkReportUseCase,
@@ -51,10 +55,12 @@ from geo_analyzer.application.use_cases.benchmarks import (
 )
 from geo_analyzer.application.use_cases.cancel_job import CancelJobUseCase
 from geo_analyzer.application.use_cases.compare_jobs import CompareJobsUseCase, is_comparable
+from geo_analyzer.application.use_cases.detect_regression import DetectRegressionUseCase
 from geo_analyzer.application.use_cases.generate_rewrite import (
     GenerateRewriteUseCase,
     RewriteOutcome,
 )
+from geo_analyzer.application.use_cases.remove_page import RemovePagesUseCase
 from geo_analyzer.application.use_cases.schedules import CreateScheduleUseCase
 from geo_analyzer.application.use_cases.select_pages import SelectPagesUseCase
 from geo_analyzer.application.use_cases.simulations import (
@@ -114,6 +120,11 @@ from geo_analyzer.domain.errors import (
     UrlPolicyError,
 )
 from geo_analyzer.domain.metrics.comparison import WITHIN_NOISE_LABEL, VariantLabel
+from geo_analyzer.domain.ports.repositories import (
+    JobRepository,
+    PageRepository,
+    RecommendationStatusRepository,
+)
 from geo_analyzer.domain.rank_advice import parse_rank, rank_options
 from geo_analyzer.infrastructure.http.fetcher import HttpxHtmlFetcher
 from geo_analyzer.infrastructure.pdf import benchmark as pdf_benchmark
@@ -132,6 +143,7 @@ from geo_analyzer.interface.deps import (
     QueueNotifierDep,
     RecStatusRepositoryDep,
     RewriteRepositoryDep,
+    RobotsPolicyDep,
     ScheduleRepositoryDep,
     SettingsDep,
     SimulationQueueDep,
@@ -273,6 +285,15 @@ DEDUP_NOTICE = "Uma análise recente já está em andamento para esse site."
 
 CANCELLED_NOTICE = "Análise cancelada pelo usuário"
 """Texto literal da CA-013.3, no lugar do spinner da tela de progresso."""
+
+NOTHING_TO_ADD = "Informe ao menos uma URL para adicionar."
+"""Envio de inclusão manual sem nenhuma URL (CA-006.6)."""
+
+NOTHING_TO_REMOVE = "Marque ao menos uma página para remover."
+"""Envio de remoção sem nenhuma caixa marcada (CA-001.11)."""
+
+PAGES_ALREADY_GONE = "Nenhuma das páginas marcadas está mais nesta análise — alguém já as removeu."
+"""Lote inteiro já removido (outra aba, outro envio) — nada a fazer (CA-001.11)."""
 
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_REPLAYED_HEADER = "Idempotency-Replayed"
@@ -515,6 +536,50 @@ async def submit_pages(
     return RedirectResponse(f"/jobs/{job_id}/progress", status_code=303)
 
 
+@router.post("/jobs/{job_id}/add-pages", response_model=None)
+async def add_pages(
+    request: Request,
+    job_id: str,
+    jobs: JobRepositoryDep,
+    resolver: HostResolverDep,
+    robots: RobotsPolicyDep,
+    settings: SettingsDep,
+    manual_urls: Annotated[str, Form()] = "",
+) -> HTMLResponse | RedirectResponse:
+    """CA-006.6: acrescenta as URLs coladas a mao as paginas descobertas.
+
+    Reexibe a propria tela de selecao, com as novas ja na lista e uma linha por
+    URL recusada: o usuario corrige o que errou sem perder o que deu certo.
+    Nenhuma URL entra sem passar pela politica de SSRF, pelo mesmo-site e pelo
+    `robots.txt` — a validacao mora no use case, para que esta borda nao possa
+    ser mais fraca que a descoberta.
+    """
+    use_case = AddPagesUseCase(jobs=jobs, resolver=resolver, robots=robots, settings=settings)
+    try:
+        result = await use_case.execute(job_id, [manual_urls])
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail="job nao encontrado") from exc
+    except JobNotAwaitingSelection:
+        return _elsewhere(await _require_job(jobs, job_id))
+
+    job = await _require_job(jobs, job_id)
+    return templates.TemplateResponse(
+        request,
+        "select_pages.html",
+        {
+            "view": build_select_pages(
+                job,
+                await jobs.list_discovered(job_id),
+                limit=settings.MAX_PAGES_PER_JOB,
+                added=result.added,
+                rejected=result.rejected,
+                error=NOTHING_TO_ADD if result.nothing_submitted else None,
+            )
+        },
+        status_code=200 if result.added else 400,
+    )
+
+
 @router.get("/jobs/{job_id}")
 async def dashboard(
     request: Request,
@@ -525,6 +590,7 @@ async def dashboard(
     filter: Annotated[str, Query()] = "all",
     sort: Annotated[str, Query()] = "score_desc",
     page: Annotated[int, Query(ge=1)] = 1,
+    removed: Annotated[int, Query(ge=0)] = 0,
 ) -> HTMLResponse:
     """CA-001.7. Contadores e top 5 vem da query, calculados antes do filtro.
 
@@ -533,18 +599,50 @@ async def dashboard(
     anterior: num job em andamento a comparacao mostraria o site anterior
     inteiro como "removido", porque as paginas deste ainda nao existem.
     """
-    job = await _require_job(jobs, job_id)
+    return await _dashboard_response(
+        request,
+        await _require_job(jobs, job_id),
+        jobs=jobs,
+        pages=pages,
+        rec_status=rec_status,
+        badge_filter=filter,
+        sort=sort,
+        page=page,
+        removed=removed,
+    )
+
+
+async def _dashboard_response(
+    request: Request,
+    job: Job,
+    *,
+    jobs: JobRepository,
+    pages: PageRepository,
+    rec_status: RecommendationStatusRepository,
+    badge_filter: str,
+    sort: str,
+    page: int,
+    removed: int = 0,
+    remove_error: str | None = None,
+    status_code: int = 200,
+) -> HTMLResponse:
+    """Monta a tela do job. Compartilhada pelo GET e pela remocao que volta com erro.
+
+    Uma funcao so porque as duas precisam exatamente da mesma consulta: duplicar
+    o `build_dashboard` deixaria a tela de erro sem os contadores, o top 5 ou o
+    botao "Comparar" que o GET mostra.
+    """
     comparison = CompareJobsUseCase(jobs=jobs, pages=pages)
     previous = await comparison.previous_of(job) if is_comparable(job) else None
     view = build_dashboard(
         job,
-        await pages.list_for_job(job_id),
-        badge_filter=filter,
+        await pages.list_for_job(job.id),
+        badge_filter=badge_filter,
         sort=sort,
         page=page,
-        skipped=await jobs.list_skipped(job_id),
+        skipped=await jobs.list_skipped(job.id),
         previous_job_id=previous.id if previous else None,
-        rec_status_counts=await rec_status.counts_for_job(job_id),
+        rec_status_counts=await rec_status.counts_for_job(job.id),
     )
     return templates.TemplateResponse(
         request,
@@ -554,8 +652,77 @@ async def dashboard(
             "filters": BADGE_FILTER_LABELS,
             "sorts": SORT_LABELS,
             "status_order": STATUS_ORDER,
+            "removed_count": max(0, removed),
+            "remove_error": remove_error,
         },
+        status_code=status_code,
     )
+
+
+@router.post("/jobs/{job_id}/pages/delete", response_model=None)
+async def delete_pages(
+    request: Request,
+    job_id: str,
+    jobs: JobRepositoryDep,
+    pages: PageRepositoryDep,
+    rec_status: RecStatusRepositoryDep,
+    activity: ActivityLogDep,
+    pdf_cache: PdfCacheDep,
+    settings: SettingsDep,
+    page_ids: Annotated[list[str] | None, Form()] = None,
+    filter: Annotated[str, Form()] = "all",
+    sort: Annotated[str, Form()] = "score_desc",
+    page: Annotated[int, Form()] = 1,
+) -> HTMLResponse | RedirectResponse:
+    """CA-001.11: remove do resultado as paginas marcadas, em definitivo.
+
+    Em lote: a curadoria e feita olhando a tabela inteira, e uma remocao por vez
+    custaria uma confirmacao e um recalculo por linha para chegar no mesmo
+    lugar. Nenhuma caixa marcada nao envia o campo, e ai a tela volta com erro
+    inline, como na selecao de paginas.
+
+    Volta para o dashboard com o filtro, a ordenacao e a pagina da tabela que o
+    usuario estava vendo: removida uma linha de um site de 200 paginas, cair na
+    primeira pagina da lista sem filtro faria procurar tudo de novo.
+
+    O PDF do job em cache e invalidado: um documento ja renderizado continuaria
+    mostrando as paginas que acabaram de sair (CA-004.2).
+    """
+    chosen = page_ids or []
+    use_case = RemovePagesUseCase(
+        jobs=jobs,
+        pages=pages,
+        activity=activity,
+        detect_regression=DetectRegressionUseCase(
+            jobs=jobs, pages=pages, threshold=settings.REGRESSION_THRESHOLD
+        ),
+    )
+    try:
+        result = await use_case.execute(job_id, chosen)
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail="job nao encontrado") from exc
+    except JobNotFinished as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PageNotFound:
+        job = await _require_job(jobs, job_id)
+        return await _dashboard_response(
+            request,
+            job,
+            jobs=jobs,
+            pages=pages,
+            rec_status=rec_status,
+            badge_filter=filter,
+            sort=sort,
+            page=page,
+            remove_error=NOTHING_TO_REMOVE if not chosen else PAGES_ALREADY_GONE,
+            status_code=400,
+        )
+
+    await asyncio.to_thread(pdf_cache.invalidate, job_id)
+    query = urlencode(
+        {"filter": filter, "sort": sort, "page": max(1, page), "removed": result.count}
+    )
+    return RedirectResponse(f"/jobs/{job_id}?{query}", status_code=303)
 
 
 @router.get("/jobs/{job_id}/pages/{page_id}")

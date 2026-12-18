@@ -329,6 +329,31 @@ class Job:
             raise EmptySelection("selecione ao menos uma pagina para analisar")
         return replace(self, pages_list=chosen, total_pages=len(chosen), updated_at=now)
 
+    def recounted(self, pages: int, *, now: datetime | None = None) -> Job:
+        """Ajusta os contadores a quantidade de paginas que o job ainda tem.
+
+        Usado quando o usuario remove uma pagina do resultado (CA-001.11):
+        `total_pages` e o tamanho da selecao, e deixa-lo como estava faria o job
+        dizer "50 paginas" com 49 no banco — e a API e o historico repetiriam o
+        numero errado.
+
+        So vale com o job terminado, que e o unico momento em que remover e
+        permitido: em job vivo os dois contadores sao do worker, e sobrescreve-los
+        aqui apagaria o progresso do crawl em andamento.
+
+        `processed_pages` acompanha: no job terminado toda pagina que sobrou ja
+        foi processada, com score ou com `fetch_error`.
+        """
+        if not self.status.is_terminal:
+            raise InvalidStatusTransition("job em andamento nao tem contador para recontar")
+        restantes = max(0, pages)
+        return replace(
+            self,
+            total_pages=restantes,
+            processed_pages=min(self.processed_pages, restantes),
+            updated_at=now,
+        )
+
     def with_regression(self, note: RegressionNote | None) -> Job:
         """Anexa (ou limpa) o alerta de regressao da CA-007.3.
 

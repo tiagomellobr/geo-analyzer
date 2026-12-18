@@ -25,6 +25,7 @@ from geo_analyzer.application.use_cases.schedules import RunDueSchedulesUseCase
 from geo_analyzer.bootstrap import configure_logging, log_config, open_runtime, warn_if_exposed
 from geo_analyzer.domain.ports.repositories import WorkerHeartbeats
 from geo_analyzer.infrastructure.http.resolver import SystemHostResolver
+from geo_analyzer.infrastructure.http.robots import RobotsGate
 from geo_analyzer.infrastructure.maintenance.cleanup import MaintenanceScheduler
 from geo_analyzer.infrastructure.pdf.cache import PdfCache
 from geo_analyzer.interface.api import routes as api_routes
@@ -92,6 +93,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.system_stats = runtime.stats
         app.state.simulation_repository = runtime.simulations
         app.state.host_resolver = SystemHostResolver()
+        # CA-006.6: a pagina incluida a mao passa pelo mesmo `robots.txt` que a
+        # descoberta aplica. O gate tem cliente proprio e e fechado no shutdown.
+        robots = RobotsGate(settings)
+        stack.push_async_callback(robots.aclose)
+        app.state.robots_policy = robots
 
         # CA-023.1: o transporte HTTP do MCP vive dentro da web. Sobe depois do
         # runtime porque as tools usam os mesmos repositorios, e so sobe quando a

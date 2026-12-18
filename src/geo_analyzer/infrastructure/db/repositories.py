@@ -629,6 +629,18 @@ class SqlPageRepository:
             rows = (await session.execute(stmt)).scalars().all()
             return [mappers.page_to_entity(row) for row in rows]
 
+    async def delete(self, job_id: str, page_id: str) -> bool:
+        """DELETE escopado ao job; resultados, notas, reescritas e status de
+        recomendacao caem por CASCADE (CA-001.11)."""
+        async with self._session_factory() as session, session.begin():
+            result = cast(
+                "CursorResult[Any]",
+                await session.execute(
+                    delete(PageRow).where(PageRow.id == page_id, PageRow.job_id == job_id)
+                ),
+            )
+            return bool(result.rowcount)
+
     async def results_for_page(self, page_id: str) -> dict[CriterionName, CriterionResult]:
         async with self._session_factory() as session:
             stmt = select(CriterionResultRow).where(CriterionResultRow.page_id == page_id)

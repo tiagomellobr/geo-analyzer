@@ -21,6 +21,7 @@ class ActivityAction(StrEnum):
 
     JOB_CREATED = "job_created"
     JOB_DELETED = "job_deleted"
+    PAGE_DELETED = "page_deleted"
     EXPORTED = "exported"
     REC_STATUS_CHANGED = "rec_status_changed"
     SCHEDULE_CREATED = "schedule_created"
@@ -36,6 +37,7 @@ class ActivityAction(StrEnum):
 ACTION_LABELS: dict[ActivityAction, str] = {
     ActivityAction.JOB_CREATED: "análise criada",
     ActivityAction.JOB_DELETED: "análise excluída",
+    ActivityAction.PAGE_DELETED: "página removida da análise",
     ActivityAction.EXPORTED: "exportação",
     ActivityAction.REC_STATUS_CHANGED: "status de recomendação alterado",
     ActivityAction.SCHEDULE_CREATED: "agendamento criado",

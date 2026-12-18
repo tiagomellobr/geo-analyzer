@@ -19,6 +19,14 @@ class JobAlreadyFinished(ApplicationError):
     """Job em estado terminal: nao ha o que executar."""
 
 
+class JobNotFinished(ApplicationError):
+    """Job ainda em processamento: nao da para mexer no resultado dele (CA-001.11)."""
+
+
+class PageNotFound(ApplicationError):
+    """Nenhuma pagina com o id informado dentro daquele job."""
+
+
 class JobNotAwaitingSelection(ApplicationError):
     """Job que nao espera selecao de paginas: ja seguiu, foi cancelado ou terminou."""
 

@@ -246,6 +246,93 @@ async def test_delete_remove_paginas_e_resultados_em_cascata(
     assert criterios == []
 
 
+async def test_page_delete_apaga_em_cascata_o_que_pende_da_pagina(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """CA-001.11: a pagina removida leva resultados, notas, reescritas e status."""
+    jobs = SqlJobRepository(session_factory)
+    pages = SqlPageRepository(session_factory)
+    notes = SqlPageNoteRepository(session_factory)
+    rewrites = SqlRewriteSuggestionRepository(session_factory)
+    rec_status = SqlRecommendationStatusRepository(session_factory)
+
+    await jobs.add(_job("rt-pgdel"))
+    await pages.add(
+        _page("pg-del", "rt-pgdel", score=70.0),
+        [CriterionResult(name=CriterionName.CITE_SOURCES, score=70.0, passed=True, details="ok")],
+    )
+    await notes.add(PageNote(id="nt-del", page_id="pg-del", body="anotacao"))
+    await rewrites.add(
+        RewriteSuggestion(
+            id="rw-del",
+            page_id="pg-del",
+            target=CriterionName.CITE_SOURCES,
+            before="antes",
+            after="depois",
+        )
+    )
+    await rec_status.set_status("pg-del", CriterionName.CITE_SOURCES, RecStatus.DONE)
+
+    assert await pages.delete("rt-pgdel", "pg-del") is True
+
+    async with session_factory() as session:
+        restantes = {
+            "paginas": (await session.execute(select(PageRow).where(PageRow.id == "pg-del")))
+            .scalars()
+            .all(),
+            "criterios": (
+                await session.execute(
+                    select(CriterionResultRow).where(CriterionResultRow.page_id == "pg-del")
+                )
+            )
+            .scalars()
+            .all(),
+            "notas": (
+                await session.execute(select(PageNoteRow).where(PageNoteRow.page_id == "pg-del"))
+            )
+            .scalars()
+            .all(),
+            "reescritas": (
+                await session.execute(
+                    select(RewriteSuggestionRow).where(RewriteSuggestionRow.page_id == "pg-del")
+                )
+            )
+            .scalars()
+            .all(),
+            "status": (
+                await session.execute(
+                    select(RecommendationStatusRow).where(
+                        RecommendationStatusRow.page_id == "pg-del"
+                    )
+                )
+            )
+            .scalars()
+            .all(),
+        }
+
+    assert restantes == {
+        "paginas": [],
+        "criterios": [],
+        "notas": [],
+        "reescritas": [],
+        "status": [],
+    }
+
+
+async def test_page_delete_nao_alcanca_pagina_de_outro_job(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """O `job_id` faz parte da condicao: id de outro job nao apaga nada."""
+    jobs = SqlJobRepository(session_factory)
+    pages = SqlPageRepository(session_factory)
+    await jobs.add(_job("rt-pgdel-a"))
+    await jobs.add(_job("rt-pgdel-b"))
+    await pages.add(_page("pg-alheia", "rt-pgdel-b", score=60.0))
+
+    assert await pages.delete("rt-pgdel-a", "pg-alheia") is False
+    assert await pages.get("pg-alheia") is not None
+
+
 async def test_count_pages(session_factory: async_sessionmaker[AsyncSession]) -> None:
     jobs = SqlJobRepository(session_factory)
     pages = SqlPageRepository(session_factory)
